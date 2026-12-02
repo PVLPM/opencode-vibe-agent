@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- A title bridge: the provider-scoped `title` hook answers OpenCode with a deterministic first-message fallback and
+  sets `SessionTitle.result`, so no title model call is made and `agents.title.model` is no longer required. Vibe's
+  later `session_info_update` title replaces that fallback while the session still carries it; a user's rename and a
+  non-Vibe title model are never overwritten.
+
+### Changed
+
+- The README and architecture now separate the two utility requests: titles are bridged, while compaction still needs
+  `agents.compaction.model` because Vibe 3.2.0's ACP surface does not return the compaction summary.
+
 ## [0.2.0] — 2026-12-02
 
 ### Added

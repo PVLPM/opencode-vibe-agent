@@ -43,6 +43,7 @@ import {
 } from "./acp/sessions.ts"
 import type { BridgeOptions } from "./acp/bridge.ts"
 import { discover, strongest, type CatalogModel } from "./catalog.ts"
+import { titleRequest } from "./title.ts"
 import { VibeLanguageModel } from "./model/language-model.ts"
 import { readLimits } from "./model/limits.ts"
 import { sanitize } from "./redact.ts"
@@ -127,6 +128,26 @@ export default Plugin.define({
       const bridge = wiring.bridge
       const hostTools =
         bridge === undefined ? undefined : decision.mode === "allow" ? [...decision.tools] : []
+      // The host half of the title bridge (§3.3): apply a Vibe title only while
+      // the session still carries the title this plugin wrote, so a user's rename
+      // is never overwritten. A failure here leaves the current title in place.
+      const adoptTitle = (input: { readonly sessionID: string; readonly title: string; readonly previous: string }) =>
+        Effect.runPromise(
+          Effect.gen(function* () {
+            const current = yield* ctx.session.get({
+              sessionID: input.sessionID,
+            } as unknown as Parameters<typeof ctx.session.get>[0])
+            const title = (current as { readonly title?: unknown }).title
+            // The title hook's result can still be publishing when Vibe answers;
+            // an untitled session is therefore also this plugin's to name.
+            if (title !== input.previous && title !== undefined) return false
+            yield* ctx.session.update({
+              sessionID: input.sessionID,
+              title: input.title,
+            } as unknown as Parameters<typeof ctx.session.update>[0])
+            return true
+          }),
+        ).catch(() => false)
       const sessions = new Sessions({
         launcher: { binary, args, env },
         store,
@@ -136,6 +157,7 @@ export default Plugin.define({
           ? { note: (event: string, data?: Record<string, unknown>) => console.error(`[vibe-agent] ${event} ${JSON.stringify(data ?? {})}`) }
           : {}),
         directory,
+        onTitle: adoptTitle,
         // The public Effect assertion: the session owns the fiber that runs it.
         assert: (input) =>
           ctx.permission.assert(input as unknown as Parameters<typeof ctx.permission.assert>[0]),
@@ -237,6 +259,11 @@ export default Plugin.define({
       // The public handoff: the kind, the effective agent and this generation's id
       // travel as provider-scoped headers. The session id is core's own (§3.3).
       yield* ctx.session.hook("model.request", modelRequest(generation), { providerID: PROVIDER_ID })
+
+      // The title bridge (§3.3): the hook sets `result`, so OpenCode skips the
+      // title model call. It is provider-scoped, so a non-Vibe title model keeps
+      // its own answer and Vibe client sessions never enter this path.
+      yield* ctx.session.hook("title", titleRequest(sessions), { providerID: PROVIDER_ID })
 
       // Vibe's own runtime owns retries; replaying a whole turn here could repeat
       // an effect whose result never arrived (§3.5).

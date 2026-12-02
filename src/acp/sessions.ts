@@ -28,6 +28,7 @@ import {
   type SessionKind,
 } from "../config.ts"
 import { sanitize } from "../redact.ts"
+import { cleanTitle } from "../title.ts"
 import { settles, stopAll, type SpawnSeam, type Teardown } from "../runtime/process.ts"
 import {
   AcpClient,
@@ -127,6 +128,17 @@ export interface SessionOptions {
   readonly assert: Assert
   /** `ctx.session.get`'s location, read once per session (ARCHITECTURE §3.1). */
   readonly directory: DirectorySource
+  /**
+   * A title Vibe reported for a session whose OpenCode title this plugin wrote
+   * (§3.3). `previous` is the title the plugin wrote, so the host can apply the
+   * new one only while the session still carries it; a user's rename wins. True
+   * means the host applied it, which is what lets the next Vibe title replace it.
+   */
+  readonly onTitle?: (input: {
+    readonly sessionID: string
+    readonly title: string
+    readonly previous: string
+  }) => boolean | Promise<boolean>
   /** Decision trace: used by tests and by the packaged gates, never for secrets. */
   readonly note?: (event: string, data?: Record<string, unknown>) => void
   /** Bounded wait for `session/cancel` to settle its prompt (§3.5). */
@@ -593,6 +605,19 @@ export class Sessions {
   /** Host tools already reported as not advertisable, keyed `sessionID|name`. */
   private readonly skipped = new Set<string>()
   /**
+   * The title Vibe last reported for each OpenCode session (§3.3), from a live
+   * `session_info_update` or the replay a `session/load` carries. Kept beside the
+   * entry because a title can arrive before the entry has a turn, and it is what
+   * the title hook prefers over its own first-message fallback.
+   */
+  private readonly titles = new Map<string, string>()
+  /**
+   * The last title this plugin wrote to each OpenCode session. A Vibe title may
+   * replace only this exact value: once the user renames the session, the host
+   * no longer carries it and the plugin stops applying later Vibe titles.
+   */
+  private readonly claimed = new Map<string, string>()
+  /**
    * The skill this activation registered on the host's registry, if it did (§4.6). Only
    * the seed's bridge note reads it: the note names the skill, so it may name it only
    * when `skill` can serve it.
@@ -610,6 +635,16 @@ export class Sessions {
         onClose: (transport) => this.onBridgeClose(transport),
       })
     }
+  }
+
+  /** The last title Vibe reported for this OpenCode session (§3.3). */
+  title(sessionID: string): string | undefined {
+    return this.titles.get(sessionID)
+  }
+
+  /** Records a title this plugin wrote to the OpenCode session (§3.3). */
+  claim(sessionID: string, title: string): void {
+    this.claimed.set(sessionID, title)
   }
 
   private note(event: string, data?: Record<string, unknown>): void {
@@ -668,9 +703,8 @@ export class Sessions {
   async run(input: RunInput): Promise<void> {
     if (input.kind !== "primary") {
       throw new Refused(
-        `vibe-agent: a ${input.kind} request is not served by Vibe. Vibe keeps its own title and compaction, ` +
-          `and a second Vibe session is still an agent session. Point ${UTILITY_SETTING[input.kind]} in your ` +
-          "OpenCode configuration; nothing was sent to Vibe.",
+        `vibe-agent: a ${input.kind} request is not served by Vibe, and a second Vibe session is still an agent session. ` +
+          `Point ${UTILITY_SETTING[input.kind]} in your OpenCode configuration; nothing was sent to Vibe.`,
       )
     }
     this.launchable(input.sessionID)
@@ -717,6 +751,8 @@ export class Sessions {
     if (!entry) return
     if (entry.live) await this.fence(entry.live, reason)
     await this.retire(entry, "graceful")
+    this.titles.delete(sessionID)
+    this.claimed.delete(sessionID)
     if (this.entries.get(sessionID) === entry) this.entries.delete(sessionID)
   }
 
@@ -728,6 +764,8 @@ export class Sessions {
     await Promise.all(entries.map((entry) => (entry.live ? this.fence(entry.live, "dispose") : undefined)))
     await Promise.all(entries.map((entry) => this.retire(entry, "graceful")))
     this.entries.clear()
+    this.titles.clear()
+    this.claimed.clear()
     await Promise.allSettled(this.pending)
     const results = await stopAll(this.owner).catch(() => undefined)
     for (const result of results?.values() ?? []) {
@@ -990,6 +1028,26 @@ export class Sessions {
     entry.unverified = undefined
     live.ack = this.options.store
       .set(STORAGE_SESSION + entry.sessionID, this.rowOf(entry, vibeSessionId, seen, live.messages))
+      .catch(() => {})
+  }
+
+  /**
+   * A title Vibe reported. It is cached for the next title request (and for a
+   * regenerated OpenCode title); only a title this plugin wrote is offered to the
+   * host, so a user's rename and a non-Vibe title model are never overwritten.
+   */
+  private observeTitle(sessionID: string, title: string): void {
+    if (this.titles.get(sessionID) === title) return
+    this.titles.set(sessionID, title)
+    const previous = this.claimed.get(sessionID)
+    if (previous === undefined || previous === title) return
+    void Promise.resolve()
+      .then(() => this.options.onTitle?.({ sessionID, title, previous }) ?? false)
+      .then((applied) => {
+        // A later title hook may have claimed a different title while the host
+        // was reading its session; only the claim this update replaced moves.
+        if (applied && this.claimed.get(sessionID) === previous) this.claimed.set(sessionID, title)
+      })
       .catch(() => {})
   }
 
@@ -1674,6 +1732,11 @@ export class Sessions {
     const kind = update.sessionUpdate
     if (live?.delivered === true && kind !== undefined && ACCEPTANCE.has(kind)) live.accepted = true
     this.acknowledge(entry, live)
+    if (update.sessionUpdate === "session_info_update") {
+      const title = typeof update.title === "string" ? cleanTitle(update.title) : undefined
+      if (title !== undefined) this.observeTitle(entry.sessionID, title)
+      return
+    }
     if (update.sessionUpdate === "usage_update") {
       const counts = countsFromUpdate(update)
       if (counts === undefined) return

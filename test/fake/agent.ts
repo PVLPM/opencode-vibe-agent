@@ -37,6 +37,7 @@
 //
 // Step shape:
 //   { "text": "..." } | { "thought": "..." }
+//   { "title": "..." }              // a Vibe `session_info_update` title report
 //   { "accept": "...", "messageId": "u1" }  // the user's own message, as Vibe
 //                                     journals it when it accepts a prompt and
 //                                     replays it on `session/load`
@@ -230,6 +231,8 @@ function mcpPick(server: string | undefined): McpChild | undefined {
 interface Step {
   readonly text?: string
   readonly thought?: string
+  /** A title Vibe reports through `session_info_update`. */
+  readonly title?: string
   /** Vibe's copy of the user's message: what it accepted, and what it replays. */
   readonly accept?: string
   /** The journal entry an `accept` step belongs to, shared by its chunks. */
@@ -576,6 +579,10 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
     }
     if (step.thought !== undefined) {
       update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: step.thought } }, sessionId)
+      continue
+    }
+    if (step.title !== undefined) {
+      update({ sessionUpdate: "session_info_update", title: step.title }, sessionId)
       continue
     }
     if (step.accept !== undefined) {

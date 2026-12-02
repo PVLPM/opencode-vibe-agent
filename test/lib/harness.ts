@@ -19,6 +19,7 @@ import {
   type DirectorySource,
   type PermissionWatch,
   type RunInput,
+  type SessionOptions,
   type SessionStore,
 } from "../../src/acp/sessions.ts"
 import type { Assert, AssertRequest } from "../../src/acp/permission.ts"
@@ -161,6 +162,8 @@ export interface HarnessOptions {
   readonly bridgeName?: string
   /** The host's pending-permission surface, for the unattended-ask path. */
   readonly permissionWatch?: PermissionWatch
+  /** The host's title adoption callback, for the bridge's title path. */
+  readonly onTitle?: SessionOptions["onTitle"]
 }
 
 export interface Harness {
@@ -247,6 +250,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     store: storage,
     assert: options.assert ?? allowing(assertions),
     directory: options.directory ?? (async () => cwd),
+    ...(options.onTitle === undefined ? {} : { onTitle: options.onTitle }),
     ...(options.cancelSettleMs === undefined ? {} : { cancelSettleMs: options.cancelSettleMs }),
     ...(hostTools === undefined ? {} : { hostTools }),
     ...(hostTools === undefined

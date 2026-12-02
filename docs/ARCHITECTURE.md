@@ -18,8 +18,8 @@ streaming, available usage, cancellation, reliable Windows process cleanup.
 
 Not in v0.2.0 (documented): enforced read-only roles (§4.5); OpenCode native-tool parity for what the bridge does not
 carry — Vibe's own native equivalents, a name MCP cannot publish, and a tool the host starts passing after the Vibe
-session opened (§4.3, §4.6); skills/MCP bridges or imports; configuration sync or management; title/compaction/generate
-served by Vibe (§3.3); fork and provider switching with shared native history; crash recovery beyond `session/load`; OMO
+session opened (§4.3, §4.6); skills/MCP bridges or imports; configuration sync or management; compaction/generate
+served by Vibe, while titles are bridged (§3.3); fork and provider switching with shared native history; crash recovery beyond `session/load`; OMO
 host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; client fs/terminal capabilities.
 
 ## 2. Principles
@@ -131,11 +131,21 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   one the host has already dropped from that history.
 
 ### 3.3 Utility requests
-OpenCode `title`, `compaction` and `generate` requests are not served by Vibe. The `model.request` hook marks
-the request kind in a request header; a non-primary request reaching the provider fails with a clear error naming the
-OpenCode setting to change. The same hook writes the effective agent and the serving plugin generation, which is what a
-cached language model routes by (§3.8). The README configures OpenCode's title and compaction agents to a non-Vibe
-model. Vibe compacts its own session history natively.
+A `title` request is answered by the plugin's provider-scoped `title` hook: it sets `SessionTitle.result`, so OpenCode
+skips the title model call. The fallback is the first line of the message the request carries; Vibe's own title arrives
+later as a `session_info_update`, and the registry caches it. The host is asked to apply it only while the OpenCode
+session still carries the title this plugin wrote, so a user's rename wins. A title model the user sets is outside the
+hook's scope, so it keeps its own answer.
+
+`compaction` and `generate` requests are not served by Vibe. The `model.request` hook marks the request kind in a
+request header; a request reaching the provider fails with a clear error naming the OpenCode setting to change. The
+same hook writes the effective agent and the serving plugin generation, which is what a cached language model routes by
+(§3.8). The README configures OpenCode's compaction agent to a non-Vibe model. Vibe compacts its own session history
+natively, but Vibe 3.2.0's ACP `/compact` returns only a completed status and a reload replay carries only a checkpoint
+with `summaryLength`; the app-server `session/compact` summary is not reachable over ACP, so OpenCode's compaction
+cannot reuse it. That needs an upstream Vibe change: emit the ACP `compaction_update` summary (the ACP RFD) or expose a
+compact extension that returns it. A `title` request that still reaches the provider means the bridge did not answer,
+and the refusal names `agents.title.model` as the fallback.
 
 ### 3.4 History lineage (the only fallback)
 If an OpenCode request does not extend the delivered user messages (edit, revert, fork, provider switch, host
@@ -406,7 +416,8 @@ skill folder. The entry is the frontmatter split off the body, the pairing the h
 §4.3 and §4.5; session-grouped approval feedback (no OpenCode `source`); Vibe writes model and thinking defaults,
 migrations and session logs to its own home, so starting or changing an adapter session can change the user's Vibe CLI
 defaults; the user's Vibe skills, MCP servers and hooks apply to every Vibe-backed agent; lineage changes restart the
-Vibe session (§3.4); a forced cancel restarts the child (§3.5); title/compaction need a non-Vibe model (§3.3); local
+Vibe session (§3.4); a forced cancel restarts the child (§3.5); compaction needs a non-Vibe model while titles are
+bridged (§3.3); local
 non-managed deployments only. The context window is catalogue-derived, not protocol-derived (§3.7), so a model Vibe does
 not list keeps OpenCode's 200 000 default.
 
