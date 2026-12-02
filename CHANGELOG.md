@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Native user questions: when the plugin can reach its own hosting OpenCode form service, it advertises ACP
+  `elicitation.form`, which enables Vibe's `ask_user_question`. The question is mapped to OpenCode's own question dock
+  (`session.form.create`), and the answer travels back as ACP content — no bridged MCP call and no 60 s bound. The
+  host's `question` tool is left unbridged while that surface exists; without it, `question` stays on the host-tool
+  bridge exactly as before. URL elicitation and free-text secrets are refused.
+
 ## [0.2.0] — 2026-12-02
 
 ### Added
