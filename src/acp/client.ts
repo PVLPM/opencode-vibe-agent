@@ -247,9 +247,20 @@ export class AcpClient {
 
   /**
    * `session/fork` (ACP's unstable fork method, served by Vibe 3.2.0). The
-   * optional `messageId` is Vibe's own journal id for the user message to fork
-   * through; omitting it copies the whole session. The child is active when the
-   * request returns, so its first turn can prompt without another load.
+   * optional message id is Vibe's own journal id for the user message to fork
+   * through; omitting it copies the whole session.
+   *
+   * The boundary has to travel in `_meta`: ACP's `ForkSessionRequest` declares
+   * only `sessionId`, `cwd`, the roots and the MCP servers, and Vibe's router
+   * calls the handler with the model's own fields plus `field_meta` — an
+   * unknown top-level `messageId` is dropped before `fork_session` can read it.
+   * Vibe's `ForkSessionParams` does accept `messageId`, so the reserved
+   * `_meta` bag is the one path that reaches `**kwargs` (acp/router.py
+   * `_make_func`; vibe/acp/agent.py `ForkSessionParams`). Keep the top-level
+   * field too for a runtime whose ACP schema starts carrying it.
+   *
+   * The child is active when the request returns, so its first turn can prompt
+   * without another load.
    */
   async forkSession(
     sessionId: string,
@@ -260,7 +271,7 @@ export class AcpClient {
     return this.request("session/fork", {
       sessionId,
       cwd,
-      ...(messageId === undefined ? {} : { messageId }),
+      ...(messageId === undefined ? {} : { messageId, _meta: { messageId } }),
       mcpServers,
     })
   }
