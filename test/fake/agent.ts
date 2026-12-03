@@ -27,6 +27,9 @@
 //                                      // every prompt as `user_message_chunk` before it
 //                                      // runs anything, and only a silent fake can model
 //                                      // the window where no acceptance evidence exists
+//     "history": true,                 // keep a real user-message journal: prompts get
+//                                      // ids, and session/load, session/fork and the
+//                                      // _rewind extensions operate on that journal
 //     "trust": "trusted",              // `_meta.workspace_trust.status` on session/new and
 //                                      // session/load (`"session"`, `"untrusted"`, …);
 //                                      // absent leaves `_meta` off entirely
@@ -300,6 +303,21 @@ interface Script {
   readonly usage?: Record<string, number> | null
   /** One `PromptResponse.usage` per prompt, in order; overrides `usage`. */
   readonly usages?: ReadonlyArray<Record<string, number> | null>
+  /**
+   * Keep a real user-message journal per session, as Vibe does. The scripted
+   * `accept` steps are then unnecessary: each prompt becomes one journal entry
+   * with its own message id, and `session/load`, `session/fork` and the
+   * `_rewind/*` extensions operate on that journal. Off by default so every
+   * existing script keeps its exact replay.
+   */
+  readonly history?: boolean
+  /**
+   * Emit each assistant chunk once per `session/load` the same child has served,
+   * as Vibe 3.2.0 does: every load leaves another forwarding session object
+   * subscribed to the session id, so a reopen without a fresh child duplicates
+   * the stream. Used to prove the plugin retires the child before reloading.
+   */
+  readonly loadLeak?: boolean
   readonly stallInitializeMs?: number
   /**
    * `_meta.workspace_trust.status` on `session/new`, and on `session/load` unless that
@@ -369,6 +387,29 @@ let cancelled = false
 /** Sessions that wrote their own model or level, as Vibe scopes them per session. */
 const wroteModel = new Set<string>()
 const wroteThinking = new Set<string>()
+/** The scripted journal, only when `history` is on. */
+const histories = new Map<string, Array<{ readonly id: string; readonly text: string }>>()
+/** How many `session/load` wrappers this child has opened per session id. */
+const loads = new Map<string, number>()
+const historyPath = join(stateDir, "histories.json")
+try {
+  const saved = JSON.parse(readFileSync(historyPath, "utf8")) as Record<string, Array<{ readonly id: string; readonly text: string }>>
+  for (const [sessionId, entries] of Object.entries(saved)) histories.set(sessionId, entries)
+} catch {}
+/** Vibe's journal is durable, so a replacement child for the same session sees it too. */
+function persistHistories(): void {
+  writeFileSync(historyPath, JSON.stringify(Object.fromEntries(histories)), "utf8")
+}
+
+/** Appends one accepted prompt to a session's journal and returns its id. */
+function recordHistory(sessionId: string, text: string): string {
+  const history = histories.get(sessionId) ?? []
+  const id = `u${counter("history-message") + 1}`
+  history.push({ id, text })
+  histories.set(sessionId, history)
+  persistHistories()
+  return id
+}
 
 function nextSessionId(): string {
   return `sess-${counter("session-index") + 1}`
@@ -412,7 +453,12 @@ function notify(method: string, params: unknown): void {
 }
 
 function update(payload: Record<string, unknown>, sessionId: string): void {
-  notify("session/update", { sessionId, update: payload })
+  // A real Vibe child forwards an id's updates once per live wrapper around that
+  // id, not once per id. `loadLeak` models the wrapper each `session/load` leaves
+  // behind; a plugin that reopens in the same child makes the stream multiply.
+  const copies =
+    script.loadLeak === true && payload.sessionUpdate === "agent_message_chunk" ? (loads.get(sessionId) ?? 1) : 1
+  for (let copy = 0; copy < copies; copy++) notify("session/update", { sessionId, update: payload })
 }
 
 function requestClient(method: string, params: unknown): Promise<unknown> {
@@ -714,7 +760,7 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
  * `session/load`. Both a prompt and a replay go through this one step.
  */
 function emitAccept(step: Step, sessionId: string): boolean {
-  if (step.accept === undefined) return false
+  if (step.accept === undefined || script.history === true) return false
   update(
     {
       sessionUpdate: "user_message_chunk",
@@ -801,6 +847,7 @@ async function handle(line: string): Promise<void> {
             },
             // A session can be reopened, which is what §3.1 relies on.
             loadSession: true,
+            ...(script.history === true ? { sessionCapabilities: { fork: {} } } : {}),
           },
           authMethods: [],
           agentInfo: { name: "fake-vibe", version: "0.0.0" },
@@ -811,6 +858,9 @@ async function handle(line: string): Promise<void> {
     case "session/new": {
       cancelled = false
       const sessionId = nextSessionId()
+      histories.set(sessionId, [])
+      persistHistories()
+      loads.set(sessionId, 1)
       log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId })
       // Vibe spawns every declared MCP server when the session opens.
       mcpSpawnAll(params.mcpServers)
@@ -823,6 +873,7 @@ async function handle(line: string): Promise<void> {
     case "session/load": {
       cancelled = false
       const sessionId = String(params.sessionId)
+      loads.set(sessionId, (loads.get(sessionId) ?? 0) + 1)
       log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId })
       mcpSpawnAll(params.mcpServers)
       if (script.load?.error) {
@@ -834,6 +885,22 @@ async function handle(line: string): Promise<void> {
           { sessionUpdate: "usage_update", used: 0, size: 200_000, _meta: { promptTokens: 900, completionTokens: 100 } },
           sessionId,
         )
+      if (script.history === true) {
+        if (script.load?.usageAfterReply !== true) usage()
+        for (const entry of histories.get(sessionId) ?? []) {
+          update(
+            {
+              sessionUpdate: "user_message_chunk",
+              content: { type: "text", text: entry.text },
+              messageId: entry.id,
+            },
+            sessionId,
+          )
+        }
+        send({ id, result: { configOptions: configOptions(), ...trustMeta(script.load?.trust ?? script.trust) } })
+        if (script.load?.usageAfterReply === true) usage()
+        return
+      }
       // The cumulative counters and the history replay both arrive *during* the
       // load, which is what the client has to suppress. `usageAfterReply` moves the
       // counters past the reply, which is the other legal order.
@@ -860,6 +927,67 @@ async function handle(line: string): Promise<void> {
       }
       send({ id, result: { configOptions: configOptions(), ...trustMeta(script.load?.trust ?? script.trust) } })
       if (script.load?.usageAfterReply === true) usage()
+      return
+    }
+    case "session/fork": {
+      const source = String(params.sessionId)
+      const journal = histories.get(source)
+      if (journal === undefined) {
+        send({ id, error: { code: -32000, message: `Session not found: ${source}` } })
+        return
+      }
+      // Vibe 3.2.0's ACP `ForkSessionRequest` has no `messageId`: the router
+      // drops unknown top-level fields and forwards only `_meta` to the
+      // handler's **kwargs. Read it there so the fixture fails when the plugin
+      // only sends the top-level field, as Vibe would fork the whole session.
+      const meta = params._meta as { messageId?: unknown } | undefined
+      const messageId = typeof meta?.messageId === "string" ? meta.messageId : undefined
+      let copy = [...journal]
+      if (messageId !== undefined) {
+        const at = journal.findIndex((entry) => entry.id === messageId)
+        if (at < 0) {
+          send({ id, error: { code: -32602, message: `message not found: ${messageId}` } })
+          return
+        }
+        copy = journal.slice(0, at + 1)
+      }
+      const sessionId = nextSessionId()
+      histories.set(sessionId, copy)
+      persistHistories()
+      log({ ev: "recv", method, sessionId, source, messageId, _meta: params._meta })
+      send({
+        id,
+        result: { sessionId, configOptions: configOptions(), ...trustMeta(script.trust) },
+      })
+      return
+    }
+    case "session/close": {
+      log({ ev: "recv", method, sessionId: params.sessionId })
+      send({ id, result: {} })
+      return
+    }
+    case "_rewind/preview": {
+      log({ ev: "recv", method, sessionId: params.sessionId, messageId: params.messageId })
+      send({ id, result: { paths: [] } })
+      return
+    }
+    case "_rewind/to": {
+      const sessionId = String(params.sessionId)
+      const messageId = String(params.messageId)
+      const journal = histories.get(sessionId) ?? []
+      const at = journal.findIndex((entry) => entry.id === messageId)
+      if (at < 0) {
+        send({ id, error: { code: -32602, message: `message not found: ${messageId}` } })
+        return
+      }
+      const removed = journal[at]!
+      histories.set(sessionId, journal.slice(0, at))
+      persistHistories()
+      log({ ev: "recv", method, sessionId, messageId })
+      send({
+        id,
+        result: { messageContent: removed.text, restoreErrors: [], restoredPaths: [] },
+      })
       return
     }
     case "session/set_config_option": {
@@ -907,17 +1035,26 @@ async function handle(line: string): Promise<void> {
     case "session/prompt": {
       cancelled = false
       const sessionId = String(params.sessionId)
+      const text =
+        (params.prompt as ReadonlyArray<{ text?: string }> | undefined)
+          ?.map((block) => block.text ?? "")
+          .join("") ?? ""
       log({ ev: "recv", method, sessionId, prompt: params.prompt })
-      if (script.silent !== true) {
+      if (script.history === true) {
+        const messageId = recordHistory(sessionId, text)
+        if (script.silent !== true) {
+          update(
+            { sessionUpdate: "user_message_chunk", content: { type: "text", text }, messageId },
+            sessionId,
+          )
+        }
+      } else if (script.silent !== true) {
         // What Vibe does on acceptance, before any work: the user message becomes a
         // journal entry and is streamed back as its own chunk.
-        const text = (params.prompt as ReadonlyArray<{ text?: string }> | undefined)
-          ?.map((block) => block.text ?? "")
-          .join("")
         update(
           {
             sessionUpdate: "user_message_chunk",
-            content: { type: "text", text: text ?? "" },
+            content: { type: "text", text },
             messageId: `u${counter("user-message")}`,
           },
           sessionId,
