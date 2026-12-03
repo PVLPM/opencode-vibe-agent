@@ -137,6 +137,58 @@ describe("native branch", () => {
     await h.dispose()
   })
 
+  test("a staged revert is applied by the next prompt before it plans", async () => {
+    const h = harness(
+      {
+        history: true,
+        turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]],
+      },
+    )
+    h.sessions.observeContext("session-1", context({ id: "m1", text: "one" }))
+    await h.drive({ prompt: conversation("one") })
+    h.sessions.observeContext("session-1", context({ id: "m1", text: "one" }, { id: "m2", text: "two" }))
+    await h.drive({ prompt: conversation("one", "two") })
+
+    // OpenCode's desktop stages a rewind and commits it in the same send that
+    // builds the next request. The context hook already reports the shorter
+    // history by then, so the staged snapshot is what keeps the boundary alive.
+    h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+    h.sessions.observeContext(
+      "session-1",
+      context({ id: "m1", text: "one" }, { id: "m2b", text: "two edited" }),
+    )
+    const parts = await h.drive({ prompt: conversation("one", "two edited") })
+
+    expect(received(h, "_rewind/to")[0]?.messageId).toBe("u2")
+    expect(received(h, "session/new")).toHaveLength(1)
+    expect(h.prompts().at(-1)).toContain("two edited")
+    expect(h.prompts().at(-1)).not.toContain("one")
+    expect(text(parts)).toBe("c")
+    await h.dispose()
+  })
+
+  test("a cleared staged revert does not rewind the Vibe session", async () => {
+    const h = harness(
+      {
+        history: true,
+        turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]],
+      },
+    )
+    h.sessions.observeContext("session-1", context({ id: "m1", text: "one" }))
+    await h.drive({ prompt: conversation("one") })
+    h.sessions.observeContext("session-1", context({ id: "m1", text: "one" }, { id: "m2", text: "two" }))
+    await h.drive({ prompt: conversation("one", "two") })
+
+    h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+    h.sessions.revertCleared("session-1")
+    const parts = await h.drive({ prompt: conversation("one", "two", "three") })
+
+    expect(received(h, "_rewind/to")).toHaveLength(0)
+    expect(received(h, "session/new")).toHaveLength(1)
+    expect(text(parts)).toBe("c")
+    await h.dispose()
+  })
+
   test("a rewind the journal cannot name still forces the lineage seed", async () => {
     const h = harness(
       {

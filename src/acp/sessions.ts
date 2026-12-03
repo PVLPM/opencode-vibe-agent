@@ -675,6 +675,17 @@ export class Sessions {
    * running still sees it; the flag is cleared only when the rewrite succeeded.
    */
   private readonly revertPending = new Set<string>()
+  /**
+   * The revert the host staged but has not committed, with the context that was
+   * visible when it staged. The desktop stages a rewind and commits it in the
+   * same send that follows; the commit event can arrive after the new truncated
+   * context has replaced the old one, so the boundary and its context are kept
+   * here until a prompt or the commit event consumes them.
+   */
+  private readonly stagedReverts = new Map<
+    string,
+    { readonly to: string; readonly context?: ReadonlyArray<ContextMessage> }
+  >()
   /** A rewind attempt still resolving when the next request arrives. */
   private readonly rewinding = new Map<string, Promise<void>>()
   /** Sessions whose passed tools already carried no `subagent`, so it is said once. */
@@ -830,6 +841,7 @@ export class Sessions {
     this.pendingForks.delete(sessionID)
     this.forking.delete(sessionID)
     this.revertPending.delete(sessionID)
+    this.stagedReverts.delete(sessionID)
     this.rewinding.delete(sessionID)
     const entry = this.entries.get(sessionID)
     if (!entry) return
@@ -906,6 +918,25 @@ export class Sessions {
   }
 
   /**
+   * OpenCode staged a revert. The target may only be addressable while the old
+   * context is still in memory; the context hook that follows a committed revert
+   * replaces it with the shorter one before the next prompt reaches this
+   * registry. Keep that snapshot until the commit event or the prompt consumes it.
+   */
+  revertStaged(input: { readonly sessionID: string; readonly to: string }): void {
+    const context = this.contexts.get(input.sessionID)
+    this.stagedReverts.set(input.sessionID, {
+      to: input.to,
+      ...(context === undefined ? {} : { context }),
+    })
+  }
+
+  /** The host cleared a staged revert, so no prompt may treat it as committed. */
+  revertCleared(sessionID: string): void {
+    this.stagedReverts.delete(sessionID)
+  }
+
+  /**
    * OpenCode reverted a session to `to`. Vibe's `rewind/to` removes that user
    * message and everything after it in place, which is the same cut, so the
    * retained history keeps its native tool, approval and cache state. The
@@ -916,60 +947,78 @@ export class Sessions {
     // Recorded before any await: a prompt that arrives while the journal is
     // being read must not be judged against the old delivered count.
     this.revertPending.add(input.sessionID)
+    // The staged snapshot is the one that still holds the boundary after the
+    // host has replaced its context with the shorter, post-revert one.
+    const staged = this.stagedReverts.get(input.sessionID)
+    this.stagedReverts.delete(input.sessionID)
+    const existing = this.rewinding.get(input.sessionID)
+    if (existing !== undefined) return existing
     const entry = this.entries.get(input.sessionID)
     if (entry === undefined || entry.live !== undefined) return
-    const work = this.serialised(input.sessionID, async () => {
-      try {
-        if (entry.live !== undefined || this.disposed || this.closed.has(input.sessionID)) return
-        await this.restore(entry)
-        if (entry.vibeSessionId === undefined) return
-        const client = await this.ensureClient(entry)
-        await this.refreshReplay(entry, client)
-        const context = this.contexts.get(input.sessionID) ?? []
-        const index = context.findIndex((message) => message.id === input.to)
-        if (index < 0) return
-        const replayed = entry.replayed ?? []
-        const ids = entry.replayedIds ?? []
-        // Rewinding to the first OpenCode message cuts the whole Vibe journal
-        // when that message is part of the seed. Vibe's cursor removes the
-        // entry and everything after it, which is exactly the empty history an
-        // OpenCode revert to the first message leaves.
-        const at = index === 0 ? 0 : firstStartingWith(replayed, context[index]!.block)
-        const messageId = at < 0 ? undefined : ids[at]
-        if (messageId === undefined) return
-        await client.rewindTo(entry.vibeSessionId, messageId, false)
-        entry.seen = seenOf(context.slice(0, index).map((message) => message.key))
-        entry.messages = undefined
-        entry.options = undefined
-        entry.pinned = undefined
-        entry.checkedModel = undefined
-        entry.unverified = undefined
-        entry.replayed = undefined
-        entry.replayedIds = undefined
-        const stored = await this.persist(entry, entry.seen, undefined)
-        if (stored !== undefined) {
-          this.note("session.rewind.persist-failed", { sessionID: input.sessionID, reason: stored.message })
-          return
-        }
-        // The journal is now genuinely shorter, so the next request is a new
-        // prompt even when its text is identical to the one OpenCode restored.
-        this.revertPending.delete(input.sessionID)
-        this.note("session.rewound", {
-          sessionID: input.sessionID,
-          vibeSessionId: entry.vibeSessionId,
-          boundary: input.to,
-        })
-      } catch (error) {
-        // The flag stays set: the next turn forces the lineage seed rather
-        // than judging a shorter history as already delivered.
-        this.note("session.rewind.failed", { sessionID: input.sessionID, reason: sanitize(error, 300) })
-      }
-    })
+    const work = this.serialised(input.sessionID, () => this.applyRevert(entry, input.to, staged?.context))
     this.rewinding.set(input.sessionID, work)
     try {
       await work
     } finally {
       if (this.rewinding.get(input.sessionID) === work) this.rewinding.delete(input.sessionID)
+    }
+  }
+
+  /**
+   * The one rewind body. The event path reaches it through `reverted` and its
+   * session queue; a prompt that finds a staged revert calls it directly,
+   * because that turn already holds the queue.
+   */
+  private async applyRevert(
+    entry: Entry,
+    to: string,
+    contextSnapshot?: ReadonlyArray<ContextMessage>,
+  ): Promise<void> {
+    const sessionID = entry.sessionID
+    try {
+      if (entry.live !== undefined || this.disposed || this.closed.has(sessionID)) return
+      await this.restore(entry)
+      if (entry.vibeSessionId === undefined) return
+      const client = await this.ensureClient(entry)
+      await this.refreshReplay(entry, client)
+      const context = contextSnapshot ?? this.contexts.get(sessionID) ?? []
+      const index = context.findIndex((message) => message.id === to)
+      if (index < 0) return
+      const replayed = entry.replayed ?? []
+      const ids = entry.replayedIds ?? []
+      // Rewinding to the first OpenCode message cuts the whole Vibe journal
+      // when that message is part of the seed. Vibe's cursor removes the
+      // entry and everything after it, which is exactly the empty history an
+      // OpenCode revert to the first message leaves.
+      const at = index === 0 ? 0 : firstStartingWith(replayed, context[index]!.block)
+      const messageId = at < 0 ? undefined : ids[at]
+      if (messageId === undefined) return
+      await client.rewindTo(entry.vibeSessionId, messageId, false)
+      entry.seen = seenOf(context.slice(0, index).map((message) => message.key))
+      entry.messages = undefined
+      entry.options = undefined
+      entry.pinned = undefined
+      entry.checkedModel = undefined
+      entry.unverified = undefined
+      entry.replayed = undefined
+      entry.replayedIds = undefined
+      const stored = await this.persist(entry, entry.seen, undefined)
+      if (stored !== undefined) {
+        this.note("session.rewind.persist-failed", { sessionID, reason: stored.message })
+        return
+      }
+      // The journal is now genuinely shorter, so the next request is a new
+      // prompt even when its text is identical to the one OpenCode restored.
+      this.revertPending.delete(sessionID)
+      this.note("session.rewound", {
+        sessionID,
+        vibeSessionId: entry.vibeSessionId,
+        boundary: to,
+      })
+    } catch (error) {
+      // The flag stays set: the next turn forces the lineage seed rather
+      // than judging a shorter history as already delivered.
+      this.note("session.rewind.failed", { sessionID, reason: sanitize(error, 300) })
     }
   }
 
@@ -1006,6 +1055,7 @@ export class Sessions {
     this.pendingForks.clear()
     this.forking.clear()
     this.revertPending.clear()
+    this.stagedReverts.clear()
     this.rewinding.clear()
     await Promise.allSettled(this.pending)
     const results = await stopAll(this.owner).catch(() => undefined)
@@ -1112,9 +1162,22 @@ export class Sessions {
     // decides, after the replay, what was delivered.
     // A rewind still resolving when this request arrived is joined before the
     // plan reads `seen`: the native path may leave the mapping empty, and the
-    // fallback flag must be visible even when it could not.
+    // fallback flag must be visible even when it could not. A staged revert
+    // whose commit event has not run yet is applied here, with the context
+    // snapshot from when it was staged; the desktop commits it in the same send
+    // that builds this request. This turn already holds the session queue, so
+    // it calls the rewind body directly instead of re-entering that queue.
     const rewinding = this.rewinding.get(sessionID)
-    if (rewinding !== undefined) await rewinding
+    if (rewinding !== undefined) {
+      await rewinding
+    } else {
+      const staged = this.stagedReverts.get(sessionID)
+      if (staged !== undefined) {
+        this.stagedReverts.delete(sessionID)
+        this.revertPending.add(sessionID)
+        await this.applyRevert(entry, staged.to, staged.context)
+      }
+    }
     const unverified = entry.unverified !== undefined
     const reverted = this.revertPending.has(sessionID)
     const restart =

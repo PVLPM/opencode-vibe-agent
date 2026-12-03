@@ -281,7 +281,14 @@ export default Plugin.define({
       // leaves the lineage fallback in place when it cannot.
       yield* Effect.forkScoped(
         ctx.event
-          .subscribe({ types: ["session.forked", "session.revert.committed"] })
+          .subscribe({
+            types: [
+              "session.forked",
+              "session.revert.staged",
+              "session.revert.cleared",
+              "session.revert.committed",
+            ],
+          })
           .pipe(
             Stream.runForEach((event) =>
               Effect.promise(async () => {
@@ -292,6 +299,7 @@ export default Plugin.define({
                     parentID?: string
                     boundary?: { type?: unknown; messageID?: unknown }
                     to?: unknown
+                    revert?: { messageID?: unknown }
                   }
                 }).data
                 const type = (event as { type?: string }).type
@@ -309,6 +317,17 @@ export default Plugin.define({
                     messageID: data.boundary.messageID,
                   }
                   await sessions.forked({ sessionID: data.sessionID, parentID: data.parentID, boundary })
+                  return
+                }
+                if (type === "session.revert.staged") {
+                  const messageID = data.revert?.messageID
+                  if (typeof messageID === "string") {
+                    sessions.revertStaged({ sessionID: data.sessionID, to: messageID })
+                  }
+                  return
+                }
+                if (type === "session.revert.cleared") {
+                  sessions.revertCleared(data.sessionID)
                   return
                 }
                 if (type === "session.revert.committed" && typeof data.to === "string") {
