@@ -869,13 +869,13 @@ export class Sessions {
         if (parent.vibeSessionId === undefined) return
         const client = await this.ensureClient(parent)
         if (!client.capabilities.fork) return
-        await this.refreshReplay(parent, client)
+        const reopened = await this.refreshReplay(parent, client)
         const context = this.contexts.get(input.parentID) ?? []
         const index = context.findIndex((message) => message.id === input.boundary.messageID)
         if (index < 0) return
         const anchor = this.forkAnchor(parent, context, index, input.boundary.type)
         if (anchor === undefined) return
-        const forked = await client.forkSession(
+        const forked = await reopened.forkSession(
           parent.vibeSessionId,
           parent.cwd,
           anchor.messageId,
@@ -885,7 +885,7 @@ export class Sessions {
         // child's own `vibe-acp` can load the durable journal; skipping this is
         // "Session is already open" on the child's first turn.
         try {
-          await client.closeSession(forked.sessionId)
+          await reopened.closeSession(forked.sessionId)
         } catch (error) {
           this.note("session.fork.close-failed", { sessionID: input.sessionID, reason: sanitize(error, 300) })
           return
@@ -980,7 +980,7 @@ export class Sessions {
       await this.restore(entry)
       if (entry.vibeSessionId === undefined) return
       const client = await this.ensureClient(entry)
-      await this.refreshReplay(entry, client)
+      const reopened = await this.refreshReplay(entry, client)
       const context = contextSnapshot ?? this.contexts.get(sessionID) ?? []
       const index = context.findIndex((message) => message.id === to)
       if (index < 0) return
@@ -993,10 +993,12 @@ export class Sessions {
       const at = index === 0 ? 0 : firstStartingWith(replayed, context[index]!.block)
       const messageId = at < 0 ? undefined : ids[at]
       if (messageId === undefined) return
-      await client.rewindTo(entry.vibeSessionId, messageId, false)
+      await reopened.rewindTo(entry.vibeSessionId, messageId, false)
       entry.seen = seenOf(context.slice(0, index).map((message) => message.key))
       entry.messages = undefined
-      entry.options = undefined
+      // The replay above already opened the shortened session on this child;
+      // keeping its options lets the next turn reuse that one wrapper instead
+      // of loading the same id a second time (which Vibe would subscribe again).
       entry.pinned = undefined
       entry.checkedModel = undefined
       entry.unverified = undefined
@@ -1787,9 +1789,19 @@ export class Sessions {
    * prompts to a non-VS-Code client (`vibe/acp/agent.py:964-1000`); `session/load`
    * is the only protocol read that carries them. The session is idle when the
    * event runs, so reopening it here is safe and leaves it usable.
+   *
+   * The child is retired first. Vibe 3.2.0 keeps every `session/load` wrapper
+   * subscribed to the session id, and `session/close` only closes the newest one,
+   * so a second load in the same child would make every later notification
+   * arrive once per wrapper. A fresh child has exactly the wrapper this load
+   * creates, and its replay is still the same durable journal.
    */
-  private async refreshReplay(entry: Entry, client: AcpClient): Promise<void> {
-    if (entry.vibeSessionId === undefined) return
+  private async refreshReplay(entry: Entry, client: AcpClient): Promise<AcpClient> {
+    if (entry.vibeSessionId === undefined) return client
+    if (entry.child === client) {
+      await this.retire(entry, "immediate")
+      client = await this.ensureClient(entry)
+    }
     entry.loading = true
     entry.replayed = []
     entry.replayedIds = []
@@ -1802,6 +1814,7 @@ export class Sessions {
     } finally {
       entry.loading = false
     }
+    return client
   }
 
   /**

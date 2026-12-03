@@ -35,6 +35,7 @@ function received(h: ReturnType<typeof harness>, method: string) {
 function scripted(turns: number) {
   return harness({
     history: true,
+    loadLeak: true,
     turns: Array.from({ length: turns }, (_, index) => [{ text: String.fromCharCode(97 + index) }]),
   })
 }

@@ -311,6 +311,13 @@ interface Script {
    * existing script keeps its exact replay.
    */
   readonly history?: boolean
+  /**
+   * Emit each assistant chunk once per `session/load` the same child has served,
+   * as Vibe 3.2.0 does: every load leaves another forwarding session object
+   * subscribed to the session id, so a reopen without a fresh child duplicates
+   * the stream. Used to prove the plugin retires the child before reloading.
+   */
+  readonly loadLeak?: boolean
   readonly stallInitializeMs?: number
   /**
    * `_meta.workspace_trust.status` on `session/new`, and on `session/load` unless that
@@ -382,6 +389,17 @@ const wroteModel = new Set<string>()
 const wroteThinking = new Set<string>()
 /** The scripted journal, only when `history` is on. */
 const histories = new Map<string, Array<{ readonly id: string; readonly text: string }>>()
+/** How many `session/load` wrappers this child has opened per session id. */
+const loads = new Map<string, number>()
+const historyPath = join(stateDir, "histories.json")
+try {
+  const saved = JSON.parse(readFileSync(historyPath, "utf8")) as Record<string, Array<{ readonly id: string; readonly text: string }>>
+  for (const [sessionId, entries] of Object.entries(saved)) histories.set(sessionId, entries)
+} catch {}
+/** Vibe's journal is durable, so a replacement child for the same session sees it too. */
+function persistHistories(): void {
+  writeFileSync(historyPath, JSON.stringify(Object.fromEntries(histories)), "utf8")
+}
 
 /** Appends one accepted prompt to a session's journal and returns its id. */
 function recordHistory(sessionId: string, text: string): string {
@@ -389,6 +407,7 @@ function recordHistory(sessionId: string, text: string): string {
   const id = `u${counter("history-message") + 1}`
   history.push({ id, text })
   histories.set(sessionId, history)
+  persistHistories()
   return id
 }
 
@@ -434,7 +453,12 @@ function notify(method: string, params: unknown): void {
 }
 
 function update(payload: Record<string, unknown>, sessionId: string): void {
-  notify("session/update", { sessionId, update: payload })
+  // A real Vibe child forwards an id's updates once per live wrapper around that
+  // id, not once per id. `loadLeak` models the wrapper each `session/load` leaves
+  // behind; a plugin that reopens in the same child makes the stream multiply.
+  const copies =
+    script.loadLeak === true && payload.sessionUpdate === "agent_message_chunk" ? (loads.get(sessionId) ?? 1) : 1
+  for (let copy = 0; copy < copies; copy++) notify("session/update", { sessionId, update: payload })
 }
 
 function requestClient(method: string, params: unknown): Promise<unknown> {
@@ -835,6 +859,8 @@ async function handle(line: string): Promise<void> {
       cancelled = false
       const sessionId = nextSessionId()
       histories.set(sessionId, [])
+      persistHistories()
+      loads.set(sessionId, 1)
       log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId })
       // Vibe spawns every declared MCP server when the session opens.
       mcpSpawnAll(params.mcpServers)
@@ -847,6 +873,7 @@ async function handle(line: string): Promise<void> {
     case "session/load": {
       cancelled = false
       const sessionId = String(params.sessionId)
+      loads.set(sessionId, (loads.get(sessionId) ?? 0) + 1)
       log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId })
       mcpSpawnAll(params.mcpServers)
       if (script.load?.error) {
@@ -926,6 +953,7 @@ async function handle(line: string): Promise<void> {
       }
       const sessionId = nextSessionId()
       histories.set(sessionId, copy)
+      persistHistories()
       log({ ev: "recv", method, sessionId, source, messageId, _meta: params._meta })
       send({
         id,
@@ -954,6 +982,7 @@ async function handle(line: string): Promise<void> {
       }
       const removed = journal[at]!
       histories.set(sessionId, journal.slice(0, at))
+      persistHistories()
       log({ ev: "recv", method, sessionId, messageId })
       send({
         id,
