@@ -161,6 +161,8 @@ export interface HarnessOptions {
   readonly bridgeName?: string
   /** The host's pending-permission surface, for the unattended-ask path. */
   readonly permissionWatch?: PermissionWatch
+  /** The explicit opt-in that admits an enabled pay-as-you-go top-up (§5). */
+  readonly allowPayg?: boolean
 }
 
 export interface Harness {
@@ -259,6 +261,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
           },
         }),
     ...(options.permissionWatch === undefined ? {} : { permissionWatch: options.permissionWatch }),
+    allowPayg: options.allowPayg ?? false,
     note: (event, data) => events.push(data === undefined ? { event } : { event, data }),
   })
 

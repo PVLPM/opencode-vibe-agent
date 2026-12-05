@@ -496,7 +496,13 @@ skill folder. The entry is the frontmatter split off the body, the pairing the h
   and `account/read` and requires: status `ready`; plan kind `chat`; an API-key view absent or of scope `vibe`; an
   identity id, and not the organisation-managed chat plan `Team` (personal accounts also report their own workspace
   and organisation); a budget view with `paygEnabled === false` exactly. Anything missing, malformed or unknown fails
-  closed before any prompt. Pay-as-you-go must be disabled in the account settings.
+  closed before any prompt. Pay-as-you-go must be disabled in the account settings unless `allowPayg` admits it.
+- `allowPayg` is the one explicit opt-in, off by default. `allowPayg: true` admits `paygEnabled === true` when every
+  other check passes; Mistral then bills whatever runs past the subscription allowance, and the plugin notes one
+  `allowance.payg` line (no id, token or usage number) when it admits such an account. It relaxes exactly that check:
+  an absent or malformed budget view still refuses, because the plugin must be able to read the account, and a
+  `paygEnabled` that is not a literal boolean still refuses with its value named. A value that is neither absent nor a
+  boolean fails activation, like `prestart`.
 - Honest ACP client identity; no paid-API fallback; the host retry veto stays.
 
 ## 6. Documented limitations

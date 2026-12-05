@@ -71,6 +71,57 @@ describe("the allowance", () => {
     // Only the literal `false` is evidence, so a string is not.
     expect(() => decideAllowance({ ...CHAT, budget: { ...NO_PAYG, paygEnabled: "false" } })).toThrow()
   })
+
+  test("the refusal names the opt-in that would admit an enabled top-up", () => {
+    expect(() => decideAllowance({ ...CHAT, budget: { ...NO_PAYG, paygEnabled: true } })).toThrow(
+      /`allowPayg: true`/,
+    )
+    // The default is explicit as well: an omitted options object is the same as `{ allowPayg: false }`.
+    expect(() => decideAllowance({ ...CHAT, budget: { ...NO_PAYG, paygEnabled: true } }, { allowPayg: false })).toThrow(
+      /pay-as-you-go is enabled/,
+    )
+  })
+})
+
+describe("the allowPayg opt-in", () => {
+  test("an enabled top-up is admitted when every other check passes", () => {
+    const payg = { ...CHAT, budget: { ...NO_PAYG, paygEnabled: true } }
+    expect(decideAllowance(payg, { allowPayg: true })).toEqual({ payg: true })
+    expect(decideAllowance({ ...payg, apiKey: { scope: "vibe" } }, { allowPayg: true })).toEqual({ payg: true })
+    expect(decideAllowance({ ...payg, apiKey: undefined }, { allowPayg: true })).toEqual({ payg: true })
+    // The default reports the top-up as off, so the caller never notes one.
+    expect(decideAllowance(CHAT)).toEqual({ payg: false })
+  })
+
+  test("it relaxes only the top-up check, never the ability to read the account", () => {
+    expect(() => decideAllowance({ ...CHAT, budget: undefined }, { allowPayg: true })).toThrow(/budget view/)
+    expect(() => decideAllowance({ ...CHAT, budget: null }, { allowPayg: true })).toThrow(/budget view/)
+  })
+
+  test("a malformed paygEnabled is refused even with the opt-in, and the value is named", () => {
+    expect(() =>
+      decideAllowance({ ...CHAT, budget: { ...NO_PAYG, paygEnabled: undefined } }, { allowPayg: true }),
+    ).toThrow(/paygEnabled is absent/)
+    expect(() =>
+      decideAllowance({ ...CHAT, budget: { ...NO_PAYG, paygEnabled: "false" } }, { allowPayg: true }),
+    ).toThrow(/paygEnabled is "false"/)
+    expect(() => decideAllowance({ ...CHAT, budget: { paygEnabled: "no" } }, { allowPayg: true })).toThrow(
+      /paygEnabled is "no"/,
+    )
+  })
+
+  test("every other refusal still applies with the opt-in", () => {
+    const payg = { ...CHAT, budget: { ...NO_PAYG, paygEnabled: true } }
+    expect(() => decideAllowance({ ...payg, status: "unavailable" }, { allowPayg: true })).toThrow(/account status/)
+    expect(() => decideAllowance({ ...payg, status: undefined }, { allowPayg: true })).toThrow(/account status/)
+    expect(() => decideAllowance({ ...payg, plan: { kind: "api" } }, { allowPayg: true })).toThrow(/plan kind/)
+    expect(() => decideAllowance({ ...payg, plan: { kind: "mistral_code" } }, { allowPayg: true })).toThrow(/plan kind/)
+    expect(() =>
+      decideAllowance({ ...payg, plan: { kind: "chat", name: "TEAM", title: "Team" } }, { allowPayg: true }),
+    ).toThrow(/managed deployment/)
+    expect(() => decideAllowance({ ...payg, apiKey: { scope: "workspace" } }, { allowPayg: true })).toThrow(/scope/)
+    expect(() => decideAllowance({ ...payg, apiKey: {} }, { allowPayg: true })).toThrow(/scope/)
+  })
 })
 
 describe("A3 the gate runs before any prompt", () => {
@@ -100,6 +151,37 @@ describe("A3 the gate runs before any prompt", () => {
     const result = await h.settle({ prompt: userPrompt("go") })
     expect(String((result.error as Error).message)).toMatch(/managed deployment/)
     expect(h.prompts()).toHaveLength(0)
+    await h.dispose()
+  })
+
+  test("an enabled top-up is refused by default, and admitted with the opt-in", async () => {
+    const account = { ...CHAT, budget: { ...NO_PAYG, paygEnabled: true } }
+    const refused = harness({ account, turns: [[{ text: "must not run" }]] })
+    const blocked = await refused.settle({ prompt: userPrompt("go") })
+    expect(blocked.error).toBeInstanceOf(Refused)
+    expect(String((blocked.error as Error).message)).toMatch(/`allowPayg: true`/)
+    expect(refused.prompts()).toHaveLength(0)
+    await refused.dispose()
+
+    const admitted = harness({ account, turns: [[{ text: "billed" }]] }, { allowPayg: true })
+    const result = await admitted.settle({ prompt: userPrompt("go") })
+    expect(result.error).toBeUndefined()
+    expect(admitted.prompts()).toHaveLength(1)
+    // The diagnostic says the opt-in admitted it; it never carries an id, a token or a number.
+    expect(admitted.events).toContainEqual({ event: "allowance.payg", data: { allowPayg: true } })
+    await admitted.dispose()
+  })
+
+  test("the opt-in still refuses a malformed budget before any prompt", async () => {
+    const h = harness(
+      { account: { ...CHAT, budget: { ...NO_PAYG, paygEnabled: "false" } }, turns: [[{ text: "must not run" }]] },
+      { allowPayg: true },
+    )
+    const result = await h.settle({ prompt: userPrompt("go") })
+    expect(result.error).toBeInstanceOf(Refused)
+    expect(String((result.error as Error).message)).toMatch(/paygEnabled is "false"/)
+    expect(h.prompts()).toHaveLength(0)
+    expect(h.events.some((event) => event.event === "allowance.payg")).toBe(false)
     await h.dispose()
   })
 

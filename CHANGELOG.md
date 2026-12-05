@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- The `allowPayg` plugin option, off by default. The credential gate still refuses an account whose pay-as-you-go
+  top-up is enabled, and `allowPayg: true` admits it when every other check passes — status `ready`, plan kind `chat`,
+  not Team, and a Vibe-scoped or absent key — with usage past the subscription allowance then billed by Mistral. The
+  opt-in relaxes only the top-up check: an absent or malformed budget view, another plan and a non-`ready` status still
+  refuse, and a `paygEnabled` that is not a literal boolean still refuses with its value named. A value that is neither
+  absent nor a boolean fails activation. When the gate admits such an account it notes one `allowance.payg` line,
+  without an account id, token or usage number.
+
 ## [0.3.1] — 2026-12-04
 
 ### Changed

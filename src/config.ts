@@ -248,6 +248,21 @@ export function isPrestart(value: unknown): value is boolean | undefined {
 export const PRESTART_REFUSAL = "vibe-agent: the `prestart` plugin option must be true or false"
 
 /**
+ * What an `allowPayg` value may be (ARCHITECTURE §5): absent, which means off, or a boolean,
+ * which means itself. A type guard for the same reason as `isPrestart`: the value keeps its
+ * type where it is read, and the call site decides what a wrong one costs.
+ */
+export function isAllowPayg(value: unknown): value is boolean | undefined {
+  return value === undefined || value === true || value === false
+}
+
+/**
+ * The one sentence an `allowPayg` value that is neither costs at activation. An explicit
+ * opt-in is never guessed from a stray string.
+ */
+export const ALLOW_PAYG_REFUSAL = "vibe-agent: the `allowPayg` plugin option must be true or false"
+
+/**
  * The name of the private stdio MCP server that exposes the allowlisted host
  * tools to Vibe. Vibe announces its tools as `mcp_<name>.<tool>` with the name
  * sanitised, so this name fixes the wire prefix the permission relay matches.
