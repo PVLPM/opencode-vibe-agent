@@ -120,6 +120,8 @@ export interface Launcher {
   readonly binary: string | undefined
   readonly args?: readonly string[]
   readonly env: NodeJS.ProcessEnv
+  /** Windows containment mode (ARCHITECTURE §3.5); absent is the Job Object. */
+  readonly containment?: "job" | "taskkill"
   /** Test seam for the containment refusal path. */
   readonly seam?: SpawnSeam
 }
@@ -147,6 +149,12 @@ export interface SessionOptions {
   readonly hostTools?: readonly string[]
   /** How the private bridge is run; required when `hostTools` is set. */
   readonly bridge?: BridgeOptions
+  /**
+   * Windows containment (ARCHITECTURE §3.5): absent and `"job"` own the child with
+   * a Job Object, where a child that cannot be contained is refused; `"taskkill"`
+   * is the explicit job-less opt-in. POSIX ignores it either way.
+   */
+  readonly containment?: "job" | "taskkill"
   /**
    * The host's permission surface (`ctx.permission.reply`), used to reject the
    * one request an ask on a parked bridged call published, as soon as it is
@@ -1606,6 +1614,7 @@ export class Sessions {
       args: launcher.args,
       cwd: entry.cwd,
       env: launcher.env,
+      containment: launcher.containment ?? this.options.containment,
       owner: this.owner,
       seam: launcher.seam,
       onUpdate: (notification) => this.update(entry, notification.sessionId, notification.update),
@@ -1648,6 +1657,7 @@ export class Sessions {
         args: launcher.args,
         cwd,
         env: launcher.env,
+        containment: launcher.containment ?? this.options.containment,
         owner: this.owner,
         seam: launcher.seam,
         onUpdate: (notification) => {

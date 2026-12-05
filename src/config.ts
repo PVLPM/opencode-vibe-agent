@@ -248,6 +248,22 @@ export function isPrestart(value: unknown): value is boolean | undefined {
 export const PRESTART_REFUSAL = "vibe-agent: the `prestart` plugin option must be true or false"
 
 /**
+ * What a `containment` value may be (ARCHITECTURE §3.5): absent, which means `"job"`, or
+ * one of the two modes. `"taskkill"` is the Windows opt-in to a job-less spawn; POSIX is
+ * unchanged, because its process group is the owner either way. A type guard like
+ * `isPrestart`, so the call site decides what a wrong value costs.
+ */
+export function isContainment(value: unknown): value is "job" | "taskkill" | undefined {
+  return value === undefined || value === "job" || value === "taskkill"
+}
+
+/**
+ * The one sentence a `containment` value that is neither costs at activation. A
+ * job-less spawn is never guessed from a stray string.
+ */
+export const CONTAINMENT_REFUSAL = 'vibe-agent: the `containment` plugin option must be "job" or "taskkill"'
+
+/**
  * The name of the private stdio MCP server that exposes the allowlisted host
  * tools to Vibe. Vibe announces its tools as `mcp_<name>.<tool>` with the name
  * sanitised, so this name fixes the wire prefix the permission relay matches.

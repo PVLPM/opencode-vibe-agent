@@ -29,7 +29,10 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
 2. The plugin writes no Vibe configuration and never answers a permission request with a Vibe grant.
 3. OpenCode evaluates every approval request Vibe sends (§4). Nothing is presented as enforced that is not enforced;
    what bypasses OpenCode is documented at setup.
-4. Fail closed only where the design requires it: credentials and billing (§5), containment (§3.5).
+4. Fail closed only where the design requires it: credentials and billing (§5), containment (§3.5). Containment still
+   fails closed by default — a Windows child that cannot be assigned to a Job Object is never started — and the
+   `containment: "taskkill"` option is the one documented opt-out, available only on Windows where it also gives up the
+   guarantee that a crashed host takes the tree with it.
 5. No second permission engine, no agent harness, no flags or dormant modes.
 
 ## 3. Architecture
@@ -226,6 +229,11 @@ the model reads the text render alone.
   taken back: that turn is closing on it, and the host sends the message next.
 - `session.deleted`, dispose and child crash terminate the job; kill-on-close covers a plugin crash. No Vibe process the
   plugin did not start is ever signalled.
+- `containment: "taskkill"` is the explicit Windows opt-in for a host whose runtime cannot create a Job Object (no
+  `bun:ffi`). The child is started without one, and teardown runs `taskkill /PID <pid> /T /F` and reports it gone only
+  when its own exit was observed; a missing Windows Job Object is otherwise the §2.4 refusal, unchanged. The opt-in
+  gives up kill-on-close: a host that crashes leaves the job-less child and its descendants running, and the plugin says
+  so at activation (`containment.taskkill`). POSIX spawning is unchanged, because its process group is the owner there.
 
 ### 3.6 Streaming and usage
 ACP updates map to OpenCode stream parts once each: text, reasoning, provider-executed tool calls (announced on first

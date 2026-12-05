@@ -62,6 +62,8 @@ export interface AcpClientInput {
   readonly args?: readonly string[]
   readonly cwd: string
   readonly env: NodeJS.ProcessEnv
+  /** Windows containment mode (ARCHITECTURE §3.5); absent is the Job Object. */
+  readonly containment?: "job" | "taskkill"
   readonly onUpdate: (notification: SessionUpdateNotification) => void
   /**
    * Vibe's own retry notice, while it is retrying this turn's model call. It is an
@@ -146,6 +148,7 @@ export class AcpClient {
         ...(input.args ? { args: input.args } : {}),
         cwd: input.cwd,
         env: input.env,
+        containment: input.containment,
         ...(input.owner === undefined ? {} : { owner: input.owner }),
       },
       input.seam ?? {},

@@ -156,6 +156,51 @@ describe.skipIf(!WINDOWS)("the Windows job object", () => {
   })
 })
 
+describe.skipIf(!WINDOWS)("the taskkill containment option", () => {
+  test("opting in skips the job factory and confirms an observed exit", async () => {
+    const pidFile = join(dir(), "pid")
+    const spawned = spawn(
+      { ...input([HANG, pidFile]), containment: "taskkill" },
+      {
+        contain: () => undefined,
+        taskkill: (pid) => {
+          process.kill(pid, "SIGKILL")
+        },
+      },
+    )
+    expect(spawned.job).toBeUndefined()
+    expect(running()).toBe(1)
+    const pid = Number(await waitFor(() => read(pidFile)))
+    const teardown = await stop(spawned.child, 500)
+    expect(teardown.confirmed).toBe(true)
+    expect(running()).toBe(0)
+    expect(alive(pid)).toBe(false)
+  })
+
+  test("a stop reports unconfirmed when the exit is not observed", async () => {
+    const spawned = spawn(
+      { ...input([HANG, join(dir(), "pid")]), containment: "taskkill" },
+      {
+        contain: () => undefined,
+        // A short budget keeps this case fast; absent it is the production teardown bound.
+        teardownMs: 200,
+        taskkill: () => {},
+      },
+    )
+    const teardown = await stop(spawned.child, 50)
+    expect(teardown.confirmed).toBe(false)
+    expect(teardown.note).toContain("exit was not observed")
+    // The registration is kept, so a later stop may retry instead of trusting the failure.
+    expect(running()).toBe(1)
+    // End the child outside the teardown's short test budget, then let the retry read the
+    // observed exit: only an exit this call can see ever counts as confirmed.
+    spawned.child.kill("SIGKILL")
+    await waitFor(() => (spawned.child.exitCode !== null || spawned.child.signalCode !== null ? true : undefined))
+    expect((await stop(spawned.child, 0)).confirmed).toBe(true)
+    expect(running()).toBe(0)
+  })
+})
+
 describe.skipIf(WINDOWS)("the POSIX process group", () => {
   test("the group is signalled, even after the root exits", async () => {
     const root = dir()
@@ -172,6 +217,20 @@ describe.skipIf(WINDOWS)("the POSIX process group", () => {
     // that timing, not the contention, so the check waits for the pid to disappear
     // within a bound instead — and still fails if the group was never signalled.
     expect(await waitFor(() => (alive(grandchild) ? undefined : true))).toBe(true)
+  })
+
+  test(`containment: "taskkill" does not change POSIX spawning`, async () => {
+    const spawned = spawn(
+      { ...input([HANG, join(dir(), "pid")]), containment: "taskkill" },
+      {
+        contain: () => {
+          throw new Error("the Windows containment factory must not run on POSIX")
+        },
+      },
+    )
+    expect(spawned.job).toBeUndefined()
+    expect((await stop(spawned.child, 50)).confirmed).toBe(true)
+    expect(running()).toBe(0)
   })
 })
 
