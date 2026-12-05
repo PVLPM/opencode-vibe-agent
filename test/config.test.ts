@@ -9,7 +9,14 @@
 
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
-import { CLIENT_INFO, PACKAGE_NAME, PRESTART_REFUSAL, isPrestart } from "../src/config.ts"
+import {
+  ALLOW_PAYG_REFUSAL,
+  CLIENT_INFO,
+  PACKAGE_NAME,
+  PRESTART_REFUSAL,
+  isAllowPayg,
+  isPrestart,
+} from "../src/config.ts"
 
 /** The manifest this package ships as, read independently of the plugin. */
 const MANIFEST = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
@@ -45,5 +52,24 @@ describe("the prestart option", () => {
     // Activation raises this exact sentence, so it is what a user has to act on. A stray
     // string is a configuration error, never a silently enabled spare.
     expect(PRESTART_REFUSAL).toBe("vibe-agent: the `prestart` plugin option must be true or false")
+  })
+})
+
+describe("the allowPayg option", () => {
+  // Same shape as `prestart`: absent and either boolean are usable, and the call site
+  // resolves absent to off, which the guard cannot say.
+  test.each([
+    [undefined, true],
+    [true, true],
+    [false, true],
+    ["true", false],
+    [1, false],
+    [null, false],
+  ])("isAllowPayg(%p) is %p", (value, expected) => {
+    expect(isAllowPayg(value)).toBe(expected)
+  })
+
+  test("the refusal names the option and keeps the gate off by default", () => {
+    expect(ALLOW_PAYG_REFUSAL).toBe("vibe-agent: the `allowPayg` plugin option must be true or false")
   })
 })
