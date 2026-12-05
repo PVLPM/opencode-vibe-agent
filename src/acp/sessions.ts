@@ -150,6 +150,13 @@ export interface SessionOptions {
   /** How the private bridge is run; required when `hostTools` is set. */
   readonly bridge?: BridgeOptions
   /**
+   * Admits an account whose pay-as-you-go top-up is enabled (ARCHITECTURE §5).
+   * Off by default: only a literal `paygEnabled: false` passes, and every other
+   * answer refuses before any prompt. An explicit `true` relaxes that one check,
+   * never the ability to read the account.
+   */
+  readonly allowPayg?: boolean
+  /**
    * Windows containment (ARCHITECTURE §3.5): absent and `"job"` own the child with
    * a Job Object, where a child that cannot be contained is refused; `"taskkill"`
    * is the explicit job-less opt-in. POSIX ignores it either way.
@@ -568,10 +575,21 @@ export function requireIdentity(identity: Record<string, unknown>): void {
  * The allowance gate of §5, as data: `status` `ready` (Vibe answers it only for its
  * own inference backend, `vibe/app_server/_account.py:402-421`), plan kind `chat`,
  * a Vibe-scoped or absent `apiKey`, and `budget.paygEnabled` literally `false`.
- * Everything else fails closed before any prompt: this provider never bills, so any
- * other answer is another allowance.
+ * Everything else fails closed before any prompt: by default this provider never lets
+ * usage bill, so any other answer is another allowance.
+ *
+ * `options.allowPayg` is the one explicit opt-in: an enabled top-up is admitted when
+ * every other check passes, and Mistral bills whatever runs past the allowance. It
+ * never relaxes the ability to read the account, so an absent or malformed budget
+ * view still refuses, and a `paygEnabled` that is not a literal boolean is refused
+ * with the value named. The answer says whether such a top-up was the one admitted,
+ * so the caller can say so once.
  */
-export function decideAllowance(account: Record<string, unknown>): void {
+export function decideAllowance(
+  account: Record<string, unknown>,
+  options: { readonly allowPayg?: boolean } = {},
+): { readonly payg: boolean } {
+  const allowPayg = options.allowPayg === true
   if (account.status !== "ready") {
     throw new Refused(
       `vibe-agent: Vibe reports the account status ` +
@@ -615,21 +633,39 @@ export function decideAllowance(account: Record<string, unknown>): void {
   const budget = account.budget
   if (!budget || typeof budget !== "object") {
     throw new Refused(
-      "vibe-agent: Vibe could not confirm that pay-as-you-go is off for this account; this provider refuses to " +
-        "run without that confirmation. Check the account at admin.mistral.ai, confirm pay-as-you-go is off, " +
-        "then retry. The account answer carried no budget view, which is what Vibe reports when its billing " +
-        "read fails or exceeds its grace period, and also when the plan has no Vibe budget to report.",
+      allowPayg
+        ? "vibe-agent: Vibe could not read a budget view for this account, so whether pay-as-you-go is on cannot " +
+            "be established. The plugin option `allowPayg` relaxes only the top-up check, never the ability to read " +
+            "the account, so this provider refuses to run. Check the account at admin.mistral.ai and retry."
+        : "vibe-agent: Vibe could not confirm that pay-as-you-go is off for this account; this provider refuses to " +
+            "run without that confirmation. Check the account at admin.mistral.ai, confirm pay-as-you-go is off, " +
+            "then retry. The account answer carried no budget view, which is what Vibe reports when its billing " +
+            "read fails or exceeds its grace period, and also when the plan has no Vibe budget to report.",
     )
   }
   const payg = (budget as Record<string, unknown>).paygEnabled
-  if (payg !== false) {
+  if (payg === true) {
+    if (allowPayg) return { payg: true }
     throw new Refused(
-      `vibe-agent: Vibe reports ` +
-        `${payg === true ? "pay-as-you-go is enabled" : "no pay-as-you-go setting"} on this Mistral account; ` +
-        "this provider refuses to run so usage can never spill into paid billing. Turn pay-as-you-go off for " +
-        "Vibe in the Mistral console and retry.",
+      "vibe-agent: Vibe reports pay-as-you-go is enabled on this Mistral account; this provider refuses to run " +
+        "so usage can never spill into paid billing. Turn pay-as-you-go off for Vibe in the Mistral console and " +
+        "retry, or set the plugin option `allowPayg: true` to admit an enabled top-up (usage past the allowance " +
+        "is then billed by Mistral).",
     )
   }
+  if (payg !== false) {
+    throw new Refused(
+      allowPayg
+        ? `vibe-agent: Vibe reports no pay-as-you-go setting on this Mistral account ` +
+            `(budget.paygEnabled is ${payg === undefined ? "absent" : JSON.stringify(payg)}), and only a literal ` +
+            "boolean counts, so an enabled top-up cannot be established. This provider refuses to run. Turn " +
+            "pay-as-you-go off for Vibe in the Mistral console and retry."
+        : "vibe-agent: Vibe reports no pay-as-you-go setting on this Mistral account; this provider refuses to run " +
+            "so usage can never spill into paid billing. Turn pay-as-you-go off for Vibe in the Mistral console " +
+            "and retry.",
+    )
+  }
+  return { payg: false }
 }
 
 export class Sessions {
@@ -2009,7 +2045,12 @@ export class Sessions {
     const sessionId = entry.vibeSessionId ?? ""
     try {
       requireIdentity(await client.readIdentity(sessionId))
-      decideAllowance(await client.readAccount(sessionId))
+      const account = await client.readAccount(sessionId)
+      const admitted = decideAllowance(account, { allowPayg: this.options.allowPayg === true })
+      // One line when the opt-in admitted an enabled top-up: never the account, a
+      // token or a usage number, only that this turn is billed past the allowance
+      // (ARCHITECTURE §5).
+      if (admitted.payg) this.note("allowance.payg", { allowPayg: true })
     } catch (error) {
       if (live.fenced.value) throw cancelled()
       if (error instanceof Refused) throw error

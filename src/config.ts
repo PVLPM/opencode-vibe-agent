@@ -248,6 +248,21 @@ export function isPrestart(value: unknown): value is boolean | undefined {
 export const PRESTART_REFUSAL = "vibe-agent: the `prestart` plugin option must be true or false"
 
 /**
+ * What an `allowPayg` value may be (ARCHITECTURE §5): absent, which means off, or a boolean,
+ * which means itself. A type guard for the same reason as `isPrestart`: the value keeps its
+ * type where it is read, and the call site decides what a wrong one costs.
+ */
+export function isAllowPayg(value: unknown): value is boolean | undefined {
+  return value === undefined || value === true || value === false
+}
+
+/**
+ * The one sentence an `allowPayg` value that is neither costs at activation. An explicit
+ * opt-in is never guessed from a stray string.
+ */
+export const ALLOW_PAYG_REFUSAL = "vibe-agent: the `allowPayg` plugin option must be true or false"
+
+/**
  * What a `containment` value may be (ARCHITECTURE §3.5): absent, which means `"job"`, or
  * one of the two modes. `"taskkill"` is the Windows opt-in to a job-less spawn; POSIX is
  * unchanged, because its process group is the owner either way. A type guard like

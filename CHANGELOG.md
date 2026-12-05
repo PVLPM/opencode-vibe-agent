@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- The `allowPayg` plugin option, off by default. The credential gate still refuses an account whose pay-as-you-go
+  top-up is enabled, and `allowPayg: true` admits it when every other check passes — status `ready`, plan kind `chat`,
+  not Team, and a Vibe-scoped or absent key — with usage past the subscription allowance then billed by Mistral. The
+  opt-in relaxes only the top-up check: an absent or malformed budget view, another plan and a non-`ready` status still
+  refuse, and a `paygEnabled` that is not a literal boolean still refuses with its value named. A value that is neither
+  absent nor a boolean fails activation. When the gate admits such an account it notes one `allowance.payg` line,
+  without an account id, token or usage number.
 - The `containment` plugin option, `"job"` by default. On Windows a Job Object still owns the child and a child that
   cannot be contained is never started; `containment: "taskkill"` is the explicit job-less opt-in for a host without
   `bun:ffi`, where teardown runs `taskkill /PID <pid> /T /F` and reports the child gone only when its own exit was

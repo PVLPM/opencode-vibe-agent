@@ -38,6 +38,8 @@ import {
   VIBE_OUTDATED,
   WAKE_CHANNEL,
   PRESTART_REFUSAL,
+  ALLOW_PAYG_REFUSAL,
+  isAllowPayg,
   CONTAINMENT_REFUSAL,
   isContainment,
   isPrestart,
@@ -109,6 +111,12 @@ export default Plugin.define({
       const raw = options.prestart
       if (!isPrestart(raw)) throw new Error(PRESTART_REFUSAL)
       const prestart = raw ?? true
+      // Opt-in, off by default (ARCHITECTURE §5): an enabled pay-as-you-go top-up is
+      // refused unless the operator says otherwise, and a value that is not a boolean
+      // fails activation rather than silently turning the gate off.
+      const rawAllowPayg = options.allowPayg
+      if (!isAllowPayg(rawAllowPayg)) throw new Error(ALLOW_PAYG_REFUSAL)
+      const allowPayg = rawAllowPayg ?? false
       // Windows containment (ARCHITECTURE §3.5): absent is the Job Object, and a child
       // that cannot be assigned to one is refused. `"taskkill"` is the explicit opt-in
       // to a job-less spawn, read and validated before any child is started on it. What
@@ -167,6 +175,7 @@ export default Plugin.define({
           ctx.permission.assert(input as unknown as Parameters<typeof ctx.permission.assert>[0]),
         ...(hostTools === undefined ? {} : { hostTools }),
         ...(bridge === undefined ? {} : { bridge }),
+        allowPayg,
         containment,
         // The permission surface, used only to reject the one request an unattended ask
         // for a bridged tool published, as soon as it is published.

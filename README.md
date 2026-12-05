@@ -29,7 +29,8 @@ policy of its own.
   or older runtime does not fail activation: the provider registers one placeholder model (`vibe-not-installed` /
   `vibe-outdated`) whose reply is the command that fixes it. Keep this install your own: `uv tool install mistral-vibe`
   puts `vibe-acp` in `~/.local/bin`, and another application's managed copy is upgraded on that application's schedule.
-- **A Vibe subscription** with pay-as-you-go **disabled** — see [Sign in](#sign-in-once).
+- **A Vibe subscription** with pay-as-you-go **disabled** — see [Sign in](#sign-in-once). The `allowPayg` option
+  admits an account whose top-up is enabled instead, and Mistral then bills usage past 100% of the allowance.
 - **Bun** on the host that runs OpenCode. The Windows containment path uses `bun:ffi` and fails closed when the runtime
   cannot provide it.
 
@@ -84,6 +85,7 @@ restart. The provider appears as **Vibe Agent** (`vibe-agent`).
 | `prestart` | boolean | On by default. Starts one `vibe-acp` at activation and completes its handshake, so a session's first message does not wait for the runtime to boot. See below, including what it costs. |
 | `hostTools` | string array, or `null` | On by default, and by default it exposes whatever tools OpenCode passes the provider, minus the ones Vibe already has (`bash`, `shell`, `read`, `write`, `edit`, `patch`, `multiedit`, `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `task`). An explicit array is an allowlist by name. `[]` or `null` turns off the bridge and only the bridge: no bridge process, no MCP server, no host-tool hooks. The AGENTS.md de-dup, the 3.2.0 floor and the `thought_level` lookup apply either way. See below. |
 | `bridgeBinary` | absolute path | The JavaScript runtime that runs the private host-tool bridge. Must be an absolute path to an existing file — anything else fails activation. Defaults to `node` on `PATH`; with no runtime at all the bridge is disabled with a `hostTools.disabled` log line and everything else keeps working. |
+| `allowPayg` | boolean | Off by default: a prompt is refused when Vibe reports `budget.paygEnabled` anything but `false`. `true` admits an account whose pay-as-you-go top-up is enabled, and Mistral then bills usage past 100% of the subscription allowance. It relaxes only the top-up check: an absent or malformed budget view, another plan, the Team plan, a non-Vibe key and a non-`ready` status still refuse. A value that is neither `true` nor `false` fails activation. See [What the credential gate verifies](#what-the-credential-gate-verifies). |
 | `containment` | `"job"`, or `"taskkill"` | `"job"` by default. On Windows the child is assigned to a Job Object before the first ACP byte, and a child that cannot be contained is never started. `"taskkill"` opts into a job-less spawn on Windows, for a host without `bun:ffi`: teardown then runs `taskkill /PID <pid> /T /F` and the child's own exit is the only confirmation. That gives up kill-on-close, so a host that crashes leaves the child and its descendants running. POSIX ignores the option. Any value other than `"job"` or `"taskkill"` fails activation. |
 
 `containment` keeps the default fail-closed: on a Windows host without `bun:ffi` a Vibe child is refused unless
@@ -203,7 +205,8 @@ cd opencode-vibe-agent && bun install
    from that run's home `.env`. The plugin reads nothing, stores nothing and copies nothing.
 3. **Turn off pay-as-you-go billing** for that account. The plugin refuses to send a prompt when Vibe reports
    `budget.paygEnabled` anything other than `false`, so an enabled top-up stops the provider rather than billing you
-   past the subscription.
+   past the subscription. To run with the top-up enabled instead, set the plugin option `allowPayg: true`: the request
+   is then admitted, and Mistral bills usage past 100% of the subscription allowance.
 4. Add the plugin entry and restart OpenCode.
 
 The child inherits your environment with exactly one name removed: `MISTRAL_API_KEY`. Vibe then selects the credential
@@ -223,7 +226,11 @@ extensions — `_identity/read` and `_account/read` — and requires all of:
 - **the credential is Vibe's** — either an `apiKey` view whose scope is `vibe` (what the official sign-in stores) or no
   `apiKey` at all, which is Vibe's own user token;
 - **`budget.paygEnabled === false`**, literally. A budget view that is absent or malformed is not evidence that
-  pay-as-you-go is off, so the request is refused before any prompt rather than risk billing past the allowance.
+  pay-as-you-go is off, so the request is refused before any prompt rather than risk billing past the allowance. With
+  the `allowPayg: true` plugin option an enabled top-up (`paygEnabled === true`) is admitted instead; it is an explicit
+  opt-in, off by default, and Mistral then bills usage past the subscription allowance. The opt-in relaxes only this
+  check: a budget view that is absent or malformed still refuses, because a value that is not a literal boolean is not
+  evidence either way.
 
 Anything missing or malformed fails closed. What the gate does **not** verify is the remaining allowance: Vibe enforces
 that itself and a quota error surfaces as Vibe reports it.
