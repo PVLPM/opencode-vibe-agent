@@ -12,6 +12,9 @@
 //             just started and throws: a containment that cannot be proven is a
 //             refusal, never a fallback. Teardown is `TerminateJobObject`, then a
 //             bounded wait for `ActiveProcesses == 0`, then the handle is closed.
+//             `containment: "taskkill"` is the explicit opt-in to no job at all:
+//             teardown runs `taskkill /PID <pid> /T /F` and reports the child gone
+//             only when its own exit was observed (§3.5).
 //   POSIX   — the child is spawned detached, so its pid is its process group id
 //             and the whole group is signalled even after the root exited.
 //
@@ -30,6 +33,14 @@ const POLL_MS = 25
 interface Registration {
   /** Windows tree containment. Absent on POSIX, where the group is the owner. */
   readonly job?: Job
+  /**
+   * The job-less Windows teardown of a `containment: "taskkill"` child. A missing
+   * `job` with this set is the opt-in; a registration with neither was not started
+   * by this process and is never signalled.
+   */
+  readonly taskkill?: TaskkillRunner
+  /** Test seam: a shorter wait for the job-less teardown; absent uses the budget. */
+  readonly teardownMs?: number
   /**
    * The instance that started this child. Normal disposal stops the children of
    * its own owner only: a second `Sessions` object, or model discovery, must not
@@ -71,6 +82,10 @@ function installExitHook() {
       }
       const pid = child.pid
       if (pid === undefined) continue
+      // A negative pid names a POSIX process group. A job-less Windows child has no
+      // kernel ownership to release and no event loop left to await `taskkill`, so it
+      // is left to the host's exit — the documented cost of `containment: "taskkill"`.
+      if (process.platform === "win32") continue
       try {
         process.kill(-pid, "SIGKILL")
       } catch {
@@ -85,14 +100,31 @@ export interface SpawnInput {
   readonly args?: readonly string[]
   readonly cwd: string
   readonly env: NodeJS.ProcessEnv
+  /**
+   * Windows containment (ARCHITECTURE §3.5). Absent and `"job"` are the same: the
+   * child is assigned to a Job Object, and a child that cannot be contained is
+   * never run. `"taskkill"` opts into a job-less spawn whose teardown runs
+   * `taskkill /T /F`; it has no effect on POSIX.
+   */
+  readonly containment?: "job" | "taskkill"
   /** The instance taking ownership; `stopAll(owner)` stops only that owner's children. */
   readonly owner?: symbol
 }
+
+/** The job-less Windows teardown kill, injectable so a test can prove an unobserved exit. */
+export type TaskkillRunner = (pid: number) => Promise<void> | void
 
 /** The containment factory, injectable so a test can prove the refusal path. */
 export interface SpawnSeam {
   /** `null` reports "no containment available"; absent uses the real one. */
   readonly contain?: ((pid: number | undefined) => Job | undefined) | null
+  /**
+   * The job-less teardown helper. Absent runs `taskkill /PID <pid> /T /F`; a runner
+   * that does nothing leaves the child running, so the teardown stays unconfirmed.
+   */
+  readonly taskkill?: TaskkillRunner
+  /** Test seam: the job-less teardown's total wait; absent uses `TEARDOWN_BUDGET_MS`. */
+  readonly teardownMs?: number
 }
 
 function delay(ms: number): Promise<void> {
@@ -146,6 +178,33 @@ export interface Spawned {
 }
 
 /**
+ * The real job-less teardown helper. `SystemRoot` is where Windows keeps its own
+ * binaries; a host that does not set it falls back to `taskkill` on `PATH`. The
+ * helper is a child process of ours, awaited through `settles`, so a slow or
+ * missing taskkill never blocks the host's event loop.
+ */
+function runTaskkill(pid: number): Promise<void> {
+  const root = process.env.SystemRoot
+  const helper = root === undefined || root.length === 0 ? "taskkill" : `${root}\\System32\\taskkill.exe`
+  let tool: ChildProcess
+  try {
+    tool = nodeSpawn(helper, ["/PID", String(pid), "/T", "/F"], {
+      stdio: "ignore",
+      shell: false,
+      windowsHide: true,
+    })
+  } catch {
+    // A helper that cannot be started is a kill that did not happen; the caller
+    // still waits for the child's own exit and reports what it observed.
+    return Promise.resolve()
+  }
+  return new Promise<void>((resolve) => {
+    tool.once("exit", () => resolve())
+    tool.once("error", () => resolve())
+  })
+}
+
+/**
  * Starts the child and takes ownership of its tree before returning. Throws
  * `ContainmentError` — after killing the child it just started — when ownership
  * cannot be established on Windows.
@@ -167,6 +226,14 @@ export function spawn(input: SpawnInput, seam: SpawnSeam = {}): Spawned {
     return { child }
   }
 
+  // The documented opt-in (ARCHITECTURE §3.5): no job is created or assigned, and the
+  // child is owned only by the taskkill teardown below. The default path is untouched.
+  if (input.containment === "taskkill") {
+    const taskkill = seam.taskkill ?? runTaskkill
+    registry.set(child, { taskkill, owner: input.owner, teardownMs: seam.teardownMs })
+    return { child, job: undefined }
+  }
+
   const factory = seam.contain === null ? undefined : (seam.contain ?? contain)
   let job: Job | undefined
   try {
@@ -183,7 +250,10 @@ export function spawn(input: SpawnInput, seam: SpawnSeam = {}): Spawned {
     throw new ContainmentError(
       "vibe-agent: this build cannot contain a Vibe child in a Windows Job Object " +
         "(Bun FFI, CreateJobObjectW or AssignProcessToJobObject failed, or a parent job refuses nesting), " +
-        "so the provider refuses to run",
+        "so the provider refuses to run. " +
+        '`containment: "taskkill"` is the opt-in that starts the child without a job, and it gives up ' +
+        "kill-on-close: teardown then kills the tree by pid with taskkill /T /F, and a host that crashes " +
+        "leaves the child and its descendants running.",
     )
   }
   registry.set(child, input.owner === undefined ? { job } : { job, owner: input.owner })
@@ -202,7 +272,11 @@ function killRoot(child: ChildProcess) {
 }
 
 export interface Teardown {
-  /** The child and everything it started are confirmed gone. */
+  /**
+   * What this teardown proved. The Job Object and POSIX paths prove the tree is empty; the
+   * job-less `taskkill` path proves only the child's own exit, so a descendant the kill
+   * missed is still loose while the teardown counts as confirmed.
+   */
   readonly confirmed: boolean
   /** What could not be guaranteed, for the diagnostic path. */
   readonly note?: string
@@ -211,7 +285,10 @@ export interface Teardown {
 /** One teardown's time budget, shared by its kill and its verification. */
 class Budget {
   private readonly until: number
-  constructor(readonly total = TEARDOWN_BUDGET_MS) {
+  readonly total: number
+
+  constructor(total = TEARDOWN_BUDGET_MS) {
+    this.total = total
     this.until = Date.now() + total
   }
   get left(): number {
@@ -268,6 +345,41 @@ async function windows(child: ChildProcess, job: Job, budget: Budget): Promise<T
 }
 
 /**
+ * A job-less Windows child (`containment: "taskkill"`): there is no kernel
+ * ownership to terminate, so the tree is killed with `taskkill /T /F` and the
+ * child's own exit is the only proof. A teardown that never observes that exit is
+ * reported unconfirmed: a descendant taskkill could no longer see is never
+ * claimed gone. The registration and the retry path are kept, exactly like a job
+ * whose emptiness could not be proven.
+ */
+async function taskkill(child: ChildProcess, pid: number, budget: Budget, run: TaskkillRunner): Promise<Teardown> {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    registry.delete(child)
+    settled.add(child)
+    return { confirmed: true, note: "the child had already exited" }
+  }
+  // The exit event is the only proof; attaching before the kill means a child that ends
+  // between the two still resolves this wait instead of leaving it for the budget.
+  const exited = new Promise<void>((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) return resolve()
+    child.once("exit", () => resolve())
+  })
+  // `settles` treats a rejecting or throwing runner as settled too: the exit below is
+  // what decides, and a helper that failed cannot confirm anything by itself.
+  await settles(Promise.resolve().then(() => run(pid)), budget.left)
+  await settles(exited, budget.left)
+  if (child.exitCode === null && child.signalCode === null) {
+    return {
+      confirmed: false,
+      note: "the taskkill child's exit was not observed, so its ownership is unconfirmed",
+    }
+  }
+  registry.delete(child)
+  settled.add(child)
+  return { confirmed: true, note: "taskkill ended the child" }
+}
+
+/**
  * stdin EOF, a bounded grace wait, then the whole tree. Single-flight: every
  * caller for one child — the fence, a retirement and `stopAll` — joins the same
  * teardown, so a second kill cannot race the first or observe a half-closed tree.
@@ -295,8 +407,8 @@ async function teardown(child: ChildProcess, grace: number): Promise<Teardown> {
     settled.add(child)
     return { confirmed: true }
   }
-  const budget = new Budget()
   const registration = registry.get(child)
+  const budget = new Budget(registration?.teardownMs)
   const exited = () => child.exitCode !== null || child.signalCode !== null
 
   if (!exited() && budget.left > 0) {
@@ -321,8 +433,10 @@ async function teardown(child: ChildProcess, grace: number): Promise<Teardown> {
   }
 
   const job = registration?.job
-  if (!job) return { confirmed: false, note: "no job object was recorded for this child" }
-  return windows(child, job, budget)
+  if (job) return windows(child, job, budget)
+  const run = registration?.taskkill
+  if (run) return taskkill(child, pid, budget, run)
+  return { confirmed: false, note: "no job object was recorded for this child" }
 }
 
 /**

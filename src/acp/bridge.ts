@@ -142,13 +142,14 @@ export class Bridge {
   private readonly name: string
   /** Where this generation listens; fixed for the life of the instance. */
   private readonly endpoint: BridgeEndpoint
+  readonly options: BridgeOptions
+  private readonly handlers: BridgeHandlers
 
-  constructor(
-    readonly options: BridgeOptions,
-    private readonly handlers: BridgeHandlers,
-  ) {
-    // Named in the constructor body: a field initializer would run before the parameter
-    // property `options` exists.
+  constructor(options: BridgeOptions, handlers: BridgeHandlers) {
+    this.options = options
+    this.handlers = handlers
+    // Named in the constructor body: `options` is a constructor parameter, and a
+    // field initializer would run before the body assigns it.
     this.name = options.name ?? randomBytes(8).toString("hex")
     this.endpoint = bridgeEndpoint(process.platform, tmpdir(), this.name)
   }

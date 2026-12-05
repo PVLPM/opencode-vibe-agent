@@ -12,9 +12,11 @@ import { readFileSync } from "node:fs"
 import {
   ALLOW_PAYG_REFUSAL,
   CLIENT_INFO,
+  CONTAINMENT_REFUSAL,
   PACKAGE_NAME,
   PRESTART_REFUSAL,
   isAllowPayg,
+  isContainment,
   isPrestart,
 } from "../src/config.ts"
 
@@ -71,5 +73,27 @@ describe("the allowPayg option", () => {
 
   test("the refusal names the option and keeps the gate off by default", () => {
     expect(ALLOW_PAYG_REFUSAL).toBe("vibe-agent: the `allowPayg` plugin option must be true or false")
+  })
+})
+
+describe("the containment option", () => {
+  // Absent is the Job Object; only the two named modes are usable, and the call site
+  // resolves absent to "job", which the guard cannot say. A stray string is activation's
+  // refusal, never a silent job-less spawn.
+  test.each([
+    [undefined, true],
+    ["job", true],
+    ["taskkill", true],
+    ["none", false],
+    ["", false],
+    [true, false],
+    [null, false],
+    ["taskkill ", false],
+  ])("isContainment(%p) is %p", (value, expected) => {
+    expect(isContainment(value)).toBe(expected)
+  })
+
+  test("the refusal names the option and both values it takes", () => {
+    expect(CONTAINMENT_REFUSAL).toBe('vibe-agent: the `containment` plugin option must be "job" or "taskkill"')
   })
 })

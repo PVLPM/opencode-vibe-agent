@@ -62,6 +62,8 @@ export interface AcpClientInput {
   readonly args?: readonly string[]
   readonly cwd: string
   readonly env: NodeJS.ProcessEnv
+  /** Windows containment mode (ARCHITECTURE §3.5); absent is the Job Object. */
+  readonly containment?: "job" | "taskkill"
   readonly onUpdate: (notification: SessionUpdateNotification) => void
   /**
    * Vibe's own retry notice, while it is retrying this turn's model call. It is an
@@ -129,10 +131,16 @@ export class AcpClient {
   /** What this runtime said it takes; text only until `initialize` says otherwise. */
   private runtime: RuntimeCapabilities = TEXT_ONLY
 
+  private readonly child: ChildProcess
+  private readonly job?: { active(): number | undefined; terminate(): void }
+
   private constructor(
-    private readonly child: ChildProcess,
-    private readonly job?: { active(): number | undefined; terminate(): void },
-  ) {}
+    child: ChildProcess,
+    job?: { active(): number | undefined; terminate(): void },
+  ) {
+    this.child = child
+    this.job = job
+  }
 
   /**
    * Starts the child and connects. The child is already contained when this
@@ -146,6 +154,7 @@ export class AcpClient {
         ...(input.args ? { args: input.args } : {}),
         cwd: input.cwd,
         env: input.env,
+        containment: input.containment,
         ...(input.owner === undefined ? {} : { owner: input.owner }),
       },
       input.seam ?? {},

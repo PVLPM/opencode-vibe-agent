@@ -15,6 +15,12 @@ All notable changes to this project are documented here. The format follows
   refuse, and a `paygEnabled` that is not a literal boolean still refuses with its value named. A value that is neither
   absent nor a boolean fails activation. When the gate admits such an account it notes one `allowance.payg` line,
   without an account id, token or usage number.
+- The `containment` plugin option, `"job"` by default. On Windows a Job Object still owns the child and a child that
+  cannot be contained is never started; `containment: "taskkill"` is the explicit job-less opt-in for a host without
+  `bun:ffi`, where teardown runs `taskkill /PID <pid> /T /F` and reports the child gone only when its own exit was
+  observed. The opt-in gives up kill-on-close, so a host crash can leave the child and its descendants running, and a
+  Windows host logs one `containment.taskkill` line at activation saying so. POSIX is unchanged, and any value other
+  than `"job"` or `"taskkill"` fails activation.
 
 ## [0.3.1] — 2026-12-04
 

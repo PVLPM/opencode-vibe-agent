@@ -40,6 +40,8 @@ import {
   PRESTART_REFUSAL,
   ALLOW_PAYG_REFUSAL,
   isAllowPayg,
+  CONTAINMENT_REFUSAL,
+  isContainment,
   isPrestart,
   type HostToolsDecision,
 } from "./config.ts"
@@ -115,6 +117,20 @@ export default Plugin.define({
       const rawAllowPayg = options.allowPayg
       if (!isAllowPayg(rawAllowPayg)) throw new Error(ALLOW_PAYG_REFUSAL)
       const allowPayg = rawAllowPayg ?? false
+      // Windows containment (ARCHITECTURE §3.5): absent is the Job Object, and a child
+      // that cannot be assigned to one is refused. `"taskkill"` is the explicit opt-in
+      // to a job-less spawn, read and validated before any child is started on it. What
+      // it gives up is a Windows guarantee, so only a Windows host is told about it;
+      // POSIX ignores the option and keeps its process group.
+      const rawContainment = options.containment
+      if (!isContainment(rawContainment)) throw new Error(CONTAINMENT_REFUSAL)
+      const containment = rawContainment ?? "job"
+      if (containment === "taskkill" && process.platform === "win32") {
+        console.error(
+          "[vibe-agent] containment.taskkill the Windows Job Object is skipped, so kill-on-close is not available " +
+            "and a child orphaned by a host crash is not cleaned up",
+        )
+      }
 
       // The host's storage domain is Effect-based; the session registry is plain
       // promises, so this is the one adapter between them.
@@ -146,7 +162,7 @@ export default Plugin.define({
       const hostTools =
         bridge === undefined ? undefined : decision.mode === "allow" ? [...decision.tools] : []
       const sessions = new Sessions({
-        launcher: { binary, args, env },
+        launcher: { binary, args, env, containment },
         store,
         // Opt-in diagnostics: lifecycle notes (ids, reasons, outcomes; never content)
         // on stderr, which OpenCode's server log captures.
@@ -160,6 +176,7 @@ export default Plugin.define({
         ...(hostTools === undefined ? {} : { hostTools }),
         ...(bridge === undefined ? {} : { bridge }),
         allowPayg,
+        containment,
         // The permission surface, used only to reject the one request an unattended ask
         // for a bridged tool published, as soon as it is published.
         ...(bridge === undefined
