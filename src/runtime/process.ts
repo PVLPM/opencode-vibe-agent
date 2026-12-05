@@ -211,7 +211,9 @@ export interface Teardown {
 /** One teardown's time budget, shared by its kill and its verification. */
 class Budget {
   private readonly until: number
-  constructor(readonly total = TEARDOWN_BUDGET_MS) {
+  readonly total: number
+  constructor(total = TEARDOWN_BUDGET_MS) {
+    this.total = total
     this.until = Date.now() + total
   }
   get left(): number {
