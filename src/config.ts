@@ -135,10 +135,10 @@ export function commandText(name: string, args: string): string {
 }
 
 /**
- * The prompt that compacts Vibe's own session: the one command this plugin sends without the
- * user typing it, so OpenCode's compaction reaches the session it mirrors (ARCHITECTURE §3.3).
- * `followUp` never produces it — a lone `/compact` message stays chat text — because OpenCode
- * runs its own compaction and a second command would compact twice.
+ * The prompt that compacts Vibe's own session: sent by the `compaction` hook when the
+ * runtime returns its summary, and as the mirror for a checkpoint the hook could not serve
+ * (ARCHITECTURE §3.3). `followUp` never produces it — a lone `/compact` message stays chat
+ * text — because OpenCode runs its own compaction and a second command would compact twice.
  */
 export const COMPACT_COMMAND = "/compact"
 

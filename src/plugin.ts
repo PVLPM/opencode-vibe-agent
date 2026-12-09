@@ -46,6 +46,7 @@ import {
 } from "./config.ts"
 import {
   Sessions,
+  type CompactAttempt,
   type DirectorySource,
   type ForkBoundary,
   type HistorySource,
@@ -307,6 +308,9 @@ export default Plugin.define({
         // A surface shows the figure from this, and asks `cost` for what it missed (§3.6).
         onCost: (sessionID, usd) => costs.publish(sessionID, usd),
         launcher: { binary, args, env, containment },
+        // The version gate for Vibe's own compaction summary (§3.3): 3.2.2 is the release
+        // whose `/compact` returns it to ACP clients.
+        ...(resolved.runtime?.version === undefined ? {} : { version: resolved.runtime.version }),
         store,
         // Every refusal this part raises that a user has to act on is a notice, not only a
         // stream error: the toast it earns is decided in one place (§3.11).
@@ -465,7 +469,9 @@ export default Plugin.define({
       yield* ctx.session.hook("retry", vetRetry(), { providerID: PROVIDER_ID })
 
       // OpenCode's compaction, answered by this plugin instead of by a model (§3.3).
-      yield* ctx.session.hook("compaction", compactionAnswer(sessions), { providerID: PROVIDER_ID })
+      yield* ctx.session.hook("compaction", compactionAnswer(sessions, (level, message) => notifier.notify(level, message)), {
+        providerID: PROVIDER_ID,
+      })
 
       yield* Effect.forkScoped(
         ctx.event
@@ -862,9 +868,14 @@ export interface CompactionEvent {
   result?: { readonly summary: string }
 }
 
-/** What the hook needs from the registry: the delivered lineage the checkpoint covers. */
+/** What the hook needs from the registry: the checkpoint it covers and Vibe's own compaction. */
 export interface CompactionSessions {
   observeCompaction(sessionID: string, users: ReadonlyArray<RequestContent>): void
+  /**
+   * Runs Vibe's `/compact` in the session this checkpoint describes (§3.3). It answers
+   * with the summary the runtime returned, or the reason no summary may be used.
+   */
+  compact(sessionID: string): Promise<CompactAttempt>
 }
 
 /** What a compaction says when the summary cannot be drawn from the request. */
@@ -873,19 +884,33 @@ const COMPACTION_FALLBACK =
   "read from this request."
 
 /**
+ * The one sentence an operator reads when Vibe could not supply the summary. The runtime
+ * version is the actionable half: 3.2.2 is where ACP started carrying it.
+ */
+export const COMPACTION_RUNTIME_NOTICE =
+  "compaction.fallback Vibe did not return a compaction summary (vibe-acp 3.2.2 or newer is required), so OpenCode " +
+  'stores the plugin\'s own summary. Run "uv tool upgrade mistral-vibe" to have Vibe write it.'
+
+/** The sentence a runtime that should have returned one, but did not, earns. */
+export const COMPACTION_EMPTY_NOTICE =
+  "compaction.fallback Vibe finished its compaction without a summary, so OpenCode stores the plugin's own summary. " +
+  "The Vibe session was compacted; a later compaction asks Vibe again."
+
+/**
  * The `compaction` hook (ARCHITECTURE §3.3): OpenCode's own compaction is answered here
- * instead of reaching the provider, which has no summary to give — Vibe's summary stays
- * inside Vibe. The text is drawn from the request the host would have sent, in memory, and
- * the session records what that checkpoint covered so the turn after it continues the
- * session it has instead of starting over (§3.4). A host that asks and gets no result here
- * still fails the compaction, which is why this answer is the whole path: nothing is sent to
- * Vibe by it, and nothing is stored.
+ * instead of reaching the provider, which has no summary to give. From 3.2.2 the hook
+ * asks Vibe to compact its own session and uses the summary it returns; an older runtime,
+ * a session with no open child, and a turn already running are answered from the request
+ * the host would have sent, deterministically and in memory. The session records what the
+ * checkpoint covered so the turn after it continues the session it has instead of starting
+ * over (§3.4). Nothing is stored: the checkpoint is the host's own.
  */
 export function compactionAnswer(
   sessions: CompactionSessions,
+  notify?: (level: "warning" | "error", message: string) => void,
 ): (event: CompactionEvent) => Effect.Effect<void> {
   return (event) =>
-    Effect.sync(() => {
+    Effect.promise(async () => {
       const users: RequestContent[] = []
       for (const message of event.messages) {
         if (message.role !== "user" || message.content === undefined) continue
@@ -893,6 +918,14 @@ export function compactionAnswer(
       }
       sessions.observeCompaction(event.sessionID, users)
       try {
+        const attempt = await sessions.compact(event.sessionID)
+        const summary = attempt.summary?.trim()
+        if (summary !== undefined && summary.length > 0) {
+          event.result = { summary }
+          return
+        }
+        if (attempt.reason === "old-runtime") notify?.("warning", COMPACTION_RUNTIME_NOTICE)
+        if (attempt.reason === "missing-summary") notify?.("warning", COMPACTION_EMPTY_NOTICE)
         event.result = { summary: compactSummary(event.messages) }
       } catch {
         // A request this render cannot read is still answered: failing here fails the user's
