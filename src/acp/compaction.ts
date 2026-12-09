@@ -1,11 +1,13 @@
-// What the plugin answers OpenCode's compaction request with (ARCHITECTURE §3.3).
+// What the plugin answers OpenCode's compaction request with when Vibe's own summary is
+// unavailable (ARCHITECTURE §3.3).
 //
-// Vibe's own summary never crosses ACP: `/compact` answers with a checkpoint pair whose
-// detail is its length alone (`vibe/acp/commands/controller.py:211-240`,
-// `vibe/acp/utils.py:228-262`), and `session/load` replays no summary either. So the host's
-// checkpoint is written from the request it would have sent, and from nothing else: the
-// objective the conversation opened with and the asks it ended on. The plugin stores none of
-// it — the row is the host's own.
+// From vibe-acp 3.2.2 the `compaction` hook asks Vibe's `/compact` and returns the summary
+// the runtime emits (`vibe/acp/commands/controller.py:206-225`,
+// `vibe/acp/utils.py:263-296`). An older runtime, a session with no open child, a live turn
+// and a compaction that settles without text keep this deterministic fallback, built from
+// the request the host would have sent and from nothing else: the objective the conversation
+// opened with and the asks it ended on. The plugin stores none of it — the row is the host's
+// own.
 
 import { textOf } from "../model/prompt.ts"
 

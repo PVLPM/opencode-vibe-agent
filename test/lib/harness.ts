@@ -172,6 +172,11 @@ export async function disposeAbandoned(): Promise<void> {
 export interface HarnessOptions {
   /** The assertion the session runs; defaults to allow. */
   readonly assert?: Assert
+  /**
+   * The runtime version the registry gates Vibe's compaction summary on (§3.3). Defaults
+   * to 3.2.2, the release that returns it; a case that needs the old fallback says 3.2.1.
+   */
+  readonly version?: string
   readonly env?: NodeJS.ProcessEnv
   readonly cwd?: string
   readonly storage?: MemoryStorage
@@ -318,6 +323,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
   // `[]` means automatic: a bridge is attached and advertises what the request carried.
   const hostTools = options.hostTools === undefined ? undefined : options.hostTools
   const sessions = new Sessions({
+    version: options.version ?? "3.2.2",
     launcher: {
       binary: process.execPath,
       args: [AGENT, scriptPath, logPath, dir],

@@ -36,6 +36,7 @@ import { sanitize } from "../redact.ts"
 import type { NoticeOptions } from "../notify.ts"
 import { cleanTitle } from "../title.ts"
 import { settles, stopAll, type SpawnSeam, type Teardown } from "../runtime/process.ts"
+import { atLeast } from "../runtime/locate.ts"
 import {
   AcpClient,
   levelId,
@@ -223,6 +224,12 @@ export interface Launcher {
 
 export interface SessionOptions {
   readonly launcher: Launcher
+  /**
+   * The version the installed runtime reported (`vibe-acp --version`). A compaction
+   * summary crossed ACP from 3.2.2; an absent version is treated as older, because a
+   * length-only detail must never become OpenCode's checkpoint (§3.3).
+   */
+  readonly version?: string
   readonly store: SessionStore
   /** The public Effect assertion, `ctx.permission.assert`. */
   readonly assert: Assert
@@ -326,6 +333,49 @@ export interface PermissionWatch {
 
 /** How long `session/cancel` gets before the tree is retired. */
 const CANCEL_SETTLE_MS = 5_000
+
+/**
+ * The runtime that reports a compaction summary over ACP (§3.3). Older runtimes finish
+ * `/compact` with a length-only detail, so treating that text as the summary would replace
+ * OpenCode's checkpoint with a sentence that says nothing. The version gate is what keeps
+ * the old fallback for them.
+ */
+const COMPACT_SUMMARY_SINCE = "3.2.2"
+
+/**
+ * How long a `/compact` that already answered waits for the completed update carrying its
+ * summary. The update is ordered before the reply, so this only covers a notification
+ * delivered a moment later; it is not a deadline for the compaction itself.
+ */
+const COMPACT_UPDATE_GRACE_MS = 250
+
+/** The title Vibe gives the call while it compacts. The id it carries is what a later update is matched by. */
+const COMPACT_START_TITLE = "Compacting conversation history..."
+
+/**
+ * The block a completed `/compact` update carries its summary in
+ * (`vibe/acp/utils.py:285-296`): `[{ type: "content", content: { type: "text", text } }]`.
+ * Decoded rather than probed, because the content is wire data from another process.
+ */
+const COMPACT_CONTENT = Schema.Struct({
+  content: Schema.optional(
+    Schema.Struct({
+      text: Schema.optional(Schema.String),
+    }),
+  ),
+})
+
+/**
+ * What asking Vibe to compact its session produced (§3.3). `summary` is the only answer
+ * that may become OpenCode's checkpoint; every other reason is answered with the
+ * deterministic fallback, and the reason is worded for the operator where it matters.
+ */
+export interface CompactAttempt {
+  readonly summary?: string
+  readonly reason?: "old-runtime" | "no-session" | "busy" | "missing-summary" | "failed"
+  /** A bounded description of a failure, for the line the plugin writes. */
+  readonly detail?: string
+}
 
 /** How long a fork event waits for the parent turn it raced to finish settling. */
 const FORK_SETTLE_MS = 5_000
@@ -660,7 +710,31 @@ interface Entry {
    * once per checkpoint, so a turn that re-sends the same one does not compact it again.
    */
   mirrored?: string
+  /**
+   * The in-flight `/compact` whose updates the registry is reading (§3.3). Present only
+   * while a compaction hook is waiting; its updates never enter a turn's stream.
+   */
+  compact?: CompactCapture
+  /**
+   * The delivered lineage a `/compact` already covered (§3.3). A checkpoint whose recorded
+   * `seen` is this one is the checkpoint that compaction answered, so the next turn does not
+   * send `/compact` a second time. Memory only, like the checkpoint it names.
+   */
+  compactedSeen?: Seen
   live?: Live
+}
+
+/** One `/compact` call the registry reads, correlated by the id Vibe announced it with. */
+interface CompactCapture {
+  /** The id from `compact_start_update`; an update from another call is not this one. */
+  callId?: string
+  /** The text of the completed update, once it arrives. */
+  summary?: string
+  /** Why the runtime settled the call without a summary, when it did. */
+  failure?: string
+  /** Resolves when the completed or failed update arrives. */
+  readonly settled: Promise<void>
+  readonly settle: () => void
 }
 
 /**
@@ -1510,9 +1584,14 @@ export class Sessions {
    */
   private spareWanted = false
   private readonly options: SessionOptions
+  /** Whether this runtime reports a compaction summary over ACP (§3.3). */
+  private readonly compactSummaries: boolean
 
   constructor(options: SessionOptions) {
     this.options = options
+    // An unparsed version is not 3.2.2: the fallback is the only safe reading of a runtime
+    // whose answer this build cannot date.
+    this.compactSummaries = options.version !== undefined && atLeast(options.version, COMPACT_SUMMARY_SINCE)
     if (options.hostTools !== undefined) {
       if (!options.bridge) throw new Error("vibe-agent: `hostTools` is set but no bridge runtime was provided")
       this.bridge = new Bridge(options.bridge, {
@@ -1566,6 +1645,138 @@ export class Sessions {
    */
   skillRegistered(id: string): void {
     this.skill = id
+  }
+
+  /**
+   * Asks Vibe to compact its own session, for OpenCode's compaction hook (§3.3).
+   *
+   * It runs on the session's own queue, like a turn, and only while that session is idle:
+   * a compaction hook that arrives during a live turn is a background summary, and waiting
+   * for that turn would deadlock the step whose hook asks. It refuses to start a child or
+   * reopen a session — the hook runs between turns, so the session it names already has a
+   * child, and a cold start there would turn OpenCode's own compaction into a Vibe boot.
+   *
+   * The summary is read from the completed `tool_call_update` whose id matches the start
+   * update, never from the text of the summary itself. A runtime that settles the call
+   * without one is `missing-summary`; a failed call is `failed`; neither is reported as an
+   * empty summary.
+   */
+  async compact(sessionID: string): Promise<CompactAttempt> {
+    if (!this.compactSummaries) return { reason: "old-runtime" }
+    if (this.disposed || this.closed.has(sessionID)) return { reason: "no-session" }
+    const entry = this.entries.get(sessionID)
+    if (
+      entry === undefined ||
+      entry.vibeSessionId === undefined ||
+      entry.child === undefined ||
+      entry.options === undefined ||
+      entry.loading
+    ) {
+      return { reason: "no-session" }
+    }
+    // A queued turn would be delivered before this compaction if it were enqueued first;
+    // the checkpoint this hook is answering describes the history before it, so the two
+    // must not be reordered. No wait: the caller answers with the deterministic fallback.
+    if (entry.live !== undefined || this.queues.has(sessionID)) return { reason: "busy" }
+    let outcome: CompactAttempt = { reason: "busy" }
+    await this.serialised(sessionID, async () => {
+      outcome = await this.compactIn(entry)
+    })
+    return outcome
+  }
+
+  /** The queue body of one `/compact`; see `compact` for what it may answer. */
+  private async compactIn(entry: Entry): Promise<CompactAttempt> {
+    this.stopIdle(entry)
+    if (this.disposed || this.closed.has(entry.sessionID)) return { reason: "no-session" }
+    const client = entry.child
+    const sessionId = entry.vibeSessionId
+    if (client === undefined || sessionId === undefined || entry.options === undefined || entry.loading) {
+      return { reason: "no-session" }
+    }
+    if (entry.live !== undefined) return { reason: "busy" }
+    const capture = compactionCapture()
+    entry.compact = capture
+    try {
+      try {
+        await client.prompt(sessionId, content(COMPACT_COMMAND))
+      } catch (error) {
+        // A summary that arrived before the failure is still what Vibe wrote; use it.
+        const captured = this.compactedSummary(entry, capture)
+        if (captured !== undefined) return captured
+        this.note("session.compact.failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
+        return { reason: "failed", detail: sanitize(error, 300) }
+      }
+      // The updates are ordered before the reply, so this only covers one delivered a
+      // moment later. It is not a deadline for the compaction, which has already ended.
+      await Promise.race([capture.settled, after(COMPACT_UPDATE_GRACE_MS)])
+      if (capture.failure !== undefined) {
+        this.note("session.compact.failed", { sessionID: entry.sessionID, reason: sanitize(capture.failure, 300) })
+        return { reason: "failed", detail: capture.failure }
+      }
+      const captured = this.compactedSummary(entry, capture)
+      if (captured !== undefined) return captured
+      // The command answered, so Vibe did compact: record it even though the runtime did
+      // not disclose the text. The next turn must not compact the session a second time.
+      this.markCompacted(entry)
+      this.note("session.compact.no-summary", { sessionID: entry.sessionID })
+      return { reason: "missing-summary" }
+    } finally {
+      if (entry.compact === capture) entry.compact = undefined
+    }
+  }
+
+  /** The answer a capture with summary text earns, or undefined when it carried none. */
+  private compactedSummary(entry: Entry, capture: CompactCapture): CompactAttempt | undefined {
+    const summary = capture.summary?.trim()
+    if (summary === undefined || summary.length === 0) return undefined
+    this.markCompacted(entry)
+    this.note("session.compacted", { sessionID: entry.sessionID })
+    return { summary }
+  }
+
+  /** Records the delivered lineage a successful `/compact` covered (§3.3). */
+  private markCompacted(entry: Entry): void {
+    if (entry.seen !== undefined) entry.compactedSeen = entry.seen
+  }
+
+  /**
+   * Reads one `/compact` update while the hook waits for its summary. The start update is
+   * recognised by its title and its id is then the only key a later update is matched by;
+   * a progress update from another call, or a terminal update without text, is ignored.
+   */
+  private captureCompaction(entry: Entry, capture: CompactCapture, update: Notification): void {
+    const kind = update.sessionUpdate
+    if (kind !== "tool_call" && kind !== "tool_call_update") return
+    const id = isString(update.toolCallId) ? update.toolCallId : undefined
+    if (id === undefined) return
+    if (kind === "tool_call") {
+      if (capture.callId === undefined && update.title === COMPACT_START_TITLE) {
+        capture.callId = id
+        this.note("compaction.update", {
+          sessionID: entry.sessionID,
+          update: kind,
+          toolCallId: id,
+          title: sanitize(update.title, 200),
+        })
+      }
+      return
+    }
+    if (capture.callId === undefined || id !== capture.callId) return
+    const status = isString(update.status) ? update.status : undefined
+    if (status === "completed") {
+      const text = compactionText(update)
+      if (text !== undefined) capture.summary = text
+      const detail = { sessionID: entry.sessionID, update: kind, toolCallId: id, status }
+      this.note("compaction.update", text === undefined ? detail : { ...detail, summaryLength: text.length })
+      capture.settle()
+      return
+    }
+    if (status === "failed") {
+      capture.failure = resultText(update, true)
+      this.note("compaction.update", { sessionID: entry.sessionID, update: kind, toolCallId: id, status })
+      capture.settle()
+    }
   }
 
   /**
@@ -2277,7 +2488,9 @@ export class Sessions {
       keys: visible.keys,
       checkpoint: continues,
       // Vibe compacts once per checkpoint, and only in the session that has one to mirror.
-      mirror: continues && entry.mirrored !== opening,
+      // A `/compact` the compaction hook already ran for this very checkpoint is that
+      // once: the summary the host stored came from it, so the turn must not repeat it.
+      mirror: continues && entry.mirrored !== opening && !sameSeen(entry.compactedSeen, witnessed?.seen),
       behind: continues && witnessed !== undefined ? witnessed.users : [],
     }
 
@@ -3077,6 +3290,7 @@ export class Sessions {
       if (taken && plan.checkpoint) {
         entry.checkpoint = undefined
         entry.covers = undefined
+        entry.compactedSeen = undefined
       }
       // The foreign assistant ids this prompt actually carried are recorded only when
       // the prompt was taken: an answer or tool round rendered into a refused request
@@ -3717,6 +3931,7 @@ export class Sessions {
     // the host's text as a prompt instead, and is compacted for none of it (§3.4).
     entry.checkpoint = undefined
     entry.mirrored = undefined
+    entry.compactedSeen = undefined
     try {
       await this.options.store.remove(STORAGE_SESSION + entry.sessionID)
     } catch (error) {
@@ -4040,6 +4255,10 @@ export class Sessions {
 
   private update(entry: Entry, sessionId: string, update: Notification): void {
     if (entry.vibeSessionId !== undefined && sessionId !== entry.vibeSessionId) return
+    // A `/compact` the compaction hook asked for has no turn to report into: its two
+    // updates are read here by call id, and the summary they carry is OpenCode's
+    // checkpoint rather than a tool call the user's stream should show (§3.3).
+    if (entry.compact !== undefined) this.captureCompaction(entry, entry.compact, update)
     const live = entry.live
     const kind = update.sessionUpdate
     // A session reopened on a turn Vibe still calls running keeps forwarding that abandoned
@@ -5280,6 +5499,37 @@ function resultText(update: Record<string, unknown>, failure: boolean): string {
   const text = parts.join("\n").trim()
   if (text.length === 0) return failure ? "The call failed." : "The call completed."
   return text.length > 100_000 ? `${text.slice(0, 100_000)}…` : text
+}
+
+/** The summary a completed `/compact` update carries (`vibe/acp/utils.py:285-296`). */
+function compactionText(update: Notification): string | undefined {
+  const blocks: ReadonlyArray<unknown> = Array.isArray(update.content) ? update.content : []
+  const text = blocks
+    .flatMap((block) => {
+      const decoded = Option.getOrUndefined(Schema.decodeUnknownOption(COMPACT_CONTENT)(block))
+      const part = decoded?.content?.text
+      return part === undefined ? [] : [part]
+    })
+    .join("\n")
+    .trim()
+  return text.length > 0 ? text : undefined
+}
+
+/** One `/compact` capture, with a promise that settles on its completed or failed update. */
+function compactionCapture(): CompactCapture {
+  let settle = () => {}
+  const settled = new Promise<void>((resolve) => {
+    settle = resolve
+  })
+  return { settled, settle }
+}
+
+/** Waits `ms` without holding the process open; used only for the update grace above. */
+function after(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    timer.unref?.()
+  })
 }
 
 /** A `session/load` failure, named as what the user has to do about it (§3.1). */
