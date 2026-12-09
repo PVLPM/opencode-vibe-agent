@@ -257,6 +257,12 @@ writes the effective agent and the serving plugin generation, which is what a ca
 (§3.8). A `title` request that still reaches the provider means the bridge did not answer, and the refusal
 names `agents.title.model` as the fallback.
 
+Both settings are also checked at activation, before the first turn: the host's agent table says which provider each of
+the `title` and `compaction` agents' model names, and one that names this provider is a warning notice naming the same
+setting, so a misconfigured install does not look healthy until a background request fails behind the conversation.
+The runtime refusal stays as the safety net; the check is soft (§2.4), and a host whose agent table cannot be read costs
+the check, never the activation.
+
 `compaction` is served, by the hook that runs before the model request is built: the provider-scoped `compaction` hook
 sets a result, and the host's `fromHook` path skips the model call entirely
 (`packages/core/src/session/compaction.ts:663`). Vibe's own summary never crosses ACP — `/compact` answers with a

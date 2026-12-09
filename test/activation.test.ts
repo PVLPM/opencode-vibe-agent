@@ -17,8 +17,8 @@ import { join } from "node:path"
 import type { PluginOptions } from "@opencode/plugin"
 import type { Plugin } from "@opencode/plugin/effect"
 import { Cause, Effect, Exit, Stream } from "effect"
-import plugin from "../src/plugin.ts"
-import { PRESTART_REFUSAL } from "../src/config.ts"
+import plugin, { type HostAgent } from "../src/plugin.ts"
+import { PRESTART_REFUSAL, utilityMisconfigured } from "../src/config.ts"
 import { LOG_FILE, logDirectory } from "../src/log.ts"
 import { NOTICE_TITLE, NOTICES_RPC, noticeId, type Notice, type PendingOutput } from "../src/notices.ts"
 
@@ -68,7 +68,11 @@ function host<T>(fake: PluginOptions): T {
  * A host context with the members activation reads. `rpc` is left undefined unless the case gives
  * one, which is the first case's whole point: activation may not need an `rpc` group.
  */
-function context(options: PluginOptions, rpc?: Domain): Plugin.Context {
+function context(
+  options: PluginOptions,
+  rpc?: Domain,
+  agents: readonly HostAgent[] | Effect.Effect<{ readonly data: readonly HostAgent[] }, unknown> = [],
+): Plugin.Context {
   const rows = new Map<string, unknown>()
   return host<Plugin.Context>({
     options,
@@ -91,6 +95,10 @@ function context(options: PluginOptions, rpc?: Domain): Plugin.Context {
     provider: { transform: registration, reload: () => Effect.void },
     aisdk: { hook: registration },
     command: { transform: registration },
+    // The agent table the utility-agent check reads (ARCHITECTURE §3.3): a case answers what
+    // the two settings name, and the default empty table is the silent install. A case may
+    // hand the failing effect itself, for the soft reading of a host that cannot answer.
+    agent: { list: () => (Array.isArray(agents) ? Effect.succeed({ data: agents }) : agents) },
     event: { subscribe: () => Stream.empty },
     // Activation reads `register` off the domain and nothing else of the client methods
     // `RpcDomain` carries, so this is the whole of what a case supplies.
@@ -149,9 +157,13 @@ const written: string[] = []
 let captor: ReturnType<typeof spyOn> | undefined
 
 /** Runs the activation the host runs, and answers what this case wrote and how it exited. */
-async function activate(options: PluginOptions, rpc?: Domain): Promise<Activation> {
+async function activate(
+  options: PluginOptions,
+  rpc?: Domain,
+  agents?: readonly HostAgent[] | Effect.Effect<{ readonly data: readonly HostAgent[] }, unknown>,
+): Promise<Activation> {
   const first = written.length
-  const exit = await Effect.runPromiseExit(Effect.scoped(plugin.effect(context(options, rpc))))
+  const exit = await Effect.runPromiseExit(Effect.scoped(plugin.effect(context(options, rpc, agents))))
   return { exit, lines: written.slice(first) }
 }
 
@@ -243,6 +255,58 @@ describe("a plugin option that is refused", () => {
     // Before the throw, so the surface has it even though the activation is gone by then.
     await settled()
     expect(rig.published.map((entry) => entry.data.message)).toContain(PRESTART_REFUSAL)
+  })
+})
+
+describe("the utility agents whose model names this provider", () => {
+  // ARCHITECTURE §3.3: a title or compaction request that reaches the provider is refused
+  // by `Sessions.run`, and that refusal is the last reading of a misconfigured install —
+  // the first one is here, before any turn runs, naming the same setting.
+  test("each of the two settings that names this provider is one warning before the first turn", async () => {
+    rmSync(settingsFile, { force: true })
+    const rig = domain()
+    const agents: readonly HostAgent[] = [
+      { id: "title", model: { providerID: "vibe-agent" } },
+      { id: "compaction", model: { providerID: "vibe-agent" } },
+    ]
+    const { exit, lines } = await activate({ ...QUIET }, rig.domain, agents)
+    expect(exit._tag).toBe("Success")
+    await settled()
+    for (const kind of ["title", "compaction"] as const) {
+      const message = utilityMisconfigured(kind)
+      expect(lines.some((line) => line.endsWith(message))).toBe(true)
+      expect(rig.published.filter((entry) => entry.data.message === message)).toHaveLength(1)
+    }
+    const answered = await rig.pending()
+    expect(answered.notices.map((entry) => entry.message)).toContain(utilityMisconfigured("title"))
+    expect(answered.notices.map((entry) => entry.message)).toContain(utilityMisconfigured("compaction"))
+  })
+
+  test("a model that is absent or another provider's is silent, and no other agent is checked", async () => {
+    rmSync(settingsFile, { force: true })
+    const agents: readonly HostAgent[] = [
+      { id: "title" },
+      { id: "compaction", model: { providerID: "mistral" } },
+      { id: "build", model: { providerID: "vibe-agent" } },
+    ]
+    const { exit, lines } = await activate({ ...QUIET }, undefined, agents)
+    expect(exit._tag).toBe("Success")
+    expect(lines.some((line) => line.includes("`title` agent") || line.includes("`compaction` agent"))).toBe(
+      false,
+    )
+  })
+
+  test("an agent table the host could not answer costs the check, not the activation", async () => {
+    // §2.4's softness: the runtime refusal in `Sessions.run` is the safety net that stays,
+    // so a host whose agent read fails keeps serving every turn with one line to say so.
+    rmSync(settingsFile, { force: true })
+    const { exit, lines } = await activate(
+      { ...QUIET },
+      undefined,
+      Effect.fail(new Error("the table is gone")),
+    )
+    expect(exit._tag).toBe("Success")
+    expect(lines.some((line) => line.includes("agents.unreadable") && line.includes("the table is gone"))).toBe(true)
   })
 })
 

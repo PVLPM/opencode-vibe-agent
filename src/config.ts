@@ -93,6 +93,29 @@ export const UTILITY_SETTING: Readonly<Record<Exclude<SessionKind, "primary">, s
 }
 
 /**
+ * The two utility agents whose model activation checks against this provider (ARCHITECTURE
+ * §3.3). Both are OpenCode's own agents, named by the settings above; `generate` is absent
+ * because its "setting" is the caller's own model, which is the working path, and a primary
+ * session is what this provider serves.
+ */
+export const UTILITY_AGENTS: ReadonlyArray<"title" | "compaction"> = ["title", "compaction"]
+
+/**
+ * What activation says when one of the two utility agents' model points at this provider
+ * (ARCHITECTURE §3.3). The runtime refusal in `Sessions.run` is the safety net a request
+ * that reaches the provider raises; this sentence is the same warning before the first
+ * turn, naming the same setting, so a misconfigured install does not look healthy until a
+ * title or compaction request fails behind the conversation.
+ */
+export function utilityMisconfigured(kind: "title" | "compaction"): string {
+  return (
+    `vibe-agent: OpenCode's \`${kind}\` agent is set to a Vibe model, so a ${kind} request that reaches this ` +
+    `provider is refused. Point ${UTILITY_SETTING[kind]}, before the first turn; the runtime refusal names ` +
+    "the same setting when a request still gets that far."
+  )
+}
+
+/**
  * Vibe's approval policies as ACP session modes (`.upstream/mistral-vibe/vibe/core/agents/models.py:21-25`),
  * exposed as the per-model `mode` option (ARCHITECTURE §4.4). `ask` is this plugin's
  * default, not Vibe's.

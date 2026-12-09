@@ -40,8 +40,10 @@ import {
   WAKE_CHANNEL,
   PRESTART_REFUSAL,
   CONTAINMENT_REFUSAL,
+  UTILITY_AGENTS,
   isContainment,
   isPrestart,
+  utilityMisconfigured,
   type HostToolsDecision,
 } from "./config.ts"
 import {
@@ -79,6 +81,7 @@ import {
   CostChannel,
   NoticeChannel,
   runtimePlaceholder,
+  type NoticeLevel,
 } from "./notices.ts"
 import { Notifier } from "./notify.ts"
 import {
@@ -222,6 +225,24 @@ export default Plugin.define({
             "and a child orphaned by a host crash is not cleaned up",
         )
       }
+
+      // The two utility agents (ARCHITECTURE §3.3): a title or compaction model that points
+      // at this provider works only while the provider-scoped hook answers, and the first
+      // request that gets past the hook is refused behind the conversation. The host's agent
+      // table is where the setting is readable before any turn runs, so each of the two that
+      // names this provider is a warning here. Soft like the notice channel (§2.4): a host
+      // whose agent table cannot be read costs the check, never the activation that serves
+      // every turn — the runtime refusal is the safety net that stays.
+      yield* ctx.agent
+        .list()
+        .pipe(
+          Effect.map((answer) =>
+            warnUtilityAgents(answer.data, (level, message) => notifier.notify(level, message)),
+          ),
+          Effect.catchCause((cause) =>
+            Effect.sync(() => notifier.notify("warning", agentsUnreadable(Cause.squash(cause)))),
+          ),
+        )
 
       // The host's storage domain is Effect-based; the session registry is plain
       // promises, so this is the one adapter between them.
@@ -1387,6 +1408,42 @@ export function optionFailure(options: RuntimeOptions): RuntimeFailure | undefin
 
 function stringOption(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined
+}
+
+/** What the activation check reads of one host agent: the id, and the model it names. */
+export interface HostAgent {
+  readonly id: string
+  readonly model?: { readonly providerID: string }
+}
+
+/**
+ * What the utility-agent check (ARCHITECTURE §3.3) says when the host's agent table could
+ * not be read. One sentence, sanitised and capped, so a host error does not echo a path
+ * or a credential into the log; the check is soft (§2.4), so this is a warning, never a
+ * failed activation — the shape `notices.unavailable` uses for the same kind of fact.
+ */
+export function agentsUnreadable(error: unknown): string {
+  return (
+    `agents.unreadable the host's agent list could not be read, so the title and compaction settings were ` +
+    `not checked: ${sanitize(String(error), 200)}`
+  )
+}
+
+/**
+ * What activation says about the two utility agents whose model names this provider
+ * (ARCHITECTURE §3.3): one warning each, before the first turn, naming the same setting
+ * the runtime refusal in `Sessions.run` names. An agent that is absent or carries no
+ * model stays silent — that is the path the provider-scoped hook answers — and no other
+ * agent is checked, because a primary session is what this provider serves.
+ */
+export function warnUtilityAgents(
+  agents: readonly HostAgent[],
+  notify: (level: NoticeLevel, message: string) => void,
+): void {
+  for (const kind of UTILITY_AGENTS) {
+    const agent = agents.find((entry) => entry.id === kind)
+    if (agent?.model?.providerID === PROVIDER_ID) notify("warning", utilityMisconfigured(kind))
+  }
 }
 
 function argsOption(value: unknown): string[] | undefined {
