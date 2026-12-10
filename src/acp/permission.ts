@@ -13,6 +13,11 @@
 //      first, for a native action and for a relayed tool alike;
 //   4. anything else is the generic `vibe` action, and a known action whose
 //      resource is missing is refused rather than downgraded.
+//   5. a check's resources are what OpenCode's own "Allow always" may persist,
+//      and only when a rule wildcard cannot widen them: a resource holding `*`
+//      or `?` saves nothing, the same way the host's own unanalyzed shell
+//      request does, and an `external_directory` glob is already the pattern the
+//      ask declared.
 //
 // A bridged host tool (`mcp_<bridge>.<tool>` of the session's advertised set) is
 // different: it is *admitted* — answered `allow_once` with no policy read at all —
@@ -21,8 +26,9 @@
 //
 // The assertion runs through the public Effect entry as a session-owned fiber, so
 // a fence or an abort interrupts the pending approval and the host's finalizer
-// removes it from the UI. Nothing here supplies `save`, selects a permanent or
-// path-scope option, or answers `allow_always`.
+// removes it from the UI. `save` lets OpenCode's own prompt persist a project
+// rule; the answer to Vibe is still `allow_once` — never a session, permanent or
+// path-scope option — so no approval rewrites `~/.vibe/config.toml`.
 
 import { dirname, isAbsolute, relative, resolve } from "node:path"
 import { Cause, Effect, Exit, Fiber } from "effect"
@@ -43,6 +49,12 @@ export interface AssertRequest {
   readonly agent?: string
   readonly action: string
   readonly resources: ReadonlyArray<string>
+  /**
+   * The resources OpenCode's own prompt may persist when the user answers
+   * "always". Absent when a rule wildcard could widen one of them, so the prompt
+   * offers no "always" at all (`saveFor`).
+   */
+  readonly save?: ReadonlyArray<string>
   readonly metadata?: Record<string, unknown>
 }
 
@@ -198,6 +210,22 @@ export function map(input: MapInput): Mapping {
 /** The `external_directory` checks one ask carries, in order. */
 function external(globs: ReadonlyArray<string>): Check[] {
   return globs.map((glob) => ({ action: "external_directory", resources: [glob] }))
+}
+
+/**
+ * The resources one check may persist when the user answers "always" in
+ * OpenCode's own prompt. OpenCode reads `*` and `?` as rule wildcards
+ * (`packages/core/src/permission.ts:site()` guards its own URL patterns this
+ * way), so saving a resource that carries either would grant more than the ask
+ * shows; the host takes the same position for a shell command it cannot analyze
+ * (`packages/core/src/shell/permissions.ts` answers `save: undefined` there and
+ * never saves an approval). An `external_directory` resource is already the glob
+ * the ask declared, so it is saved as that glob.
+ */
+export function saveFor(check: Check): ReadonlyArray<string> | undefined {
+  if (check.action === "external_directory") return [...check.resources]
+  if (check.resources.some((resource) => /[*?]/.test(resource))) return undefined
+  return [...check.resources]
 }
 
 /** What one assertion, or a chain of them, decided. */

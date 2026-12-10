@@ -807,7 +807,8 @@ Vibe owns tool execution and decides which operations need approval. Each `sessi
 with its `tool_call` by session and `toolCallId` and relayed to OpenCode's `ctx.permission.assert` with the effective
 OpenCode agent and session. OpenCode evaluates its policy and saved approvals and shows its own prompt on `ask`. The
 plugin answers Vibe `allow_once` on allow, the reject option on deny or user decline, cancelled on abort. It never
-answers a session or permanent grant and never sets `save`.
+answers a session or permanent grant, so an approval never rewrites Vibe's own configuration; the resources an
+approval may save are carried as `save` so OpenCode's own "Allow always" persists a project rule instead.
 
 ### 4.2 Relay
 The action is OpenCode's native name where a verified mapping exists, taken from the runtime-announced tool name:
@@ -815,7 +816,10 @@ The action is OpenCode's native name where a verified mapping exists, taken from
 `web_search` → `websearch`; `read_file` → `read`; a Vibe `outside_directory` scope → `external_directory` first. Any
 other tool → `vibe` with the tool name as the resource. Resources are the invocation values (path, command, URL, query)
 from the tool call, never Vibe's wider session patterns, slash-normalised relative to the session directory where
-inside it. A known action whose resource is missing is refused, never downgraded.
+inside it. A known action whose resource is missing is refused, never downgraded. `save` is the same check's resources,
+so "always" grants exactly what the prompt shows: a resource a rule wildcard could widen (`*`, `?`) saves nothing — the
+host takes the same position for an unanalyzed shell command — while an `external_directory` glob is already the
+declared pattern and is saved as that glob.
 
 ### 4.3 What OpenCode does and does not decide
 OpenCode decides whole-action rules and the stated resources for relayed requests. It does not reproduce its native

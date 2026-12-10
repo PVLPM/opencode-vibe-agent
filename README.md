@@ -497,7 +497,10 @@ configuration.
 The resources are the invocation values from the call — the path, command, URL or query — relative to the session
 directory where they are inside it. A known action whose resource is missing is refused, never downgraded. OpenCode
 answers allow, deny or its own interactive prompt; a denial is returned to Vibe as the reject option and a plain
-rejection cancels the step. The plugin never answers a session or permanent grant and never saves an approval.
+rejection cancels the step. The plugin never answers a session or permanent grant, so no approval ever rewrites
+`~/.vibe/config.toml`. When OpenCode's prompt offers "Allow always", that answer is persisted by OpenCode as a project
+rule — the exact resource, never a wider pattern: a resource holding a rule wildcard (`*` or `?`) saves nothing and
+offers no "always", and an `external_directory` glob is saved as that glob.
 
 **A Vibe tool outside that table asks once per call.** It reaches OpenCode as the generic `vibe` action, with the
 tool's own name as the resource, so with no rule for it OpenCode asks every time the tool is invoked — a prompt per
