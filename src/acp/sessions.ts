@@ -57,7 +57,7 @@ import {
   type BridgeTool,
   type BridgeTransport,
 } from "./bridge.ts"
-import { answer, decide, map, type AnnouncedCall, type Assert, type AssertRequest } from "./permission.ts"
+import { answer, decide, map, saveFor, type AnnouncedCall, type Assert, type AssertRequest } from "./permission.ts"
 import { answerOf, mapElicitation } from "./elicitation.ts"
 import type { FormBridge, FormSource, FormSurface } from "./forms.ts"
 import { instructionSources } from "../model/instructions.ts"
@@ -4376,13 +4376,19 @@ export class Sessions {
     }
     // No `source` is sent: the host uses it to attribute a rejection to the
     // OpenCode tool call that asked, and no such id reaches a provider.
-    const asserts: AssertRequest[] = mapping.checks.map((check) => ({
-      sessionID: entry.sessionID,
-      agent: live.agent,
-      action: check.action,
-      resources: [...check.resources],
-      metadata: { provider: "vibe-agent", tool: mapping.tool },
-    }))
+    const asserts: AssertRequest[] = mapping.checks.map((check) => {
+      // `save` only decides whether the host's prompt offers "always" and what
+      // that answer persists; the answer to Vibe stays `allow_once` below.
+      const save = saveFor(check)
+      return {
+        sessionID: entry.sessionID,
+        agent: live.agent,
+        action: check.action,
+        resources: [...check.resources],
+        ...(save === undefined ? {} : { save: [...save] }),
+        metadata: { provider: "vibe-agent", tool: mapping.tool },
+      }
+    })
     const outcome = await decide(this.options.assert, asserts, live.fibers)
     // A steer or a fence that landed while this decision ran closes the turn, and a grant
     // must not reach a runtime nobody is waiting for: the ask is answered `cancelled` even

@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **OpenCode's "Allow always" now works on a relayed Vibe permission ask.** The host only shows that answer, and only
+  persists anything for it, when the request carries a non-empty `save`; the relay sent none, so every repeated ask —
+  the same shell command, the same outside-directory read, the same unmapped Vibe tool — was a new prompt and the only
+  workaround was a hand-written `permissions` rule. Each assertion now carries the check's own resources as `save`, so
+  "always" writes the project rule the prompt shows: a resource holding a rule wildcard (`*` or `?`) saves nothing and
+  offers no "always", because persisting it would grant more than the prompt named — the host takes the same position
+  for a shell command it cannot analyze — while an `external_directory` glob is saved as that glob. The answer to Vibe
+  is unchanged: still the unique `allow_once`, so an approval never rewrites `~/.vibe/config.toml`.
+
 ## [0.4.2] — 2026-12-09
 
 ### Added
