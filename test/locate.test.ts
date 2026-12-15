@@ -3,7 +3,7 @@
 // the platform reports an owner it must also be writable only by this user.
 
 import { describe, expect, test } from "bun:test"
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
@@ -38,6 +38,32 @@ function launcher(dir: string, prefix = "") {
   const exe = join(dir, process.platform === "win32" ? "vibe-acp.exe" : "vibe-acp")
   writeFileSync(exe, `${prefix}#!${python}\n`, { mode: 0o755 })
   return { exe, python }
+}
+
+const MISSING_CRYPTOGRAPHY = "ModuleNotFoundError: No module named 'cryptography.exceptions'"
+
+/**
+ * A uv-style venv launcher: `venv/bin/python` is a symlink to a base interpreter,
+ * and the base interpreter only finds its environment through the path it was
+ * invoked by (`../pyvenv.cfg` beside it) — which is what resolving the symlink
+ * loses (issue #58). `healthy` false makes it fail even through the venv path.
+ */
+function venvLauncher(dir: string, healthy: boolean): string {
+  const base = join(dir, "base")
+  const bin = join(dir, "venv", "bin")
+  mkdirSync(base, { recursive: true })
+  mkdirSync(bin, { recursive: true })
+  writeFileSync(join(dir, "venv", "pyvenv.cfg"), `home = ${base}\n`)
+  const findsEnvironment = healthy ? 'if [ -f "$(dirname "$0")/../pyvenv.cfg" ]; then exit 0; fi\n' : ""
+  const target = join(base, "python")
+  writeFileSync(target, `#!/bin/sh\n${findsEnvironment}echo "${MISSING_CRYPTOGRAPHY}" >&2\nexit 1\n`, {
+    mode: 0o755,
+  })
+  const python = join(bin, "python")
+  symlinkSync(target, python)
+  const exe = join(dir, "vibe-acp")
+  writeFileSync(exe, `#!${python}\n`, { mode: 0o755 })
+  return exe
 }
 
 async function healthOf(run: HealthProbe): Promise<RuntimeHealth> {
@@ -347,8 +373,37 @@ describe("the runtime this build accepts", () => {
           return { ok: true }
         },
       })
-      expect(seen).toBe(realpathSync(python))
+      // As named, not resolved: a venv interpreter is identified by its own path (issue #58).
+      expect(seen).toBe(python)
       expect(health).toEqual({ status: "ok" })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  const posix = test.skipIf(process.platform === "win32")
+
+  posix("the venv interpreter is probed as named, so pyvenv.cfg is honoured", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vibe-venv-"))
+    try {
+      const exe = venvLauncher(dir, true)
+      // The default probe: resolving the symlink would run the base interpreter,
+      // which cannot find the venv and reports the missing module instead.
+      expect(await runtimeHealth(exe)).toEqual({ status: "ok" })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  posix("a venv interpreter that cannot import cryptography is broken and names the reinstall", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vibe-venv-"))
+    try {
+      const exe = venvLauncher(dir, false)
+      const health = await runtimeHealth(exe)
+      expect(health.status).toBe("broken")
+      if (health.status !== "broken") return
+      expect(health.message).toContain("cryptography.exceptions")
+      expect(health.message).toContain("uv tool install --force mistral-vibe")
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
