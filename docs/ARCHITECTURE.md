@@ -1129,14 +1129,13 @@ directory the short-path form uses — by an age past 30 minutes and by owner, a
 it. A probe that times out is treated as alive and the next activation asks again; at most 200 are probed per activation,
 together, and a probe or removal that fails costs the sweep and never the activation.
 
-That name is random for each generation and carries no
-secret, because a pipe name is listable; the name is in the bridge's argv, so a descriptor cached from an older
-generation never attaches a stale process. The descriptor is also cache-unique within one generation: Vibe keys the
-tools it discovered for an MCP server on the server's command and argv (environment names, never their values), and a
-cache hit answers without spawning the stdio server, which leaves the plugin waiting for a `hello` that cannot arrive
-after a `session/load` or idle reopen. Every declared descriptor therefore carries a fresh public nonce in argv beside
-the socket and session arguments; `bridge.mjs` ignores it, and the token remains only in the environment. A listener
-that cannot bind is not a failed activation: it is a
+That name is random for each generation and carries no secret, because a pipe name is listable; the name is in the
+bridge's argv, so a descriptor cached from an older generation never attaches a stale process. The descriptor is also
+cache-unique within one generation: Vibe keys the tools it discovered for an MCP server on the server's command and
+argv (environment names, never their values), and a cache hit answers without spawning the stdio server, which leaves
+the plugin waiting for a `hello` that cannot arrive after a `session/load` or idle reopen. Every declared descriptor
+therefore carries a fresh public nonce in argv beside the socket and session arguments; `bridge.mjs` ignores it, and
+the token remains only in the environment. A listener that cannot bind is not a failed activation: it is a
 `hostTools.disabled` line naming the endpoint and the platform's error, the bridge is closed, no session declares the
 server, and the provider keeps serving ordinary requests (§2.4). What one session actually received is written once per
 Vibe session as an `info` notice — `tools.bridged <sessionID> <names>`, `(none)` when it advertises nothing — because
