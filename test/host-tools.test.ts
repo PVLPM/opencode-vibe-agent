@@ -603,6 +603,43 @@ describe("the bridge attach", () => {
     await revived.dispose()
   })
 
+  test("a reopen in the same generation declares a fresh descriptor, so Vibe spawns a bridge", async () => {
+    const h = harness(
+      { turns: [[{ text: "one" }], [{ text: "two" }]] },
+      { hostTools: [], toolMode: "opencode", idleTimeoutMs: 100 },
+    )
+    await h.ready()
+    const first = await h.settle({ prompt: userPrompt("one") })
+    expect(first.error).toBeUndefined()
+    expect(await waitFor(() => (running() === 0 ? true : undefined), 10_000)).toBe(true)
+    const second = await h.settle({ prompt: conversation("one", "two") })
+    expect(second.error).toBeUndefined()
+    expect(text(second.parts)).toBe("two")
+    const created = h.entries("recv").find((entry) => entry.method === "session/new")
+    const loaded = h.entries("recv").find((entry) => entry.method === "session/load")
+    // SAFETY: the fake logs the `mcpServers` descriptor list it received on both session opens.
+    const createdServers = created?.mcpServers as ServerEntry[] | undefined
+    // SAFETY: the same logged descriptor list on the `session/load` request.
+    const loadedServers = loaded?.mcpServers as ServerEntry[] | undefined
+    expect(createdServers).toHaveLength(1)
+    expect(loadedServers).toHaveLength(1)
+    expect(loaded?.sessionId).toBe(created?.sessionId)
+    expect(loadedServers![0]!.name).toBe(BRIDGE_SERVER)
+    expect(loadedServers![0]!.args).not.toEqual(createdServers![0]!.args)
+    for (const entry of [createdServers![0]!, loadedServers![0]!]) {
+      const args = entry.args ?? []
+      expect(args).toContain("--session=session-1")
+      expect(args.some((arg) => arg.startsWith("--socket="))).toBe(true)
+      const token = bridgeToken(entry)
+      expect(token).toMatch(/^[0-9a-f]{64}$/)
+      expect(args.join(" ")).not.toContain(token!)
+    }
+    // The second child spawned and connected its own bridge after the reopen.
+    expect(h.entries("mcp-spawn")).toHaveLength(2)
+    expect(h.entries("mcp-tools").at(-1)?.tools).toEqual(["subagent"])
+    await h.dispose()
+  })
+
   test("a listener that cannot bind is a logged disable, and the turn still runs", async () => {
     // The endpoint is occupied by another listener, which is what a second OpenCode or a
     // stale host would do. The bridge is a capability, not a precondition (§2.4): the

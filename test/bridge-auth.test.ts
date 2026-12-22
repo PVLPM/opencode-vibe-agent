@@ -104,6 +104,27 @@ describe("the bridge token", () => {
     }
   })
 
+  test("each descriptor for a session is a new cache entry, with the token only in env", async () => {
+    const { bridge, stop } = await started()
+    try {
+      const first = bridge.servers("session-a")[0]!
+      const second = bridge.servers("session-a")[0]!
+      expect(tokenOf(first)).toMatch(/^[0-9a-f]{64}$/)
+      expect(tokenOf(second)).toBe(tokenOf(first))
+      // Vibe keys its MCP descriptor cache on the command and argv, not on env values:
+      // a second declaration of the same session must not resolve to the cached server.
+      expect(second.args).not.toEqual(first.args)
+      for (const entry of [first, second]) {
+        expect(entry.args).toContain(`--socket=${bridge.path}`)
+        expect(entry.args).toContain("--session=session-a")
+        expect(entry.args.join(" ")).not.toContain(tokenOf(entry)!)
+        expect(entry.args.some((arg) => arg.startsWith("--token="))).toBe(false)
+      }
+    } finally {
+      await stop()
+    }
+  })
+
   test("a token that belongs to no session of this generation is refused too", async () => {
     const { bridge, heard, stop } = await started()
     try {
