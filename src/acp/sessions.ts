@@ -1758,7 +1758,19 @@ export class Sessions {
     { readonly to: string; readonly context?: ContextSnapshot }
   >()
   /** A rewind attempt still resolving when the next request arrives. */
-  private readonly rewinding = new Map<string, Promise<void>>()
+  private readonly rewinding = new Map<
+    string,
+    { work: Promise<void>; started: boolean }
+  >()
+  /**
+   * The target of a committed revert whose queued work has not applied it yet.
+   * A prompt queued ahead of that work applies the target itself, so the revert
+   * lands before the prompt plans; the queued work then sees the target is gone.
+   */
+  private readonly rewindTargets = new Map<
+    string,
+    { readonly to: string; readonly context?: ContextSnapshot }
+  >()
   /** Sessions whose passed tools already carried no `subagent`, so it is said once. */
   private readonly noDelegation = new Set<string>()
   /** Host tools already reported as not advertisable, keyed `sessionID|name`. */
@@ -2375,6 +2387,7 @@ export class Sessions {
     this.revertPending.delete(sessionID)
     this.stagedReverts.delete(sessionID)
     this.rewinding.delete(sessionID)
+    this.rewindTargets.delete(sessionID)
     const entry = this.entries.get(sessionID)
     if (!entry) return
     if (entry.live) await this.fence(entry.live, reason)
@@ -2553,15 +2566,37 @@ export class Sessions {
     const staged = this.stagedReverts.get(input.sessionID)
     this.stagedReverts.delete(input.sessionID)
     const existing = this.rewinding.get(input.sessionID)
-    if (existing !== undefined) return existing
+    if (existing !== undefined) return existing.work
     const entry = this.entries.get(input.sessionID)
-    if (entry === undefined || entry.live !== undefined) return
-    const work = this.serialised(input.sessionID, () => this.applyRevert(entry, input.to, staged?.context))
-    this.rewinding.set(input.sessionID, work)
+    if (entry === undefined) return
+    // A parked bridged call holds the session queue until OpenCode returns its result.
+    // Waiting here could deadlock that call, so it keeps the fallback path (§4.6).
+    if (entry.live !== undefined && [...this.parks.values()].some((park) => park.sessionID === input.sessionID)) return
+    // Any other live turn is settling. Queue the rewind behind it instead of dropping
+    // the event; otherwise the next prompt sees the revert flag and starts a new session.
+    const target: { readonly to: string; readonly context?: ContextSnapshot } = {
+      to: input.to,
+      ...(staged?.context === undefined ? {} : { context: staged.context }),
+    }
+    this.rewindTargets.set(input.sessionID, target)
+    const record: { work: Promise<void>; started: boolean } = {
+      work: Promise.resolve(),
+      started: false,
+    }
+    const work = this.serialised(input.sessionID, async () => {
+      record.started = true
+      // A prompt queued ahead of this work applied the target itself; skip the duplicate.
+      if (this.rewindTargets.get(input.sessionID) !== target) return
+      this.rewindTargets.delete(input.sessionID)
+      await this.applyRevert(entry, target.to, target.context)
+    })
+    record.work = work
+    this.rewinding.set(input.sessionID, record)
     try {
       await work
     } finally {
-      if (this.rewinding.get(input.sessionID) === work) this.rewinding.delete(input.sessionID)
+      if (this.rewindTargets.get(input.sessionID) === target) this.rewindTargets.delete(input.sessionID)
+      if (this.rewinding.get(input.sessionID) === record) this.rewinding.delete(input.sessionID)
     }
   }
 
@@ -2711,6 +2746,7 @@ export class Sessions {
     this.revertPending.clear()
     this.stagedReverts.clear()
     this.rewinding.clear()
+    this.rewindTargets.clear()
     this.titles.clear()
     this.claimed.clear()
     this.adopted.clear()
@@ -2862,7 +2898,20 @@ export class Sessions {
     // it calls the rewind body directly instead of re-entering that queue.
     const rewinding = this.rewinding.get(sessionID)
     if (rewinding !== undefined) {
-      await rewinding
+      const target = this.rewindTargets.get(sessionID)
+      if (target !== undefined) {
+        // This turn was queued ahead of the rewind work, so waiting for that work
+        // would wait on this turn. Apply the target here before planning; the queued
+        // work will find the target gone and skip.
+        this.rewindTargets.delete(sessionID)
+        await this.applyRevert(entry, target.to, target.context)
+      } else if (rewinding.started) {
+        // The work already began and runs ahead of this turn in the queue, so joining
+        // it cannot deadlock; normally it has already resolved.
+        await rewinding.work
+      }
+      // Otherwise the work has not started and an earlier queued turn already applied
+      // its target. Waiting for work queued behind this turn would deadlock.
     } else {
       const staged = this.stagedReverts.get(sessionID)
       if (staged !== undefined) {

@@ -287,6 +287,35 @@ function editedInPlace(h: ReturnType<typeof harness>, parts: Awaited<ReturnType<
   expect(text(parts)).toBe("c")
 }
 
+/** A rewind that kept the session: the removed Vibe entry and the edited replacement. */
+function rewoundInPlace(h: ReturnType<typeof harness>, parts: Awaited<ReturnType<typeof send>>, messageId: string) {
+  expect(received(h, "_rewind/to")[0]?.messageId).toBe(messageId)
+  editedInPlace(h, parts)
+}
+
+/**
+ * One settled turn and a second turn live, staged for a revert to `m2` while that
+ * turn is still settling. The caller commits the revert and aborts the live turn.
+ */
+async function revertingLiveTurn(turns = 3) {
+  const h = harness(
+    {
+      loadLeak: true,
+      turns: Array.from({ length: turns }, (_, index) =>
+        index === 1 ? [{ text: "b" }, { afterMs: 60_000 }] : [{ text: String.fromCharCode(97 + index) }],
+      ),
+    },
+    { cancelSettleMs: 200 },
+  )
+  await say(h, "session-1", "one")
+  h.sessions.observeContext("session-1", ctx("one", "two"))
+  const abort = new AbortController()
+  const live = h.driveLive({ prompt: journal("one", "two"), signal: abort.signal })
+  await waitFor(() => (text(live.parts) === "b" ? true : undefined))
+  h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+  return { h, abort, live }
+}
+
 describe("native branch", () => {
   test("fork through a boundary starts from Vibe's own forked session", async () => {
     const h = scripted(3)
@@ -404,8 +433,44 @@ describe("native branch", () => {
     h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
     const parts = await say(h, "session-1", "one", { id: "m2b", text: "two edited" })
 
+    rewoundInPlace(h, parts, "u2")
+    await h.dispose()
+  })
+
+  test("a revert committed while a cancelling turn is live still rewinds when it settles", async () => {
+    // OpenChamber's take-prompt-back interrupts the running turn, then stages and
+    // commits the revert while the plugin is still settling that cancellation.
+    const { h, abort, live } = await revertingLiveTurn()
+    const committed = h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+    abort.abort()
+    await live.done
+    await committed
+
+    const parts = await say(h, "session-1", "one", { id: "m2b", text: "two edited" })
+    rewoundInPlace(h, parts, "u2")
+    await h.dispose()
+  })
+
+  test("a revert committed while the next prompt is already queued rewinds before that prompt plans", async () => {
+    const { h, abort, live } = await revertingLiveTurn(4)
+    // The next prompts reach the plugin before the committed event, so they queue behind
+    // the settling turn. The revert must run before any of them plans its lineage.
+    h.sessions.observeContext("session-1", ctx("one", { id: "m2b", text: "two edited" }))
+    const next = h.driveLive({ prompt: journal("one", { id: "m2b", text: "two edited" }) })
+    const after = h.driveLive({ prompt: journal("one", { id: "m2b", text: "two edited" }, "three") })
+    const committed = h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+    abort.abort()
+    await live.done
+    await committed
+    const settled = await next.done
+    expect(settled.error).toBeUndefined()
     expect(received(h, "_rewind/to")[0]?.messageId).toBe("u2")
-    editedInPlace(h, parts)
+    expect(text(next.parts)).toBe("c")
+    expect(h.prompts().some((prompt) => prompt.includes("two edited") && !prompt.includes("one"))).toBe(true)
+    const later = await after.done
+    expect(later.error).toBeUndefined()
+    expect(text(after.parts)).toBe("d")
+    noFreshSession(h)
     await h.dispose()
   })
 
