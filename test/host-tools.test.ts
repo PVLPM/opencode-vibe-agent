@@ -603,9 +603,12 @@ describe("the bridge attach", () => {
     await revived.dispose()
   })
 
-  test("a reopen in the same generation declares a fresh descriptor, so Vibe spawns a bridge", async () => {
+  test("a reopen in the same generation misses Vibe's descriptor cache and says hello again", async () => {
     const h = harness(
-      { turns: [[{ text: "one" }], [{ text: "two" }]] },
+      {
+        mcpDescriptorCache: true,
+        turns: [[{ text: "one" }], [{ text: "two" }]],
+      },
       { hostTools: [], toolMode: "opencode", idleTimeoutMs: 100 },
     )
     await h.ready()
@@ -613,6 +616,8 @@ describe("the bridge attach", () => {
     expect(first.error).toBeUndefined()
     expect(await waitFor(() => (running() === 0 ? true : undefined), 10_000)).toBe(true)
     const second = await h.settle({ prompt: conversation("one", "two") })
+    // With the cached descriptor Vibe never starts this generation's bridge for the
+    // reopened session, so the plugin waits out its hello grace and refuses the turn.
     expect(second.error).toBeUndefined()
     expect(text(second.parts)).toBe("two")
     const created = h.entries("recv").find((entry) => entry.method === "session/new")
@@ -626,6 +631,7 @@ describe("the bridge attach", () => {
     expect(loaded?.sessionId).toBe(created?.sessionId)
     expect(loadedServers![0]!.name).toBe(BRIDGE_SERVER)
     expect(loadedServers![0]!.args).not.toEqual(createdServers![0]!.args)
+    expect(h.entries("mcp-cache-hit")).toHaveLength(0)
     for (const entry of [createdServers![0]!, loadedServers![0]!]) {
       const args = entry.args ?? []
       expect(args).toContain("--session=session-1")
@@ -636,7 +642,8 @@ describe("the bridge attach", () => {
     }
     // The second child spawned and connected its own bridge after the reopen.
     expect(h.entries("mcp-spawn")).toHaveLength(2)
-    expect(h.entries("mcp-tools").at(-1)?.tools).toEqual(["subagent"])
+    expect(await waitFor(() => (h.entries("mcp-tools").length >= 2 ? true : undefined))).toBe(true)
+    expect(h.entries("mcp-tools")[1]!.tools).toEqual(["subagent"])
     await h.dispose()
   })
 
