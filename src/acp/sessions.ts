@@ -3607,7 +3607,19 @@ export class Sessions {
         // in-flight marker is still unproven keeps its refusal, because a seeded copy would
         // run messages the reopened session may already hold.
         const reopening = entry.vibeSessionId
-        const ours = reopening !== undefined && entry.idleRetired === true && entry.unverified === undefined
+        // PORT (dsh-ntr's fresh-start recovery): a load that fails with vibe's
+        // journal-poison rejection ("cannot be reconfigured after session
+        // creation" — a cross-provider model switch poisoned the journal) can
+        // never succeed on retry: the replay deterministically fails again.
+        // Treat it like the plugin's own idle retirement — the turn recovers
+        // on a fresh seeded session — instead of refusing this chat forever.
+        // The unverified gate still holds: a row whose delivery is unproven
+        // keeps its refusal, because a seeded copy would run messages the
+        // reopened session may already hold.
+        const poison = typeof (error as Error | undefined)?.message === "string"
+          && (error as Error).message.includes("cannot be reconfigured after session creation")
+        const ours = (reopening !== undefined && entry.idleRetired === true && entry.unverified === undefined)
+          || (poison && entry.unverified === undefined)
         if (!ours || live.fenced.value) throw error
         const reason = sanitize(error, 300)
         this.note("session.reopen.failed", { sessionID: entry.sessionID, reason })

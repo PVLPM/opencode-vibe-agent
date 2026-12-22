@@ -326,4 +326,45 @@ describe("the turn after a retirement", () => {
     expect(h.notified[0]?.message).toContain("could not be reopened")
     await h.dispose()
   })
+
+  test("a journal-poisoned load failure recovers on a fresh seeded session, never refuses", async () => {
+    // A cross-provider model switch poisoned the journal: vibe's replay hits the same
+    // "cannot be reconfigured after session creation" rejection every time, so a load
+    // that fails with it can never succeed on retry. The child here dies the way a host
+    // exit kills it — not by the plugin's idle retirement — so nothing marks the end as
+    // the plugin's own doing, and the recovery this case pins is the poisoned-journal
+    // port, not the idle path.
+    const h = harness(
+      {
+        load: {
+          error:
+            "session/load failed: settings.tools.subagents cannot be reconfigured after session creation",
+        },
+        turns: [[{ text: "one" }], [{ text: "two" }]],
+      },
+    )
+    const first = await h.settle({ prompt: userPrompt("one") })
+    expect(first.error).toBeUndefined()
+    const child = await waitFor(() => h.entries("start")[0])
+    process.kill(Number(child.pid))
+    expect(await waitFor(() => (running() === 0 ? true : undefined), WAIT)).toBe(true)
+
+    // The turn recovers on a fresh seeded session carrying the visible history: the chat
+    // continues instead of being refused forever.
+    const second = await h.settle({ prompt: conversation("one", "two") })
+    expect(second.error).toBeUndefined()
+    expect(text(second.parts)).toBe("two")
+    // The load was attempted once and failed; a fresh session carried the seed.
+    expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
+    expect(h.prompts()).toEqual([
+      "<opencode-transcript>\n<user>\none\n</user>\n</opencode-transcript>",
+      "<opencode-transcript>\n<user>\none\n</user>\n<user>\ntwo\n</user>\n</opencode-transcript>",
+    ])
+    // What the replacement cost is said once, where the user reads it, and it is not an error.
+    expect(h.notified).toHaveLength(1)
+    expect(h.notified[0]?.level).toBe("warning")
+    expect(h.notified[0]?.message).toContain("could not be reopened")
+    await h.dispose()
+  })
 })
