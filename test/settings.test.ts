@@ -268,6 +268,29 @@ describe("what outranks what", () => {
     expect(resolved.settings.hostTools).toEqual(["subagent"])
   })
 
+  test("the env option layers into the settings from the options", () => {
+    const resolved = resolveOptions({
+      pluginOptions: { env: { VIBE_TOKEN_STORE: "file", BAD: 3 } },
+      file: parseSettings("{ }"),
+      path,
+    })
+    // The string keys apply; a value that is not a string is one warning and that key is
+    // ignored — never a half map, because a variable half set is a decision half made.
+    expect(resolved.settings.env).toEqual({ VIBE_TOKEN_STORE: "file" })
+    expect(resolved.warnings).toHaveLength(1)
+    expect(resolved.warnings[0]).toContain('"env.BAD"')
+  })
+
+  test("the file's env wins over the same option in OpenCode", () => {
+    const resolved = resolveOptions({
+      pluginOptions: { env: { VIBE_TOKEN_STORE: "keyring" } },
+      file: parseSettings('{ "env": { "VIBE_TOKEN_STORE": "file" } }'),
+      path,
+    })
+    expect(resolved.settings.env).toEqual({ VIBE_TOKEN_STORE: "file" })
+    expect(resolved.warnings).toEqual([])
+  })
+
   test.each(["containment", "allowPayg", "thinking", "thinkingByModel"])(
     "`%s` is read from the file alone",
     (key) => {

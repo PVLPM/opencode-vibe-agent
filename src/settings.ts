@@ -76,6 +76,13 @@ interface Draft {
   thinking?: string | null
   /** Per-model overrides of `thinking`, keyed by the model id Vibe publishes. */
   thinkingByModel?: Readonly<Record<string, string | null>>
+  /**
+   * Extra environment variables layered over the child's environment at spawn (the dsh-ntr
+   * `env` design): a launcher whose own environment is sanitized — an Electron app, a
+   * background service started days ago — must not decide what the Vibe child sees; the
+   * config says. The file wins over the plugin options, like every other setting here.
+   */
+  env?: Readonly<Record<string, string>>
 }
 
 export type PluginSettings = Readonly<Draft>
@@ -251,6 +258,15 @@ export function parseSettings(text: string): ParsedSettings {
         draft.thinkingByModel = value
         break
       }
+      case "env": {
+        const value = envVars(raw)
+        if (value === undefined) {
+          warnings.push('"env" must be an object of names to string values, so it is ignored')
+          break
+        }
+        draft.env = value
+        break
+      }
     }
   }
   return { settings: draft, warnings }
@@ -296,6 +312,26 @@ function thinkingLevels(raw: Schema.Json | undefined): Readonly<Record<string, s
     levels[id] = level
   }
   return levels
+}
+
+/**
+ * The whole `env` map, or `undefined` when any part of it is unreadable: a map half applied
+ * would set variables the operator never asked for, so one bad entry costs the key and earns
+ * the file's warning like any other value that does not fit. Empty names are refused: an
+ * environment variable with no name sets nothing and hides the mistake.
+ */
+function envVars(raw: Schema.Json | undefined): Readonly<Record<string, string>> | undefined {
+  // JSON's `null` is "no value here", the same reading the options get.
+  if (raw === null) return {}
+  const file = Option.getOrUndefined(Schema.decodeUnknownOption(JSON_OBJECT)(raw))
+  if (file === undefined) return undefined
+  const vars: Record<string, string> = {}
+  for (const [name, value] of Object.entries(file)) {
+    const v = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.String)(value))
+    if (name.length === 0 || v === undefined) return undefined
+    vars[name] = v
+  }
+  return vars
 }
 
 /**
@@ -408,6 +444,19 @@ export function resolveOptions(input: ResolveInput): ResolvedOptions {
   if (draft.toolMode === undefined && toolMode != null) {
     if (isToolMode(toolMode)) draft.toolMode = toolMode
     else warnings.push('vibe-agent: the plugin option "toolMode" must be "opencode" or "vibe", so it is ignored')
+  }
+  // PORT (dsh-ntr's env layering): configured variables layered over the child's
+  // environment at spawn. A launcher whose own environment is sanitized — an Electron
+  // app, a background service started days ago — must not decide what the Vibe child
+  // sees; the config says. Read loosely: the host's PluginOptions type predates this
+  // option, so the runtime reads the JSON and validates per key.
+  if (draft.env === undefined && options.env != null && typeof options.env === "object") {
+    const clean: Record<string, string> = {}
+    for (const [k, v] of Object.entries(options.env as Record<string, unknown>)) {
+      if (typeof v === "string") clean[k] = v
+      else warnings.push(`vibe-agent: the plugin option ${JSON.stringify(`env.${k}`)} must be a string, so it is ignored`)
+    }
+    draft.env = clean
   }
   // `hostTools` is judged here, once the mode is settled (§4.6, §3.12): whether a name Vibe
   // already has can be bridged depends on the mode, and the mode may come from the options. A
