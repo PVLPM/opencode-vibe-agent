@@ -266,8 +266,8 @@ Vibe abandons a bridged MCP call 60.08 s after it starts: the call fails with `c
 `cancelled`. So a call that has no result 45 s in is answered instead of left to that bound, and Vibe's turn ends
 normally:
 
-> OpenCode is still running `<tool>` as call `host-N`: it is waiting for the user's approval or for the tool to finish.
-> Its result will arrive later as a message `<background-result kind="tool" id="host-N" …>`. Do not call `<tool>` again
+> OpenCode is still running `<tool>` as call `host-TAG-N`: it is waiting for the user's approval or for the tool to finish.
+> Its result will arrive later as a message `<background-result kind="tool" id="host-TAG-N" …>`. Do not call `<tool>` again
 > for it; end your turn unless your remaining work does not depend on it.
 
 That answer is timed per call. The `run_typescript` program the call is awaited in has a 60 s budget of its own,
@@ -278,7 +278,7 @@ again, counted from that call's start, so it still reaches its 45 s answer. A sh
 belongs in a program of its own, which is what the note tells the model.
 
 The real result then arrives as a new turn carrying
-`<background-result kind="tool" id="host-N" state="completed" tool="<tool>">…</background-result>`, or one of the other
+`<background-result kind="tool" id="host-TAG-N" state="completed" tool="<tool>">…</background-result>`, or one of the other
 states a call can end in: `error`, `rejected` for a decline, and `cancelled` for a call the user stopped.
 OpenCode runs one step at a time, so a second bridged call while one is still running there is refused with a sentence
 naming the call that holds the step; the model is told to end its turn and call again once that result arrives.
@@ -287,7 +287,7 @@ OpenCode's own permission rules and dock are the only approval layer. A policy `
 the user while the call waits, and per call. A declined ask returns `rejected by the user` to Vibe, and its turn
 continues. A call the user stops is reported with `state="cancelled"` and left for the next prompt instead of waking
 the session. A plugin reload, or a session that ends, loses a call OpenCode is still running, and one warning says so:
-`vibe-agent: the plugin stopped while <tool> (host-N) was still running in OpenCode; its result will not reach Vibe.`
+`vibe-agent: the plugin stopped while <tool> (host-TAG-N) was still running in OpenCode; its result will not reach Vibe.`
 
 With the bridge on, both modes deliver every synthetic background result OpenCode publishes — a shell command it moved
 to the background, a `subagent`, a code-mode job, a generated image or video — as one `<background-result …>` message

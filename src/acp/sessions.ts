@@ -1676,6 +1676,8 @@ export class Sessions {
   /** Parked bridged calls, keyed `sessionID|rpcId`. */
   private readonly parks = new Map<string, Park>()
   private parkSeq = 0
+  // ARCHITECTURE §4.6: The counter restarts on reload, but OpenCode keeps the old IDs.
+  private readonly parkTag = randomBytes(8).toString("hex")
   /**
    * Forms this activation is waiting on, keyed `sessionID|formID` (§4.7). They
    * are cancelled when the session or the plugin goes away, so a closed turn
@@ -5600,7 +5602,7 @@ export class Sessions {
       key: `${sessionID}|${call.rpcId}`,
       sessionID,
       rpcId: call.rpcId,
-      toolCallId: `host-${++this.parkSeq}`,
+      toolCallId: `host-${this.parkTag}-${++this.parkSeq}`,
       tool: call.tool,
       // OpenCode's own action for a tool call is the tool's name; `subagent` is no
       // exception, and the resource is what it was asked to run when that is knowable.
@@ -6976,7 +6978,8 @@ function hostResultIds(prompt: LanguageModelV3Prompt): string[] {
   if (last === undefined || last.role !== "tool") return []
   const ids: string[] = []
   for (const part of last.content) {
-    if (part.type === "tool-result" && /^host-\d+$/.test(part.toolCallId)) ids.push(part.toolCallId)
+    // Old sessions can still send results with the original counter-only ID.
+    if (part.type === "tool-result" && /^host-(?:[0-9a-f]{16}-)?\d+$/.test(part.toolCallId)) ids.push(part.toolCallId)
   }
   return ids
 }

@@ -1225,7 +1225,9 @@ that may run long into a program of its own. The park is one state machine (`Par
 The park's `finish` was `tool-calls` when it was injected, and the 45 s answer is the MCP result that resolves the
 `tools/call` Vibe is waiting on: Vibe reads the text, and the model is told to end its turn rather than wait. The real
 result is posted through `ctx.session.synthetic` (§3.9) as
-`<background-result kind="tool" id="host-N" state="completed|error|rejected|cancelled" tool="…">`. When a request
+`<background-result kind="tool" id="host-TAG-N" state="completed|error|rejected|cancelled" tool="…">`. The tag is chosen
+for each plugin instance so starting the counter over after a reload does not reuse the IDs kept in OpenCode history.
+Late results can still carry the older `host-N` format. When a request
 arrives with no result to give the detached turn, `discardLate` flushes that turn's backlog and answers it with a stop;
 the turn stays detached, so its later output rides the request the wake starts (§3.9). A host that offers no
 such surface, or refuses the post, costs one `error` notice, because that outcome has no other route back to Vibe. A
