@@ -1757,15 +1757,10 @@ export class Sessions {
     string,
     { readonly to: string; readonly context?: ContextSnapshot }
   >()
-  /** A rewind attempt still resolving when the next request arrives. */
-  private readonly rewinding = new Map<
-    string,
-    { work: Promise<void>; started: boolean }
-  >()
   /**
-   * The target of a committed revert whose queued work has not applied it yet.
-   * A prompt queued ahead of that work applies the target itself, so the revert
-   * lands before the prompt plans; the queued work then sees the target is gone.
+   * The latest committed revert nothing has applied yet, which a later one
+   * replaces. Whoever reaches the session queue first takes it: the work the
+   * revert queued, or a prompt queued ahead of that work, before it plans.
    */
   private readonly rewindTargets = new Map<
     string,
@@ -2386,7 +2381,6 @@ export class Sessions {
     this.forking.delete(sessionID)
     this.revertPending.delete(sessionID)
     this.stagedReverts.delete(sessionID)
-    this.rewinding.delete(sessionID)
     this.rewindTargets.delete(sessionID)
     const entry = this.entries.get(sessionID)
     if (!entry) return
@@ -2565,39 +2559,31 @@ export class Sessions {
     // host has replaced its context with the shorter, post-revert one.
     const staged = this.stagedReverts.get(input.sessionID)
     this.stagedReverts.delete(input.sessionID)
-    const existing = this.rewinding.get(input.sessionID)
-    if (existing !== undefined) return existing.work
+    this.rewindTargets.delete(input.sessionID)
     const entry = this.entries.get(input.sessionID)
     if (entry === undefined) return
     // A parked bridged call holds the session queue until OpenCode returns its result.
     // Waiting here could deadlock that call, so it keeps the fallback path (§4.6).
     if (entry.live !== undefined && [...this.parks.values()].some((park) => park.sessionID === input.sessionID)) return
-    // Any other live turn is settling. Queue the rewind behind it instead of dropping
-    // the event; otherwise the next prompt sees the revert flag and starts a new session.
-    const target: { readonly to: string; readonly context?: ContextSnapshot } = {
-      to: input.to,
-      ...(staged?.context === undefined ? {} : { context: staged.context }),
-    }
-    this.rewindTargets.set(input.sessionID, target)
-    const record: { work: Promise<void>; started: boolean } = {
-      work: Promise.resolve(),
-      started: false,
-    }
+    const context = staged?.context
+    this.rewindTargets.set(input.sessionID, { to: input.to, ...(context === undefined ? {} : { context }) })
     const work = this.serialised(input.sessionID, async () => {
-      record.started = true
-      // A prompt queued ahead of this work applied the target itself; skip the duplicate.
-      if (this.rewindTargets.get(input.sessionID) !== target) return
+      const target = this.rewindTargets.get(input.sessionID)
+      if (target === undefined) return
       this.rewindTargets.delete(input.sessionID)
       await this.applyRevert(entry, target.to, target.context)
+    }).catch((error: unknown) => {
+      this.note("session.rewind.failed", { sessionID: input.sessionID, reason: sanitize(error, 300) })
     })
-    record.work = work
-    this.rewinding.set(input.sessionID, record)
-    try {
-      await work
-    } finally {
-      if (this.rewindTargets.get(input.sessionID) === target) this.rewindTargets.delete(input.sessionID)
-      if (this.rewinding.get(input.sessionID) === record) this.rewinding.delete(input.sessionID)
-    }
+    await work
+  }
+
+  /**
+   * Drops the revert flag once the history it guards has been dealt with. A later
+   * committed revert still waiting to be applied keeps it (§3.4).
+   */
+  private settleRevert(sessionID: string): void {
+    if (!this.rewindTargets.has(sessionID)) this.revertPending.delete(sessionID)
   }
 
   /**
@@ -2676,7 +2662,7 @@ export class Sessions {
       }
       // The journal is now genuinely shorter, so the next request is a new
       // prompt even when its text is identical to the one OpenCode restored.
-      this.revertPending.delete(sessionID)
+      this.settleRevert(sessionID)
       this.note("session.rewound", {
         sessionID,
         vibeSessionId: entry.vibeSessionId,
@@ -2745,7 +2731,6 @@ export class Sessions {
     this.forking.clear()
     this.revertPending.clear()
     this.stagedReverts.clear()
-    this.rewinding.clear()
     this.rewindTargets.clear()
     this.titles.clear()
     this.claimed.clear()
@@ -2889,29 +2874,17 @@ export class Sessions {
     // unverified is never reseeded: a seeded copy would run messages the reopened
     // session may already hold, so that row keeps its own session and `confirm`
     // decides, after the replay, what was delivered.
-    // A rewind still resolving when this request arrived is joined before the
-    // plan reads `seen`: the native path may leave the mapping empty, and the
-    // fallback flag must be visible even when it could not. A staged revert
-    // whose commit event has not run yet is applied here, with the context
-    // snapshot from when it was staged; the desktop commits it in the same send
-    // that builds this request. This turn already holds the session queue, so
-    // it calls the rewind body directly instead of re-entering that queue.
-    const rewinding = this.rewinding.get(sessionID)
-    if (rewinding !== undefined) {
-      const target = this.rewindTargets.get(sessionID)
-      if (target !== undefined) {
-        // This turn was queued ahead of the rewind work, so waiting for that work
-        // would wait on this turn. Apply the target here before planning; the queued
-        // work will find the target gone and skip.
-        this.rewindTargets.delete(sessionID)
-        await this.applyRevert(entry, target.to, target.context)
-      } else if (rewinding.started) {
-        // The work already began and runs ahead of this turn in the queue, so joining
-        // it cannot deadlock; normally it has already resolved.
-        await rewinding.work
-      }
-      // Otherwise the work has not started and an earlier queued turn already applied
-      // its target. Waiting for work queued behind this turn would deadlock.
+    // A committed revert still waiting for its queued work is applied here, before
+    // the plan reads `seen`: this turn was queued ahead of that work, so waiting for
+    // it would deadlock. A rewind already running finished before this turn started.
+    // A staged revert whose commit event has not run yet is applied here too, with
+    // the context snapshot from when it was staged; the desktop commits it in the
+    // same send that builds this request. This turn already holds the session queue,
+    // so it calls the rewind body directly instead of re-entering that queue.
+    const committed = this.rewindTargets.get(sessionID)
+    if (committed !== undefined) {
+      this.rewindTargets.delete(sessionID)
+      await this.applyRevert(entry, committed.to, committed.context)
     } else {
       const staged = this.stagedReverts.get(sessionID)
       if (staged !== undefined) {
@@ -3068,7 +3041,7 @@ export class Sessions {
       await this.start(entry, live, input, plan)
       // The fallback consumed the revert; a failure above keeps the flag so the
       // next request still refuses to read the shorter history as delivered.
-      if (reverted && !unverified) this.revertPending.delete(sessionID)
+      if (reverted && !unverified) this.settleRevert(sessionID)
     } finally {
       if (entry.live === live) entry.live = undefined
       // A turn that ends with a park still live never answers it: the park

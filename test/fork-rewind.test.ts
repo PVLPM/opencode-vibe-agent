@@ -293,6 +293,33 @@ function rewoundInPlace(h: ReturnType<typeof harness>, parts: Awaited<ReturnType
   editedInPlace(h, parts)
 }
 
+/** The journal entry each `_rewind/to` named, in the order they were sent. */
+function rewinds(h: ReturnType<typeof harness>) {
+  return received(h, "_rewind/to").map((entry) => entry.messageId)
+}
+
+/** The two events OpenCode sends for one revert: staged, then committed. */
+function revertTo(h: ReturnType<typeof harness>, to: string) {
+  h.sessions.revertStaged({ sessionID: "session-1", to })
+  return h.sessions.reverted({ sessionID: "session-1", to })
+}
+
+/** Two delivered turns, and a revert to `m2` whose rewind is sent but held before it finishes. */
+async function rewindInFlight() {
+  const storage = new MemoryStorage()
+  const h = harness({ loadLeak: true, turns: ["a", "b", "c"].map((said) => [{ text: said }]) }, { storage })
+  await say(h, "session-1", "one")
+  await say(h, "session-1", "one", "two")
+  let release = () => {}
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  storage.holdSet = () => held
+  const first = revertTo(h, "m2")
+  await waitFor(() => received(h, "_rewind/to")[0])
+  return { h, first, release }
+}
+
 /**
  * One settled turn and a second turn live, staged for a revert to `m2` while that
  * turn is still settling. The caller commits the revert and aborts the live turn.
@@ -471,6 +498,52 @@ describe("native branch", () => {
     expect(later.error).toBeUndefined()
     expect(text(after.parts)).toBe("d")
     noFreshSession(h)
+    await h.dispose()
+  })
+
+  test.each([
+    ["no prompt", false],
+    ["a prompt", true],
+  ])("the later of two reverts committed while a turn settles wins, with %s queued ahead", async (_, queued) => {
+    const { h, abort, live } = await revertingLiveTurn()
+    const edited = journal({ id: "m1b", text: "one edited" })
+    const next = queued ? h.driveLive({ prompt: edited }) : undefined
+    const first = h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+    const second = revertTo(h, "m1")
+    abort.abort()
+    await Promise.all([live.done, first, second])
+    const parts = next === undefined ? await send(h, "session-1", { id: "m1b", text: "one edited" }) : next.parts
+    await next?.done
+
+    expect(text(parts)).toBe("c")
+    expect(rewinds(h)).toEqual(["u1"])
+    noFreshSession(h)
+    await h.dispose()
+  })
+
+  test("a revert committed while a rewind is running is applied after it", async () => {
+    const { h, first, release } = await rewindInFlight()
+    const second = revertTo(h, "m1")
+    release()
+    await Promise.all([first, second])
+
+    const parts = await say(h, "session-1", { id: "m1b", text: "one edited" })
+
+    expect(text(parts)).toBe("c")
+    expect(rewinds(h)).toEqual(["u2", "u1"])
+    noFreshSession(h)
+    await h.dispose()
+  })
+
+  test("a running rewind does not settle a later revert the journal cannot name", async () => {
+    const { h, first, release } = await rewindInFlight()
+    const second = h.sessions.reverted({ sessionID: "session-1", to: "m9" })
+    release()
+    await Promise.all([first, second])
+
+    await say(h, "session-1", "one", { id: "m2b", text: "two edited" })
+
+    expect(received(h, "session/new")).toHaveLength(2)
     await h.dispose()
   })
 
