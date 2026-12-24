@@ -1240,8 +1240,9 @@ export interface BranchSessions {
 /**
  * Hands one host event to the registry: the decode above decides what it is, and this is
  * the only place an event turns into a call. A fork and a committed revert are awaited,
- * because the registry serialises them against the session; the two staged bookkeeping
- * calls are synchronous.
+ * because the registry serialises them against the session; a revert that finds the
+ * session busy resolves once it is queued. The two staged bookkeeping calls are
+ * synchronous.
  */
 export async function applyBranchEvent(sessions: BranchSessions, event: HostEvent): Promise<void> {
   const action = branchEvent(event)

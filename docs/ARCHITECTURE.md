@@ -389,7 +389,8 @@ showed before it: `through` keeps the turn that answer ended, and `before` and `
 before it — the same prompt edge, because a cut cannot fall inside a turn. A trailing answer leaves `rewind` no entry to
 remove and the seed below runs; an id the hook never showed names nothing at all. A committed revert that arrives while
 the session has a turn running or queued, including one still settling its cancellation, is queued behind that turn: the
-rewind runs on the settled session and the next prompt continues the retained Vibe session. A prompt already queued ahead of the rewind applies it before planning. The latest committed
+rewind runs on the settled session and the next prompt continues the retained Vibe session. Queuing it does not hold up
+branch events that follow. A prompt already queued ahead of the rewind applies it before planning. The latest committed
 revert wins: it replaces one not yet applied, and runs after one already running. A turn with a parked bridged call
 (§4.6) keeps the fallback seed instead.
 

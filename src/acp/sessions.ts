@@ -2567,6 +2567,9 @@ export class Sessions {
     if (entry.live !== undefined && [...this.parks.values()].some((park) => park.sessionID === input.sessionID)) return
     const context = staged?.context
     this.rewindTargets.set(input.sessionID, { to: input.to, ...(context === undefined ? {} : { context }) })
+    // Host events arrive one at a time for every session, so only an idle session's
+    // rewind is awaited: behind a turn it would hold all of them until that turn ends.
+    const busy = this.queues.has(input.sessionID)
     const work = this.serialised(input.sessionID, async () => {
       const target = this.rewindTargets.get(input.sessionID)
       if (target === undefined) return
@@ -2575,7 +2578,7 @@ export class Sessions {
     }).catch((error: unknown) => {
       this.note("session.rewind.failed", { sessionID: input.sessionID, reason: sanitize(error, 300) })
     })
-    await work
+    if (!busy) await work
   }
 
   /**

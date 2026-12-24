@@ -5,6 +5,7 @@
 
 import { describe, expect, test } from "bun:test"
 import { Schema } from "effect"
+import { applyBranchEvent } from "../src/plugin.ts"
 import { running } from "../src/runtime/process.ts"
 import { conversation, harness, MemoryStorage, text, waitFor, type HarnessOptions } from "./lib/harness.ts"
 
@@ -544,6 +545,33 @@ describe("native branch", () => {
     await say(h, "session-1", "one", { id: "m2b", text: "two edited" })
 
     expect(received(h, "session/new")).toHaveLength(2)
+    await h.dispose()
+  })
+
+  test("a revert queued behind a live turn does not hold another session's branch events", async () => {
+    const { h, abort, live } = await revertingLiveTurn()
+    h.sessions.observeContext("session-2", ctx("one"))
+    await send(h, "session-2", "one")
+
+    // The subscription hands events over one at a time, so the second waits for the first.
+    const events = (async () => {
+      await applyBranchEvent(h.sessions, {
+        type: "session.revert.committed",
+        data: { sessionID: "session-1", to: "m2" },
+      })
+      await applyBranchEvent(h.sessions, {
+        type: "session.forked",
+        data: { sessionID: "session-3", parentID: "session-2", boundary: { type: "through", messageID: "m1" } },
+      })
+    })()
+    await waitFor(() => received(h, "session/fork")[0])
+    await events
+    expect(rewinds(h)).toEqual([])
+
+    abort.abort()
+    await live.done
+    await waitFor(() => rewinds(h)[0])
+    expect(rewinds(h)).toEqual(["u2"])
     await h.dispose()
   })
 
