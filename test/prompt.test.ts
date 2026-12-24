@@ -79,6 +79,28 @@ describe("a follow-up that is not a command Vibe runs", () => {
 })
 
 describe("the seed a first prompt carries", () => {
+  /** A first prompt with `content`, whose system block holds the note alone. */
+  function noted(name: string, content: string | ReadonlyArray<{ readonly type: "text"; readonly text: string }>) {
+    return {
+      name,
+      prompt: [
+        { role: "system", content },
+        { role: "user", content: [{ type: "text", text: "hello" }] },
+      ],
+      note: "NOTE",
+      seed: [
+        "<opencode-transcript>",
+        "<opencode-system>",
+        "NOTE",
+        "</opencode-system>",
+        "<user>",
+        "hello",
+        "</user>",
+        "</opencode-transcript>",
+      ].join("\n"),
+    }
+  }
+
   /**
    * These are the bytes the renderer produced before it was made lazy, captured from it.
    * A seed is what a Vibe session is started with, and a replay is proven against it
@@ -156,24 +178,11 @@ describe("the seed a first prompt carries", () => {
         "</opencode-transcript>",
       ].join("\n"),
     },
-    {
-      name: "an empty system message, which the note alone fills",
-      prompt: [
-        { role: "system", content: "" },
-        { role: "user", content: [{ type: "text", text: "hello" }] },
-      ],
-      note: "NOTE",
-      seed: [
-        "<opencode-transcript>",
-        "<opencode-system>",
-        "NOTE",
-        "</opencode-system>",
-        "<user>",
-        "hello",
-        "</user>",
-        "</opencode-transcript>",
-      ].join("\n"),
-    },
+    noted("an empty system message, which the note alone fills", ""),
+    noted("a system message with two empty text parts, which the note alone fills", [
+      { type: "text", text: "" },
+      { type: "text", text: "" },
+    ]),
     {
       name: "a reasoning part, an approval and a JSON tool result with no system message",
       prompt: [
@@ -288,5 +297,34 @@ describe("the note a seed opens with", () => {
         "\n",
       ),
     )
+  })
+})
+
+describe("a seed whose request carries no system message", () => {
+  // A subagent session can reach the provider with no system message at all. In "opencode" mode
+  // the note is the only place a session learns that a call goes through `run_typescript`, so the
+  // seed owes it one; measured 2026-12-20, two children seeded bare invented tool denials.
+  test("carries the note when the mode owes it one", () => {
+    const seed = transcript(users("one"), undefined, "NOTE-LINE", undefined, true).seed
+    expect(seed).toContain("<opencode-system>")
+    expect(seed).toContain("NOTE-LINE")
+    expect(seed.indexOf("<opencode-system>")).toBeLessThan(seed.indexOf("<user>"))
+  })
+
+  test("still carries none without that obligation", () => {
+    const seed = transcript(users("one"), undefined, "NOTE-LINE").seed
+    expect(seed).not.toContain("NOTE-LINE")
+    expect(seed).not.toContain("<opencode-system>")
+  })
+
+  test("does not add a second block when the request carried one", () => {
+    const prompt: LanguageModelV3Prompt = [
+      { role: "system", content: "HOST-SYSTEM" },
+      { role: "user", content: [{ type: "text", text: "one" }] },
+    ]
+    const seed = transcript(prompt, undefined, "NOTE-LINE", undefined, true).seed
+    expect(seed).toContain("HOST-SYSTEM")
+    expect(seed).toContain("NOTE-LINE")
+    expect(seed.split("<opencode-system>").length - 1).toBe(1)
   })
 })

@@ -88,9 +88,12 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   meantime keeps its child, and a park keeps it off for as long as the call waits: no deadline in this plugin bounds a
   parked call, and this one is not the exception that ends one. A `session/load` that fails after that retirement is not
   the refusal this section gives a session that cannot be read: the plugin is what ended that child, so the turn starts a
-  new Vibe session and sends the seed a first turn would have sent, and one warning says what the re-seed cost. A row
-  whose last request is still unproven keeps the refusal, because a seeded copy would run messages the reopened session
-  may already hold.
+  new Vibe session and sends the seed a first turn would have sent, and one warning says what the re-seed cost. A
+  `session/load` Vibe rejects with `cannot be reconfigured after session creation` fails the same way on every retry, so
+  it recovers the same way: the turn starts a new Vibe session seeded with the visible history, and one warning states
+  the replacement. A row whose last request is still unproven keeps the refusal here too, because a seeded copy would
+  run messages the reopened session may already hold; every other failed load keeps the refusal this section gives a
+  session that cannot be read.
 - One spare `vibe-acp` is kept ahead of the sessions it serves, unless the `prestart` option is `false`: at
   activation, once the runtime resolves and any catalogue refresh has finished, one child is started for the location's
   directory — or, when that ask only runs after a child was already spawned here, for the directory of that spawn — and
@@ -201,8 +204,10 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   Vibe's own system prompt, which the plugin leaves as Mistral ships it — it never sets `system_prompt_id`, which
   would switch off the per-model tuning in `model_system_prompts` — and OpenCode's, which ACP cannot append to it (no
   system-append call: [mistralai/mistral-vibe#1703](https://github.com/mistralai/mistral-vibe/issues/1703)) and so
-  travels in the user turn inside `<opencode-system>`. Later prompts carry every user input admitted
-  since the last delivered one, in order (normally one message).
+  travels in the user turn inside `<opencode-system>`. A request carrying no system message still seeds a block
+  holding the note alone in `"opencode"` mode, because that mode denies Vibe's own tools and the note is the only
+  place a session learns how a call reaches a bridged one; `"vibe"` mode renders no block for such a request. Later
+  prompts carry every user input admitted since the last delivered one, in order (normally one message).
   Vibe keeps the history, so the provider-side prefix cache is reused. The forwarded instructions omit the
   `Instructions from: <path>` blocks for the two `AGENTS.md` files Vibe loads itself — the session directory's own, and
   `VIBE_HOME`'s — because OpenCode renders each instruction file into that prompt and Vibe reads the same files itself.
@@ -232,8 +237,11 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   the current block ahead of the user input, opened with `This block replaces the earlier one sent in this session.`
   The tools the note names are sorted, so a host that reorders the tools it offers is not a change, and a date line that
   moves once a day re-sends once a day. A re-send merges every system message the request carries into one block, so
-  one sentence announces it and the note opens it once; the seed renders one block per system message. A turn whose
-  block is unchanged carries none. The block is the plugin's
+  one sentence announces it and the note opens it once; the seed renders one block per system message, or the note
+  alone for a request carrying none in `"opencode"` mode. A note-only block is hashed and counted the same way, so a
+  changed note or a compaction sends it again. It never replaces a block that carried OpenCode's instructions: while
+  such a block is tracked, a request rendering only the note sends none and leaves the tracked hash and count alone. A
+  turn whose block is unchanged carries none. The block is the plugin's
   paragraph and OpenCode's render, never a user message, so no lineage key moves and no seed is needed: the session
   continues (§3.4). A command prompt carries none, because it has to open with its command (below), and a prompt that
   delivers no user message is refused rather than sent as a block alone; both leave the re-send to the next prompt that
@@ -363,7 +371,8 @@ completion delivered twice. A `session/load` replay arrives as one `tool_call` a
 the `/compact` command's own pair — no `_meta`, title `Compacting conversation history...` — carries no checkpoint and
 stays the hook's path. The count is what `vibeCompacted` increments in `entry.compactions`, and the next prompt compares
 it against the count its block was sent at and sends the `<opencode-system>` block again when it moved (§3.2), as it
-does after the two compactions the plugin performs itself.
+does after the two compactions the plugin performs itself; that includes a note-only block (a `"opencode"`-mode seed
+for a request with no system message, or any seed whose system message rendered nothing).
 
 A runtime that sends no compaction checkpoint gives no notice of its own compaction, so the block is not re-sent after
 one and the session keeps instructions the compaction may have dropped. That is the only remaining compaction limit.
@@ -387,7 +396,14 @@ repeated text ("go", "continue") names the right entry. A boundary may name a me
 id OpenCode 2.4.x hands a fork is the answer that ends the last turn — and it is placed by the user messages the host
 showed before it: `through` keeps the turn that answer ended, and `before` and `rewind` keep everything the host showed
 before it — the same prompt edge, because a cut cannot fall inside a turn. A trailing answer leaves `rewind` no entry to
-remove and the seed below runs; an id the hook never showed names nothing at all.
+remove and the seed below runs; an id the hook never showed names nothing at all. A committed revert that arrives while
+the session has a turn running or queued, including one still settling its cancellation, is queued behind that turn: the
+rewind runs on the settled session and the next prompt continues the retained Vibe session. Queuing it does not hold up
+branch events that follow. A prompt already queued ahead of the rewind applies it before planning. The latest committed
+revert wins: it replaces one not yet applied, and runs after one already running. A turn with a parked bridged call
+(§4.6) keeps the fallback seed instead. A prompt that arrives with a revert still staged applies it itself, and the
+commit that follows for that same staged revert is recognised and does nothing; a revert staged after it is a new one,
+even at the same boundary.
 
 Per Vibe entry the row keeps `{ id, covers }`: the id a `session/load` replay named that entry by, and how many
 OpenCode user messages it carries. The count is the part a replay cannot tell back — a seed or a catch-up packs
@@ -410,7 +426,9 @@ them back nor takes them away.
 
 When the native branch cannot name the boundary, the plugin starts a new Vibe session seeded with the OpenCode messages
 rendered as plain text (the existing `model/prompt.ts` render), and the stream begins with a short visible notice that
-the Vibe session was restarted. The first request after that is not cache-warm. No other recovery exists.
+the Vibe session was restarted. The first request after that is not cache-warm. A journal Vibe refuses to replay
+(`cannot be reconfigured after session creation`) also recovers on a new seeded session, with one warning naming the
+replacement (§3.1). No other recovery exists.
 
 The user-message lineage cannot see an answer or tool round another provider added: the user sequence is unchanged, so
 only the assistant message's own model tells the difference. On every turn the registry reads `ctx.session.context` and
@@ -1039,9 +1057,11 @@ namespace: "opencode", codemode: true }`, `tool/plugin/opencode.ts:234-238`), so
 and a guessed id earns the host's own `Model "<provider>/<id>" is not available.` (`tool/plugin/subagent.ts:88`).
 `"opencode"` mode names that call as `tools.mcp_opencode_host.execute(...)` inside a `run_typescript` program, the only
 `execute` the session has.
-Every session's first prompt opens its `<opencode-system>` block with the plugin's own note, bridge on or off, and the
-note opens with where the model runs: Mistral Vibe inside OpenCode, where the user reads the replies and answers the
-approval asks, and where titles, compaction and slash commands are OpenCode's. Vibe's terminal shortcuts do not apply
+Every session's first prompt with a system message opens its `<opencode-system>` block with the plugin's own note,
+bridge on or off, and a `"opencode"`-mode request carrying none still seeds a block holding the note alone; `"vibe"`
+mode seeds no block for that request. The note opens with where the model runs: Mistral Vibe inside OpenCode, where
+the user reads the replies and answers the approval asks, and where titles, compaction and slash commands are
+OpenCode's. Vibe's terminal shortcuts do not apply
 and its four commands reach it only as the user's `/vibe-<name>` commands (`VIBE_COMMANDS`), so the note never tells
 the model to run one. Live, a session that had never been told answered "/usage isn't a command this session
 supports". The note is the plugin's paragraph ahead of whatever OpenCode forwarded, never a user block, so the lineage
@@ -1050,7 +1070,8 @@ stripped to nothing because Vibe already holds every file it named, still render
 where 0.1.1 rendered the empty one with an empty body. It costs under a hundred words once per Vibe session, about
 half that with no bridge, against the system prompt the seed already carries. A later prompt carries that block again
 when it changed or a compaction may have emptied Vibe's context, and says in one sentence that it replaces the earlier
-one (§3.2, §3.3).
+one (§3.2, §3.3); a note-only block (a system-less `"opencode"` seed, or any seed whose system message rendered
+nothing) is tracked the same way, except that it never replaces a block carrying OpenCode's instructions.
 With the bridge on, the note then says that the tools and skills the block names are OpenCode's, reached through these
 `mcp_opencode_host` tools, and names the bundled skill when this activation registered it: the block is where the
 model first reads a skill id, so a note that arrives only in a tool description arrives after the model has already
@@ -1132,9 +1153,13 @@ directory the short-path form uses — by an age past 30 minutes and by owner, a
 it. A probe that times out is treated as alive and the next activation asks again; at most 200 are probed per activation,
 together, and a probe or removal that fails costs the sweep and never the activation.
 
-That name is random for each generation and carries no
-secret, because a pipe name is listable; the name is in the bridge's argv, so a descriptor cached from an older
-generation never attaches a stale process. A listener that cannot bind is not a failed activation: it is a
+That name is random for each generation and carries no secret, because a pipe name is listable; the name is in the
+bridge's argv, so a descriptor cached from an older generation never attaches a stale process. The descriptor is also
+cache-unique within one generation: Vibe keys the tools it discovered for an MCP server on the server's command and
+argv (environment names, never their values), and a cache hit answers without spawning the stdio server, which leaves
+the plugin waiting for a `hello` that cannot arrive after a `session/load` or idle reopen. Every declared descriptor
+therefore carries a fresh public nonce in argv beside the socket and session arguments; `bridge.mjs` ignores it, and
+the token remains only in the environment. A listener that cannot bind is not a failed activation: it is a
 `hostTools.disabled` line naming the endpoint and the platform's error, the bridge is closed, no session declares the
 server, and the provider keeps serving ordinary requests (§2.4). What one session actually received is written once per
 Vibe session as an `info` notice — `tools.bridged <sessionID> <names>`, `(none)` when it advertises nothing — because
@@ -1228,9 +1253,13 @@ that may run long into a program of its own. The park is one state machine (`Par
 The park's `finish` was `tool-calls` when it was injected, and the 45 s answer is the MCP result that resolves the
 `tools/call` Vibe is waiting on: Vibe reads the text, and the model is told to end its turn rather than wait. The real
 result is posted through `ctx.session.synthetic` (§3.9) as
-`<background-result kind="tool" id="host-N" state="completed|error|rejected|cancelled" tool="…">`. When a request
-arrives with no result to give the detached turn, `discardLate` flushes that turn's backlog and answers it with a stop;
-the turn stays detached, so its later output rides the request the wake starts (§3.9). A host that offers no
+`<background-result kind="tool" id="NONCE-host-N" state="completed|error|rejected|cancelled" tool="…">`. The id is
+nine random lowercase base-36 characters per call, then `-host-<seq>`, so OpenCode's Mistral-family normalisation
+(strip to alphanumerics, first nine, pad with `0`) keeps every call distinct across calls and reloads. Late results
+can still carry the older `host-N` format. A chat whose history already contains duplicate host-call IDs is not
+repaired; start a new session. When a request arrives with no result to give the detached turn, `discardLate` flushes
+that turn's backlog and answers it with a stop; the turn stays detached, so its later output rides the request the
+wake starts (§3.9). A host that offers no
 such surface, or refuses the post, costs one `error` notice, because that outcome has no other route back to Vibe. A
 second bridged call while one is `background` is refused with an `isError` naming the call that holds the step: OpenCode
 runs one step at a time, and a second park would end a stream the host has already closed. A declined call is answered

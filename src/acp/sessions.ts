@@ -13,7 +13,7 @@
 // retirement keeps the Vibe session id, so that turn reopens it with `session/load`. A
 // process this plugin did not start is never signalled.
 
-import { createHash, randomBytes } from "node:crypto"
+import { createHash, randomBytes, randomInt } from "node:crypto"
 import { statSync } from "node:fs"
 import { isAbsolute, resolve } from "node:path"
 import type { LanguageModelV3Prompt, LanguageModelV3Usage } from "@ai-sdk/provider"
@@ -46,6 +46,7 @@ import { settles, stopAll, type SpawnSeam, type Teardown } from "../runtime/proc
 import {
   AcpClient,
   levelId,
+  rawFailureMessage,
   type ConfigOption,
   type PermissionAnswer,
   type PermissionRequest,
@@ -79,6 +80,7 @@ import {
   decodedBytes,
   followUp,
   isCheckpoint,
+  noteBlock,
   renderBranchHistory,
   renderRequestUser,
   renderUser,
@@ -649,6 +651,7 @@ interface Live {
   system?: {
     readonly hash: string
     readonly at: number
+    readonly noteOnly: boolean
     readonly resent?: { readonly reason: "changed" | "compacted"; readonly replaces: boolean }
   }
   /** The snapshot immediately before `usage`, so the final call's prompt is a delta. */
@@ -846,6 +849,12 @@ interface Entry {
    * nothing about replacing what it cannot prove the session holds.
    */
   system?: string
+  /**
+   * Whether `system` is the note-only block a seed or a re-send carried. A note-only block
+   * never replaces one that carried OpenCode's instructions, so a bare request leaves this,
+   * `system` and `systemSentAt` alone (§3.2).
+   */
+  systemNoteOnly?: boolean
   /**
    * How many times Vibe was seen to compact this session (§3.3): the hook's `/compact`, the
    * mirror's, and Vibe's own checkpoint each count. A block sent before one may be gone with
@@ -1424,6 +1433,17 @@ export class Refused extends Error {
   }
 }
 
+/** A `session/load` refusal: Vibe's sanitised reason, and whether its journal can never replay (§3.1). */
+class ReopenRefused extends Refused {
+  readonly reason: string
+  readonly poisoned: boolean
+  constructor(message: string, reason: string, poisoned: boolean) {
+    super(message)
+    this.reason = reason
+    this.poisoned = poisoned
+  }
+}
+
 /** The one refusal of a turn the fence already stopped. */
 function cancelled(): Refused {
   return new Refused("vibe-agent: the request was cancelled")
@@ -1752,8 +1772,10 @@ export class Sessions {
    * an extension of what Vibe already holds. The event is recorded here before
    * any journal read, so a prompt that arrives while the native attempt is
    * running still sees it; the flag is cleared only when the rewrite succeeded.
+   * Each committed revert leaves its own mark, so work that started before a
+   * later one cannot clear it.
    */
-  private readonly revertPending = new Set<string>()
+  private readonly revertPending = new Map<string, symbol>()
   /**
    * The revert the host staged but has not committed, with the context that was
    * visible when it staged. The desktop stages a rewind and commits it in the
@@ -1765,8 +1787,20 @@ export class Sessions {
     string,
     { readonly to: string; readonly context?: ContextSnapshot }
   >()
-  /** A rewind attempt still resolving when the next request arrives. */
-  private readonly rewinding = new Map<string, Promise<void>>()
+  /**
+   * The boundary of the staged revert a prompt consumed, so that revert's own commit
+   * is recognised when it arrives. A newly staged or cleared revert forgets it.
+   */
+  private readonly consumedReverts = new Map<string, string>()
+  /**
+   * The latest committed revert nothing has applied yet, which a later one
+   * replaces. Whoever reaches the session queue first takes it: the work the
+   * revert queued, or a prompt queued ahead of that work, before it plans.
+   */
+  private readonly rewindTargets = new Map<
+    string,
+    { readonly to: string; readonly context?: ContextSnapshot }
+  >()
   /** Sessions whose passed tools already carried no `subagent`, so it is said once. */
   private readonly noDelegation = new Set<string>()
   /** Host tools already reported as not advertisable, keyed `sessionID|name`. */
@@ -2187,9 +2221,11 @@ export class Sessions {
    * role and instructions on every request, so a block that changed since the last one was sent
    * goes out now (§3.2), and one a compaction may have dropped goes out once more (§3.3). Only
    * a change re-sends, and the sentence that says the new block replaces the earlier one is
-   * written only when the session did receive one. A seed carries its own block; a command
-   * prompt cannot, because it has to open with its command; and a prompt that delivers no user
-   * message is refused below — those leave the re-send to the next prompt that can carry it.
+   * written only when the session did receive one; a note-only block with nothing tracked in
+   * memory goes out plain, because the session may still hold a full block. A seed carries its
+   * own block; a command prompt cannot, because it has to open with its command; and a prompt
+   * that delivers no user message is refused below — those leave the re-send to the next prompt
+   * that can carry it.
    * No lineage key moves for any of it: a key is the user render alone (§3.4). The block and the
    * note it owes are recorded on the turn, never here, so a prompt Vibe does not take sends both
    * again.
@@ -2205,22 +2241,36 @@ export class Sessions {
     const sent = promptText(plan, carried)
     const note = this.seedNote(entry.sessionID)
     const sources = instructionSources(this.options.launcher.env, entry.cwd, entry.trust)
+    const skillTool = this.skillTool(entry.sessionID)
     // The same loader the seed's block names, so a re-sent catalogue points at the tool the
-    // session can call (§4.6).
-    const block = systemBlock(prompt, sources, note, this.skillTool(entry.sessionID))
+    // session can call (§4.6). A bare opencode-mode request's note is the one block it renders,
+    // so the seed records it and a later turn re-sends it when it changed or was compacted away.
+    const block = systemBlock(prompt, sources, note, skillTool, this.mode === "opencode")
     if (block === undefined) return sent
     const hash = textHash(block)
+    const noteOnly = block === noteBlock(note, skillTool)
     const at = entry.compactions ?? 0
     const stale = at > (entry.systemSentAt ?? 0)
     if (plan.seedSession) {
       // The seed carried the block itself, so the session holds this one from now on.
-      live.system = { hash, at }
+      live.system = { hash, at, noteOnly }
       return sent
     }
     if (command !== undefined || sent.length === 0) return sent
+    // A note-only block never replaces one that carried OpenCode's instructions: a bare request
+    // while a full block is tracked sends none and leaves the tracked hash and count alone.
+    if (noteOnly && entry.system !== undefined && entry.systemNoteOnly !== true) return sent
     if (!stale && entry.system === hash) return sent
-    live.system = { hash, at, resent: { reason: stale ? "compacted" : "changed", replaces: entry.system !== undefined } }
-    return `${replacingBlock(block)}\n\n${sent}`
+    const known = entry.system !== undefined
+    live.system = {
+      hash,
+      at,
+      noteOnly,
+      resent: { reason: stale ? "compacted" : "changed", replaces: known },
+    }
+    // A note-only block with nothing tracked (a restart or fork child) goes out plain: the
+    // Vibe session may still hold a full block, so the note must not claim to replace it.
+    return `${noteOnly && !known ? block : replacingBlock(block)}\n\n${sent}`
   }
 
   /**
@@ -2382,7 +2432,8 @@ export class Sessions {
     this.forking.delete(sessionID)
     this.revertPending.delete(sessionID)
     this.stagedReverts.delete(sessionID)
-    this.rewinding.delete(sessionID)
+    this.consumedReverts.delete(sessionID)
+    this.rewindTargets.delete(sessionID)
     const entry = this.entries.get(sessionID)
     if (!entry) return
     if (entry.live) await this.fence(entry.live, reason)
@@ -2532,6 +2583,7 @@ export class Sessions {
    */
   revertStaged(input: { readonly sessionID: string; readonly to: string }): void {
     const context = this.contexts.get(input.sessionID)
+    this.consumedReverts.delete(input.sessionID)
     this.stagedReverts.set(input.sessionID, {
       to: input.to,
       ...(context === undefined ? {} : { context }),
@@ -2541,6 +2593,7 @@ export class Sessions {
   /** The host cleared a staged revert, so no prompt may treat it as committed. */
   revertCleared(sessionID: string): void {
     this.stagedReverts.delete(sessionID)
+    this.consumedReverts.delete(sessionID)
   }
 
   /**
@@ -2553,24 +2606,46 @@ export class Sessions {
    * next prompt (§3.4).
    */
   async reverted(input: { readonly sessionID: string; readonly to: string }): Promise<void> {
+    // The commit of a staged revert a prompt already dealt with owes nothing: the
+    // journal was cut, or the flag that prompt set is still there and seeds.
+    const consumed = this.consumedReverts.get(input.sessionID)
+    this.consumedReverts.delete(input.sessionID)
+    if (consumed === input.to) return
     // Recorded before any await: a prompt that arrives while the journal is
     // being read must not be judged against the old delivered count.
-    this.revertPending.add(input.sessionID)
+    this.revertPending.set(input.sessionID, Symbol())
     // The staged snapshot is the one that still holds the boundary after the
     // host has replaced its context with the shorter, post-revert one.
     const staged = this.stagedReverts.get(input.sessionID)
     this.stagedReverts.delete(input.sessionID)
-    const existing = this.rewinding.get(input.sessionID)
-    if (existing !== undefined) return existing
+    this.rewindTargets.delete(input.sessionID)
     const entry = this.entries.get(input.sessionID)
-    if (entry === undefined || entry.live !== undefined) return
-    const work = this.serialised(input.sessionID, () => this.applyRevert(entry, input.to, staged?.context))
-    this.rewinding.set(input.sessionID, work)
-    try {
-      await work
-    } finally {
-      if (this.rewinding.get(input.sessionID) === work) this.rewinding.delete(input.sessionID)
-    }
+    if (entry === undefined) return
+    // A parked bridged call holds the session queue until OpenCode returns its result.
+    // Waiting here could deadlock that call, so it keeps the fallback path (§4.6).
+    if (entry.live !== undefined && [...this.parks.values()].some((park) => park.sessionID === input.sessionID)) return
+    const context = staged?.context
+    this.rewindTargets.set(input.sessionID, { to: input.to, ...(context === undefined ? {} : { context }) })
+    // Host events arrive one at a time for every session, so only an idle session's
+    // rewind is awaited: behind a turn it would hold all of them until that turn ends.
+    const busy = this.queues.has(input.sessionID)
+    const work = this.serialised(input.sessionID, async () => {
+      const target = this.rewindTargets.get(input.sessionID)
+      if (target === undefined) return
+      this.rewindTargets.delete(input.sessionID)
+      await this.applyRevert(entry, target.to, target.context)
+    }).catch((error: unknown) => {
+      this.note("session.rewind.failed", { sessionID: input.sessionID, reason: sanitize(error, 300) })
+    })
+    if (!busy) await work
+  }
+
+  /**
+   * Drops the revert flag once the history it guards has been dealt with: `mark` is
+   * what the work saw when it started, and a revert committed since keeps it (§3.4).
+   */
+  private settleRevert(sessionID: string, mark: symbol | undefined): void {
+    if (this.revertPending.get(sessionID) === mark) this.revertPending.delete(sessionID)
   }
 
   /**
@@ -2584,6 +2659,7 @@ export class Sessions {
     contextSnapshot?: ContextSnapshot,
   ): Promise<void> {
     const sessionID = entry.sessionID
+    const mark = this.revertPending.get(sessionID)
     try {
       if (entry.live !== undefined || this.disposed || this.closed.has(sessionID)) return
       // The boundary is read before the child is retired or the journal replayed: an
@@ -2649,7 +2725,7 @@ export class Sessions {
       }
       // The journal is now genuinely shorter, so the next request is a new
       // prompt even when its text is identical to the one OpenCode restored.
-      this.revertPending.delete(sessionID)
+      this.settleRevert(sessionID, mark)
       this.note("session.rewound", {
         sessionID,
         vibeSessionId: entry.vibeSessionId,
@@ -2718,7 +2794,8 @@ export class Sessions {
     this.forking.clear()
     this.revertPending.clear()
     this.stagedReverts.clear()
-    this.rewinding.clear()
+    this.consumedReverts.clear()
+    this.rewindTargets.clear()
     this.titles.clear()
     this.claimed.clear()
     this.adopted.clear()
@@ -2861,26 +2938,32 @@ export class Sessions {
     // unverified is never reseeded: a seeded copy would run messages the reopened
     // session may already hold, so that row keeps its own session and `confirm`
     // decides, after the replay, what was delivered.
-    // A rewind still resolving when this request arrived is joined before the
-    // plan reads `seen`: the native path may leave the mapping empty, and the
-    // fallback flag must be visible even when it could not. A staged revert
-    // whose commit event has not run yet is applied here, with the context
-    // snapshot from when it was staged; the desktop commits it in the same send
-    // that builds this request. This turn already holds the session queue, so
-    // it calls the rewind body directly instead of re-entering that queue.
-    const rewinding = this.rewinding.get(sessionID)
-    if (rewinding !== undefined) {
-      await rewinding
-    } else {
-      const staged = this.stagedReverts.get(sessionID)
-      if (staged !== undefined) {
+    // A committed revert still waiting for its queued work is applied here, before
+    // the plan reads `seen`: this turn was queued ahead of that work, so waiting for
+    // it would deadlock. A rewind already running finished before this turn started.
+    // A staged revert whose commit event has not run yet is applied here too, with
+    // the context snapshot from when it was staged; the desktop commits it in the
+    // same send that builds this request. This turn already holds the session queue,
+    // so it calls the rewind body directly instead of re-entering that queue.
+    let target = this.rewindTargets.get(sessionID)
+    if (target === undefined) {
+      target = this.stagedReverts.get(sessionID)
+      if (target !== undefined) {
         this.stagedReverts.delete(sessionID)
-        this.revertPending.add(sessionID)
-        await this.applyRevert(entry, staged.to, staged.context)
+        // Recorded before the apply: this revert's commit can arrive while it runs.
+        this.consumedReverts.set(sessionID, target.to)
+        this.revertPending.set(sessionID, Symbol())
       }
     }
+    // A revert committed while one is being applied is applied too before the plan.
+    while (target !== undefined) {
+      this.rewindTargets.delete(sessionID)
+      await this.applyRevert(entry, target.to, target.context)
+      target = this.rewindTargets.get(sessionID)
+    }
     const unverified = entry.unverified !== undefined
-    const reverted = this.revertPending.has(sessionID)
+    const mark = this.revertPending.get(sessionID)
+    const reverted = mark !== undefined
     const fresh = !seededForeign(entry.foreign, foreign)
     if (fresh) this.note("lineage.foreign", { sessionID, assistants: foreign.length })
     // A host compaction this process witnessed is the one request that may open with a
@@ -2982,6 +3065,9 @@ export class Sessions {
           sources(entry.trust),
           this.seedNote(sessionID),
           this.skillTool(sessionID),
+          // Only this mode denies the session its own tools, so only it owes a bare request the
+          // note that says how a call reaches one (§4.6).
+          this.mode === "opencode",
         ).seed,
       catchUp,
       foreign: carried,
@@ -3027,7 +3113,7 @@ export class Sessions {
       await this.start(entry, live, input, plan)
       // The fallback consumed the revert; a failure above keeps the flag so the
       // next request still refuses to read the shorter history as delivered.
-      if (reverted && !unverified) this.revertPending.delete(sessionID)
+      if (reverted && !unverified) this.settleRevert(sessionID, mark)
     } finally {
       if (entry.live === live) entry.live = undefined
       // A turn that ends with a park still live never answers it: the park
@@ -3612,18 +3698,22 @@ export class Sessions {
       try {
         opened = await this.open(client, entry, live)
       } catch (error) {
-        // A session Vibe will not reopen after this plugin ended its child for being idle
-        // is the plugin's own doing, so it is never the user's refusal (§3.1, §2.4): the
-        // turn restarts the lineage and sends the seed a first turn would have sent, which
-        // is the visible history and nothing else, and says what that cost. A row whose
-        // in-flight marker is still unproven keeps its refusal, because a seeded copy would
-        // run messages the reopened session may already hold.
+        // A saved session Vibe will not reopen — after this plugin ended its child for
+        // being idle, or with the journal-poison rejection ("cannot be reconfigured after
+        // session creation") whose replay fails identically on every retry — never
+        // recovers by retrying. The turn restarts the lineage and sends the seed a first
+        // turn would have sent, the visible history and nothing else, and says what that
+        // cost (§3.1, §2.4). A row whose in-flight marker is still unproven keeps its
+        // refusal, because a seeded copy would run messages the reopened session may
+        // already hold.
         const reopening = entry.vibeSessionId
-        const ours = reopening !== undefined && entry.idleRetired === true && entry.unverified === undefined
+        const reopen = error instanceof ReopenRefused ? error : undefined
+        const poison = reopen?.poisoned === true
+        const ours = reopening !== undefined && entry.unverified === undefined && (entry.idleRetired === true || poison)
         if (!ours || live.fenced.value) throw error
-        const reason = sanitize(error, 300)
+        const reason = reopen?.reason ?? sanitize(error, 300)
         this.note("session.reopen.failed", { sessionID: entry.sessionID, reason })
-        this.options.notify?.("warning", replacedNotice(reopening, reason))
+        this.options.notify?.("warning", replacedNotice(reopening, reason, poison ? "poison" : "idle"))
         await this.restart(entry, "reopen")
         // The seed is the whole visible history, checkpoint included: it is Vibe's context
         // now, so nothing of the old lineage — nor its mirror — survives (§3.3, §3.4).
@@ -3847,6 +3937,7 @@ export class Sessions {
       if (taken && live.system !== undefined) {
         entry.system = live.system.hash
         entry.systemSentAt = live.system.at
+        entry.systemNoteOnly = live.system.noteOnly
         if (live.system.resent !== undefined) {
           this.note("system.resent", { sessionID: entry.sessionID, ...live.system.resent })
         }
@@ -5632,7 +5723,7 @@ export class Sessions {
       key: `${sessionID}|${call.rpcId}`,
       sessionID,
       rpcId: call.rpcId,
-      toolCallId: `host-${++this.parkSeq}`,
+      toolCallId: hostCallId(++this.parkSeq),
       tool: call.tool,
       // OpenCode's own action for a tool call is the tool's name; `subagent` is no
       // exception, and the resource is what it was asked to run when that is knowable.
@@ -6889,28 +6980,41 @@ function after(ms: number): Promise<void> {
 }
 
 /** A `session/load` failure, named as what the user has to do about it (§3.1). */
-function loadFailure(sessionId: string, error: unknown): Refused {
+function loadFailure(sessionId: string, error: unknown): ReopenRefused {
   const text = sanitize(error, 400)
+  const message =
+    `vibe-agent: the saved Vibe session ${sessionId} could not be reopened (${text}). Its log may have been ` +
+    "removed or its Vibe home changed. Start a new OpenCode session to begin a fresh Vibe session."
+  // Vibe's raw message decides poison, before truncation and ahead of the busy regex: the
+  // rejection can sit behind a long prefix, and that prefix can match `/locked/` ("blocked").
+  const raw = rawFailureMessage(error)
+  if (raw !== undefined && raw.includes("cannot be reconfigured after session creation")) {
+    return new ReopenRefused(message, text, true)
+  }
   if (/busy|lease|in use|locked|already open/i.test(text)) {
-    return new Refused(
+    return new ReopenRefused(
       `vibe-agent: the Vibe session ${sessionId} is owned by another live process (${text}). Close the other ` +
         "Vibe client using this account and session, then retry; a session has one owner at a time.",
+      text,
+      false,
     )
   }
-  return new Refused(
-    `vibe-agent: the saved Vibe session ${sessionId} could not be reopened (${text}). Its log may have been ` +
-      "removed or its Vibe home changed. Start a new OpenCode session to begin a fresh Vibe session.",
-  )
+  return new ReopenRefused(message, text, false)
 }
 
 /**
- * What a reopen that failed after an idle retirement costs, said where the user reads it
- * (§3.1, §3.11). The turn itself recovers, so this is a warning and not an error: what
- * starts over is Vibe's own state, never the conversation, which OpenCode still holds.
+ * What a reopen that failed costs, said where the user reads it (§3.1, §3.11). The turn
+ * itself recovers, so this is a warning and not an error: what starts over is Vibe's own
+ * state, never the conversation, which OpenCode still holds. `cause` names what failed:
+ * an idle retirement, or a journal Vibe can no longer replay.
  */
-function replacedNotice(sessionId: string, reason: string): string {
+function replacedNotice(sessionId: string, reason: string, cause: "idle" | "poison"): string {
+  const why =
+    cause === "poison"
+      ? "because its saved journal can no longer be replayed"
+      : "after its child was retired for being idle"
   return (
-    `The Vibe session ${sessionId} could not be reopened after its child was retired for being idle (${reason}), ` +
+    `The Vibe session ${sessionId} could not be reopened ${why} (${reason}), ` +
     "so this conversation continues in a new Vibe session seeded with the history OpenCode still shows. The " +
     "messages are intact; Vibe's own tool, approval and cache state starts over."
   )
@@ -6995,13 +7099,36 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((entry) => typeof entry === "string")
 }
 
+/** The alphabet, width and marker of an injected host-call id (ARCHITECTURE §4.6). */
+const HOST_NONCE_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
+const HOST_NONCE_LENGTH = 9
+const HOST_MARK = "host-"
+/** Matches the generated id and the legacy `host-N` id, never anything else. */
+const HOST_RESULT = new RegExp(
+  `^(?:[${HOST_NONCE_ALPHABET}]{${HOST_NONCE_LENGTH}}-${HOST_MARK}\\d+|${HOST_MARK}\\d+)$`,
+)
+
+/**
+ * One injected host-call id: nine random lowercase base-36 characters from
+ * node:crypto, then `-host-<seq>`. OpenCode's Mistral-family normalisation keeps
+ * only the first nine alphanumerics, so the per-call random part comes first and
+ * stays distinct across calls and reloads; the suffix keeps it recognisable.
+ */
+function hostCallId(seq: number): string {
+  let nonce = ""
+  for (let index = 0; index < HOST_NONCE_LENGTH; index += 1) {
+    nonce += HOST_NONCE_ALPHABET.charAt(randomInt(HOST_NONCE_ALPHABET.length))
+  }
+  return `${nonce}-${HOST_MARK}${seq}`
+}
+
 /**
  * The injected host-call ids a request's last message answers, parked or not.
  * Only the last message counts here: a request that ends with a tool message
  * answering a host call that is no longer parked is a late result, while a result
  * followed by a later message (a replayed history entry, a steer) leaves the
  * request an ordinary follow-up — see `parksToResolve`, which reads the last tool
- * message wherever it sits. The `host-` prefix is the id the injected host-call
+ * message wherever it sits. The `-host-` suffix is the marker the injected host-call
  * part carries, so a tool result for one is a bridged round's own message even
  * after its park has left the registry.
  */
@@ -7010,7 +7137,8 @@ function hostResultIds(prompt: LanguageModelV3Prompt): string[] {
   if (last === undefined || last.role !== "tool") return []
   const ids: string[] = []
   for (const part of last.content) {
-    if (part.type === "tool-result" && /^host-\d+$/.test(part.toolCallId)) ids.push(part.toolCallId)
+    // Old sessions can still send results with the original counter-only ID.
+    if (part.type === "tool-result" && HOST_RESULT.test(part.toolCallId)) ids.push(part.toolCallId)
   }
   return ids
 }

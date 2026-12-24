@@ -28,7 +28,8 @@
 //                     (only an explicit `ok: true` is a success: a frame that omits
 //                      `ok`, or carries it as a non-boolean, is answered as a refusal)
 //
-// Usage: VIBE_AGENT_BRIDGE_TOKEN=<token> node bridge.mjs --socket=<pipe> --session=<opencodeSessionID>
+// Usage: VIBE_AGENT_BRIDGE_TOKEN=<token> node bridge.mjs --socket=<pipe> --session=<opencodeSessionID> [--open=<nonce>]
+// (`--open` is ignored here; a fresh nonce per declaration keeps Vibe's descriptor cache from reusing an earlier spawn.)
 
 import fs from "node:fs"
 import net from "node:net"
