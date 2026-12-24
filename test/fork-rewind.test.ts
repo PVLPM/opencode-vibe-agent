@@ -582,6 +582,44 @@ describe("native branch", () => {
     await h.dispose()
   })
 
+  test("a new revert to the same message is not taken for the late commit of the one applied", async () => {
+    const { h, release } = await twoDeliveredThenHeld()
+    h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+    // The user resends the text of the message the revert removes.
+    const next = h.driveLive({ prompt: journal("one", { id: "m2b", text: "two" }) })
+    await waitFor(() => received(h, "_rewind/to")[0])
+    const late = h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+    const again = revertTo(h, "m2")
+    release()
+    await Promise.all([late, again, next.done])
+
+    // The shortened journal cannot name the second revert, so its mark forces the seed.
+    const settled = await next.done
+    expect(settled.error).toBeUndefined()
+    seededInstead(h, settled.parts)
+    expect(received(h, "session/new")).toHaveLength(2)
+    expect(h.prompts().at(-1)).toContain("<user>\ntwo\n</user>")
+    await h.dispose()
+  })
+
+  test("the commit of a staged revert arriving after a prompt applied it changes nothing", async () => {
+    const h = scripted(4)
+    await say(h, "session-1", "one")
+    await say(h, "session-1", "one", "two")
+    const edited = { id: "m2b", text: "two edited" }
+    h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+    await say(h, "session-1", "one", edited)
+    await h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+
+    const parts = await say(h, "session-1", "one", edited, "three")
+
+    expect(text(parts)).toBe("d")
+    expect(rewinds(h)).toEqual(["u2"])
+    expect(h.prompts().at(-1)).toBe("<user>\nthree\n</user>")
+    noFreshSession(h)
+    await h.dispose()
+  })
+
   test("a running rewind does not settle a later revert the journal cannot name", async () => {
     const { h, first, release } = await rewindInFlight()
     const second = h.sessions.reverted({ sessionID: "session-1", to: "m9" })
