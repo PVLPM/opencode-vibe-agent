@@ -2105,11 +2105,8 @@ ${SYSTEM}`)])
 
   test("a hello after the old two-second bound, inside the grace, runs the first turn", async () => {
     // Vibe can answer `session/new` before its background discovery spawns the bridge. A 2.2 s
-    // spawn is past the old 2 s bound; the ten-second grace admits it with room to spare.
-    const h = harness(
-      { mcpSpawnDelayMs: 2_200, turns: [[{ text: "slow" }]] },
-      { hostTools: [], toolMode: "opencode", bridgeHelloGraceMs: 10_000 },
-    )
+    // spawn is past the old 2 s bound; the production ten-second grace admits it with room to spare.
+    const h = harness({ mcpSpawnDelayMs: 2_200, turns: [[{ text: "slow" }]] }, { hostTools: [], toolMode: "opencode" })
     await h.ready()
     const result = await h.settle({ prompt: userPrompt("one") })
     expect(result.error).toBeUndefined()
@@ -2119,11 +2116,11 @@ ${SYSTEM}`)])
   }, 20_000)
 
   test("a hello after the grace refuses the turn, notes how late it was, and the next turn runs", async () => {
-    // An idle retirement makes the next turn `session/load`; the bridge then says hello 2 s
-    // after that answer, past the injected 1.2 s grace, and the next turn reuses the session.
+    // An idle retirement makes the next turn `session/load`; the bridge then says hello 3 s
+    // after that answer, past the injected 0.5 s grace, and the next turn reuses the session.
     const h = harness(
-      { mcpSpawnDelayMs: { load: 2_000 }, turns: [[{ text: "one" }], [{ text: "two" }]] },
-      { hostTools: [], toolMode: "opencode", bridgeHelloGraceMs: 1_200, idleTimeoutMs: 3_000 },
+      { mcpSpawnDelayMs: { load: 3_000 }, turns: [[{ text: "one" }], [{ text: "two" }]] },
+      { hostTools: [], toolMode: "opencode", bridgeHelloGraceMs: 500, idleTimeoutMs: 3_000 },
     )
     await h.ready()
     const tools = [tool("read")]

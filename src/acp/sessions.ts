@@ -401,7 +401,7 @@ const REJECTED = "rejected by the user"
  * before its background MCP discovery spawns the bridge, so the wait covers the loaded
  * host's process spawn and pipe connect. The bridge's own `HOLD_MS` in `src/bridge.mjs`
  * bounds only `tools/list`, never when the hello is sent. A hello that arrives after the
- * grace clears the refusal and is noted as `bridge.hello-late`.
+ * grace clears the refusal and, with `VIBE_AGENT_DEBUG=1`, is noted as `bridge.hello-late`.
  */
 const BRIDGE_HELLO_GRACE_MS = 10_000
 
