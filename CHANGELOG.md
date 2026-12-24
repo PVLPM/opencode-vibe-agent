@@ -4,6 +4,62 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] — 2026-12-25
+
+### Fixed
+
+- **A turn with several bridged tool calls no longer fails or drops its follow-up.** When more than one host call
+  shared a turn, each continuation could try to deliver the same pending message - such as dynamically loaded
+  instructions - and the duplicate attempt failed the turn with "this request adds no user message to the conversation".
+  The turn could also finish before the follow-up reply arrived. Only the continuation that still owns the stream
+  delivers pending messages, and the turn's finish is held until the follow-up decision is made, so each message is
+  delivered once and the reply reaches the stream.
+- **Reopening a Vibe session no longer fails because the tool bridge did not say hello.** Vibe caches MCP tool
+  descriptors by command line, so a `session/load` or idle reopen after the first open in the same plugin generation
+  skipped spawning the bridge and the turn was refused after the hello wait. Each session declaration now carries a
+  fresh nonce in its arguments, so Vibe starts the bridge and the session reopens normally, at the cost of one extra
+  discovery and bridge spawn per open.
+- **Host call ids no longer repeat after a plugin reload (#77).** A reload reset the counter, so a new bridged call
+  reused an id the session already contained and a result could be matched to the wrong call. Each id now starts with
+  nine random characters followed by `-host-<n>`, which keeps them distinct through OpenCode's Mistral-family
+  normalisation and across reloads; late results with the older `host-N` ids are still recognised. Sessions whose
+  history already contains duplicate ids are not repaired and need a new session.
+- **A session whose saved Vibe journal can no longer be replayed is replaced instead of refusing every later turn.**
+  After a cross-provider model move, Vibe can reject every `session/load` of that session with `cannot be reconfigured
+  after session creation`, and the chat stayed refused forever. The turn now starts a new Vibe session seeded with the
+  visible history and warns that it was replaced and why; a session whose last delivery is still unproven keeps its
+  refusal.
+- **A second undo while a turn is still settling or an earlier undo is being applied is honoured (#80).** A committed
+  revert that arrived during either was ignored and the conversation could stay on the wrong history; a revert behind a
+  running turn also held up branch events for every other session. The latest revert is now queued behind the active
+  work and applied before the next prompt is planned, and only an idle session's revert is awaited. A turn with a
+  parked bridged call keeps the fallback restart.
+- **A request with no system message still learns how to reach OpenCode's tools in `"opencode"` mode (#72).** That
+  block is the only place a session is told to call tools through `run_typescript`, so a bare request ran with no tool
+  instructions. Such a request now seeds a block holding the plugin's note alone, while `"vibe"` mode renders as
+  before; a note-only block is tracked for later changes and compactions, and never replaces a block carrying
+  OpenCode's instructions.
+- **The tool bridge now gets 10 seconds to say hello, and a cancelled turn or form ends the wait at once (#68).** A
+  slow or busy machine could exceed the previous 2-second wait and refuse a turn even though the bridge came up
+  moments later; the wait now also stops immediately on cancel, stop, disposal or process exit, and a late hello
+  clears the refusal for the next turn. A turn or elicitation form cancelled before its listener was attached - while
+  an undo was still being applied, for example - is now actually cancelled instead of sent.
+- **An already delivered background notification no longer refuses the whole turn (#71).** A request that still carried
+  a delivered notification id failed every turn in the session; the id is now dropped from the request, noted once,
+  and the rest of the turn runs. After a reload, a pending notification the request carries is committed when Vibe
+  accepts the prompt, and a request's own message ids now travel with it so overlapping requests cannot record each
+  other's notifications; with the bridge on the `wakes` option is written for every request.
+- **A cancelled turn that owed a restart after an undo still restarts on the next turn.** If removing the stored
+  session record failed during that cancelled turn, the next prompt continued the old Vibe session instead of
+  restarting it. The owed restart is now kept across that failed removal.
+
+### Thanks
+
+@Johannbr for delivering pending messages on the active continuation (#66); @martinderm for the bridge descriptor
+nonce on reopen (#79); @rorotheworld for host call ids across reloads (#78, #77) and queueing a revert behind a
+settling turn (#81, #80); @d1-myst for recovering a poisoned journal (#74); @Lauri-Nomme for seeding the note when a
+request carries no system message (#73).
+
 ## [0.5.1] — 2026-12-18
 
 ### Fixed
