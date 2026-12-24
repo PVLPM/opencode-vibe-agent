@@ -133,6 +133,12 @@ export interface RunInput {
    * when `hostTools` is on; ignored otherwise.
    */
   readonly wakes?: readonly string[]
+  /**
+   * The message ids of this very request, read from the same provider-option
+   * channel (ARCHITECTURE §3.9): the ids the `context` hook showed for the
+   * request it built, bound to this `RunInput` rather than a per-session slot.
+   */
+  readonly messageIds?: readonly string[]
 }
 
 /** Public plugin storage, as the host exposes it. */
@@ -2828,6 +2834,18 @@ export class Sessions {
     // the turn still runs; only a credential or containment failure is fatal.
     const history = await this.visibleHistory(entry)
     const foreign = foreignOf(history)
+    // Only the turns the prompt actually carries may be recorded as delivered: a seed
+    // renders what the request holds, a catch-up renders the segment it measured. The
+    // provider prompt type carries no id, so this reads a field a host may stamp and a
+    // host that does not leaves absent — the filters below fall back to the other
+    // evidence when nothing is stamped.
+    const promptIds = new Set<string>()
+    for (const message of input.prompt) {
+      // SAFETY: the provider prompt type carries no id, so this reads a field a host may
+      // stamp and a host that does not leaves absent.
+      const id = (message as IdentifiedMessage).id
+      if (id !== undefined) promptIds.add(id)
+    }
     // A background notification already delivered to Vibe is never delivered
     // again: the ledger is keyed on the notification id alone, never on child
     // session, state or text, so a second round of the same child is a new id
@@ -2839,12 +2857,20 @@ export class Sessions {
       const committed = new Set(entry.wakes ?? [])
       const dropped = (input.wakes ?? []).filter((id) => committed.has(id))
       if (dropped.length > 0) this.note("wake.dropped", { sessionID, wakes: dropped })
-      // A pending id this request's own messages carry — restored after the hook
+      // A pending id this request's own message ids carry — restored after the hook
       // published wakes, or published with them — is committed when Vibe accepts
       // the prompt, so an accepted delivery cannot be published as a wake later.
+      // The ids come from this request's provider option, never a shared slot, so
+      // another request's hook cannot make this turn commit an id it did not carry.
+      // Where the host stamps the prompt's messages with ids, the id must also be
+      // among those the request still renders (§3.9).
       const pending = this.pendingWakes.get(sessionID)
-      const carried = (this.serving.get(sessionID) ?? []).filter(
-        (id) => pending !== undefined && pending.has(id) && !committed.has(id),
+      const carried = (input.messageIds ?? []).filter(
+        (id) =>
+          pending !== undefined &&
+          pending.has(id) &&
+          !committed.has(id) &&
+          (promptIds.size === 0 || promptIds.has(id)),
       )
       if (dropped.length > 0 || carried.length > 0) {
         const kept = (input.wakes ?? []).filter((id) => !committed.has(id))
@@ -2958,16 +2984,6 @@ export class Sessions {
     // turn reports a checkpoint it could not place.
     if (unplaced !== undefined && restart) {
       this.note("compaction.unplaced", { sessionID, delivered: entry.seen?.count ?? 0, reason: unplaced })
-    }
-    // Only the turns the prompt actually carries may be recorded as delivered: a seed
-    // renders what the request holds, a catch-up renders the segment it measured.
-    const promptIds = new Set<string>()
-    for (const message of input.prompt) {
-      // SAFETY: the provider prompt type carries no id, so this reads a field a host may
-      // stamp and a host that does not leaves absent — the read is optional, and the
-      // filter below falls back to the history's own boundary when nothing is stamped.
-      const id = (message as IdentifiedMessage).id
-      if (id !== undefined) promptIds.add(id)
     }
     // The foreign answers a seed of this request would carry, read whether or not this
     // turn seeds: a reopen that fails after an idle retirement falls back to that seed

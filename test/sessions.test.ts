@@ -3978,6 +3978,7 @@ describe("reconciling a stranded marker", () => {
     const again = await h.settle({ prompt: conversation("one", "two", "three", "again"), wakes: ["msg_p"] })
     expect(again.error).toBeUndefined()
     expect(h.prompts()).toHaveLength(2)
+    expect(h.prompts()[1]).toBe("<user>\nagain\n</user>")
     await h.dispose()
   })
 })

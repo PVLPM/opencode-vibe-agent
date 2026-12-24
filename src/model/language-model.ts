@@ -112,6 +112,7 @@ export class VibeLanguageModel implements LanguageModelV3 {
           tools: toolSpecs(options.tools),
           signal,
           ...(settings.wakes === undefined ? {} : { wakes: settings.wakes }),
+          messageIds: settings.messages,
           emit: (event) => {
             if (controller.cancelled || controller.closed) return
             for (const part of convert(event)) start.enqueue(part)
@@ -221,20 +222,33 @@ function placeholderAnswer(text: string): ReadableStream<LanguageModelV3StreamPa
  * `settings: { thinking }`) and `mode` is the approval policy of §4.4, so both
  * are settable per OMO agent through OpenCode's model options. `wakes` is the
  * wake channel (§3.9): the background-notification ids the `context` hook
- * attached to this very request, which only exist when `hostTools` is on.
+ * attached to this very request, which only exist when `hostTools` is on, and
+ * `messages` the request's own message ids from the same hook call. A channel
+ * entry with no notifications yields no `wakes`, exactly as an absent one does.
  */
-export function providerOptions(value: unknown): { thinking?: string; mode?: string; wakes?: string[] } {
+export interface ModelOptions {
+  thinking?: string
+  mode?: string
+  wakes?: string[]
+  messages?: string[]
+}
+
+export function providerOptions(value: unknown): ModelOptions {
   if (!value || typeof value !== "object") return {}
   const record = value as Record<string, unknown>
-  const channel = record[WAKE_CHANNEL] as { notifications?: unknown } | undefined
+  const channel = record[WAKE_CHANNEL] as { notifications?: unknown; messages?: unknown } | undefined
   const notifications = Array.isArray(channel?.notifications)
     ? channel.notifications.filter((id): id is string => typeof id === "string" && id.length > 0)
     : []
-  return {
-    ...(typeof record.thinking === "string" && record.thinking.length > 0 ? { thinking: record.thinking } : {}),
-    ...(typeof record.mode === "string" && record.mode.length > 0 ? { mode: record.mode } : {}),
-    ...(notifications.length > 0 ? { wakes: notifications } : {}),
-  }
+  const messages = Array.isArray(channel?.messages)
+    ? channel.messages.filter((id): id is string => typeof id === "string" && id.length > 0)
+    : []
+  const options: ModelOptions = {}
+  if (typeof record.thinking === "string" && record.thinking.length > 0) options.thinking = record.thinking
+  if (typeof record.mode === "string" && record.mode.length > 0) options.mode = record.mode
+  if (notifications.length > 0) options.wakes = notifications
+  if (messages.length > 0) options.messages = messages
+  return options
 }
 
 class StreamController {

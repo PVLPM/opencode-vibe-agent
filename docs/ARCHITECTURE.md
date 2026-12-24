@@ -725,12 +725,15 @@ plugin answered as still running (§4.6) — and each one names the work it repo
 the plugin's own, the parked call in `callID`. The plugin keeps a per-session pending set of `notificationID`s (filtered
 to the `source` values `BACKGROUND_SOURCES` names, the `vibe-agent` source its own backgrounded calls use included), and
 the `context` hook intersects it with the ids of the
-messages the reopened session replays, publishing the intersection as `event.options["wakes"]`. The filter is over that
+messages the reopened session replays, publishing that intersection as `notifications` beside the request's own message
+ids as `messages` under `event.options["wakes"]`. The option is written whenever the bridge is on, even when the
+intersection is empty, because the pending set is restored inside `turn()` after the hook runs. The filter is over that
 `source` and never over text, and it is the same set in either `toolMode` (§4.6): a wake is the bridge's delivery, not a
 tool of Vibe's. A backgrounded call the user stops is posted the same way with `resume: false`, so the host holds the
 cancelled result for the user's next prompt instead of waking the session; a session that stops, and a plugin that
-disposes, drop the park instead and say once, as a warning, that the call's result will not reach Vibe (§4.6). `doStream` reads that
-back as `providerOptions["vibe-agent"]["wakes"]`, so one drained batch becomes exactly one `session/prompt`
+disposes, drop the park instead and say once, as a warning, that the call's result will not reach Vibe (§4.6).
+`doStream` reads the option back from `providerOptions["vibe-agent"]["wakes"]`: `notifications` becomes the request's
+`wakes`, so one drained batch becomes exactly one `session/prompt`
 carrying every pending block in order — one message per turn, advancing the §3.1 arithmetic by exactly one. Identity is
 the `notificationID` alone: never the child session id, state or text, so repeat rounds of the same child and several
 notifications arriving together each deliver as their own message.
@@ -746,9 +749,11 @@ that message (`session.inbox.cancelled`, so a withdrawn background result is nev
 because an id deleted before Vibe accepted the prompt could never be delivered again. A row written by an older plugin
 has no such field and is read as an empty set, so an upgrade neither invents a wake nor drops a committed one. The
 restore is not immediate, and cannot be: the row is read in `restore()`, which only `turn()` calls, while the `context`
-hook that publishes the ids runs before the request reaches `turn()`. A pending id the request's own message ids carry
-is committed with the prompt on acceptance even when the hook could not publish it; an id the request does not carry
-stays pending, and a later request that carries it publishes it as a wake.
+hook that publishes the option runs before the request reaches `turn()`. A pending id the request's own message ids
+carry is committed with the prompt on acceptance even when the hook could not publish it; the ids travel in that
+request's option, never a per-session slot, so another request's hook cannot make this turn commit what it did not
+carry, and where the host stamps the prompt's messages with ids, the id must also be among the ones the request still
+renders. An id the request does not carry stays pending, and a later request that carries it publishes it as a wake.
 
 ### 3.10 TUI entrypoint
 
