@@ -305,27 +305,38 @@ function revertTo(h: ReturnType<typeof harness>, to: string) {
   return h.sessions.reverted({ sessionID: "session-1", to })
 }
 
-/** Two delivered turns, and a revert to `m2` whose rewind is sent but held before it finishes. */
-async function rewindInFlight() {
+/** Two delivered turns, and storage that then holds any rewind until `release`. */
+async function twoDeliveredThenHeld() {
   const storage = new MemoryStorage()
   const h = harness({ loadLeak: true, turns: ["a", "b", "c"].map((said) => [{ text: said }]) }, { storage })
   await say(h, "session-1", "one")
   await say(h, "session-1", "one", "two")
+  return { h, release: holdWrites(storage) }
+}
+
+/** Two delivered turns, and a revert to `m2` whose rewind is sent but held before it finishes. */
+async function rewindInFlight() {
+  const { h, release } = await twoDeliveredThenHeld()
+  const first = revertTo(h, "m2")
+  await waitFor(() => received(h, "_rewind/to")[0])
+  return { h, first, release }
+}
+
+/** Holds the next storage writes, which keeps a rewind running after Vibe has answered it. */
+function holdWrites(storage: MemoryStorage) {
   let release = () => {}
   const held = new Promise<void>((resolve) => {
     release = resolve
   })
   storage.holdSet = () => held
-  const first = revertTo(h, "m2")
-  await waitFor(() => received(h, "_rewind/to")[0])
-  return { h, first, release }
+  return () => release()
 }
 
 /**
  * One settled turn and a second turn live, staged for a revert to `m2` while that
  * turn is still settling. The caller commits the revert and aborts the live turn.
  */
-async function revertingLiveTurn(turns = 3) {
+async function revertingLiveTurn(turns = 3, storage = new MemoryStorage()) {
   const h = harness(
     {
       loadLeak: true,
@@ -333,7 +344,7 @@ async function revertingLiveTurn(turns = 3) {
         index === 1 ? [{ text: "b" }, { afterMs: 60_000 }] : [{ text: String.fromCharCode(97 + index) }],
       ),
     },
-    { cancelSettleMs: 200 },
+    { cancelSettleMs: 200, storage },
   )
   await say(h, "session-1", "one")
   h.sessions.observeContext("session-1", ctx("one", "two"))
@@ -533,6 +544,41 @@ describe("native branch", () => {
     expect(text(parts)).toBe("c")
     expect(rewinds(h)).toEqual(["u2", "u1"])
     noFreshSession(h)
+    await h.dispose()
+  })
+
+  test("a revert committed while a queued prompt applies an earlier one is applied before it plans", async () => {
+    const storage = new MemoryStorage()
+    const { h, abort, live } = await revertingLiveTurn(3, storage)
+    const next = h.driveLive({ prompt: journal({ id: "m1b", text: "one edited" }) })
+    const first = h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+    // The live turn's own row is written before the hold, so only the rewind is held.
+    abort.abort()
+    await live.done
+    const release = holdWrites(storage)
+    await waitFor(() => received(h, "_rewind/to")[0])
+    const second = revertTo(h, "m1")
+    release()
+    await Promise.all([first, second, next.done])
+
+    expect(text(next.parts)).toBe("c")
+    expect(rewinds(h)).toEqual(["u2", "u1"])
+    noFreshSession(h)
+    await h.dispose()
+  })
+
+  test("the commit of a staged revert arriving while a prompt applies it changes nothing", async () => {
+    const { h, release } = await twoDeliveredThenHeld()
+    h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+    h.sessions.observeContext("session-1", ctx("one", { id: "m2b", text: "two edited" }))
+    const next = h.driveLive({ prompt: journal("one", { id: "m2b", text: "two edited" }) })
+    await waitFor(() => received(h, "_rewind/to")[0])
+    const commit = h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+    release()
+    await Promise.all([commit, next.done])
+
+    expect(rewinds(h)).toEqual(["u2"])
+    editedInPlace(h, next.parts)
     await h.dispose()
   })
 
