@@ -356,6 +356,16 @@ async function revertingLiveTurn(turns = 3, storage = new MemoryStorage()) {
   return { h, abort, live }
 }
 
+/** Storage whose first removal fails once, as a domain that refuses the invalidation does. */
+class RemoveOnceFails extends MemoryStorage {
+  removals = 0
+  override async remove(key: string): Promise<void> {
+    this.removals += 1
+    if (this.removals === 1) throw new Error("the storage domain is unavailable")
+    return super.remove(key)
+  }
+}
+
 /**
  * One staged-revert turn aborted while its work is held: the hold is released after the
  * abort, and the turn settles cancelled without sending a prompt.
@@ -377,6 +387,40 @@ async function abortHeldStagedRevert(
   expect(result.error).toBeUndefined()
   expect(finish(result.parts)?.finishReason.raw).toBe("cancelled")
   return result
+}
+
+/**
+ * A staged revert whose `_rewind/to` fails, with the turn aborted while the rewind
+ * work is held: the restart the failed rewind owes runs under the fence before the
+ * turn settles. Callers assert what that restart left behind and what follows.
+ */
+async function abortedFailedRewind(storage = new MemoryStorage()) {
+  let release!: () => void
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let spawns = 0
+  let holding = false
+  const h = scripted(
+    3,
+    { rewindError: { code: -32602, message: "unrelated protocol failure" } },
+    {
+      storage,
+      forms: async () => {
+        spawns += 1
+        if (spawns === 2) {
+          holding = true
+          await held
+        }
+        return { disabled: "no form service" }
+      },
+    },
+  )
+  await say(h, "session-1", "one")
+  await say(h, "session-1", "one", "two")
+  h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+  await abortHeldStagedRevert(h, journal("one", { id: "m2b", text: "two" }), () => holding, release)
+  return h
 }
 
 describe("native branch", () => {
@@ -734,30 +778,7 @@ describe("native branch", () => {
     // restart before the turn settles the mark: the next prompt resending the reverted
     // message's own text seeds a fresh session instead of being refused as already
     // delivered by the old one.
-    let release!: () => void
-    const held = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    let spawns = 0
-    let holding = false
-    const h = scripted(
-      3,
-      { rewindError: { code: -32602, message: "unrelated protocol failure" } },
-      {
-        forms: async () => {
-          spawns += 1
-          if (spawns === 2) {
-            holding = true
-            await held
-          }
-          return { disabled: "no form service" }
-        },
-      },
-    )
-    await say(h, "session-1", "one")
-    await say(h, "session-1", "one", "two")
-    h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
-    await abortHeldStagedRevert(h, journal("one", { id: "m2b", text: "two" }), () => holding, release)
+    const h = await abortedFailedRewind()
     expect(received(h, "_rewind/to")).toHaveLength(1)
     expect(h.events.filter((entry) => entry.event === "session.rewind.failed")).toHaveLength(1)
     expect(h.events.filter((entry) => entry.event === "session.restarted")).toHaveLength(1)
@@ -769,6 +790,24 @@ describe("native branch", () => {
     expect(received(h, "session/new")).toHaveLength(2)
     expect(h.prompts().at(-1)).toContain("<user>\none\n</user>")
     expect(h.prompts().at(-1)).toContain("<user>\ntwo\n</user>")
+    await h.dispose()
+  })
+
+  test("a failed restart under an abort keeps the revert mark so the next prompt seeds", async () => {
+    // A staged revert whose rewind fails owes a restart. If that restart clears the
+    // in-memory mapping and its storage removal fails while the turn is aborted, the
+    // stored row survives; keeping the revert mark makes the next extending prompt
+    // seed the whole history instead of resuming the old Vibe session with only the
+    // new message.
+    const storage = new RemoveOnceFails()
+    const h = await abortedFailedRewind(storage)
+    expect(storage.removals).toBe(1)
+    expect(h.storage.values.get("session/session-1")).toBeDefined()
+
+    const parts = await say(h, "session-1", "one", "two", "three")
+    expect(received(h, "session/new")).toHaveLength(2)
+    seededInstead(h, parts)
+    expect(h.prompts().at(-1)).toContain("three")
     await h.dispose()
   })
 

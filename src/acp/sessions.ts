@@ -645,6 +645,13 @@ interface Live {
    * ended stays silent, and a turn this plugin stopped still says why.
    */
   violation?: Refused
+  /**
+   * Set when a restart this turn owed threw: the in-memory mapping was already
+   * cleared, but the stored row could not be removed. A fenced turn returns quietly,
+   * so `turn` reads this to keep the revert mark rather than settle it without a
+   * completed restart.
+   */
+  restartFailed?: true
   /** The last cumulative counters seen while this turn's prompt was in flight. */
   usage?: Counts
   /**
@@ -3138,8 +3145,10 @@ export class Sessions {
     try {
       await this.start(entry, live, input, plan)
       // The fallback consumed the revert; a failure above keeps the flag so the
-      // next request still refuses to read the shorter history as delivered.
-      if (reverted && !unverified) this.settleRevert(sessionID, mark)
+      // next request still refuses to read the shorter history as delivered. A
+      // restart that threw under a fence keeps it too: its stored row survived the
+      // in-memory clear, so the next turn would restore the old Vibe session.
+      if (reverted && !unverified && live.restartFailed !== true) this.settleRevert(sessionID, mark)
     } finally {
       if (entry.live === live) entry.live = undefined
       // A turn that ends with a park still live never answers it: the park
@@ -3715,7 +3724,7 @@ export class Sessions {
       // the signal was already aborted: `turn` settles the revert mark that forced
       // it only once `start` returns, so an aborted turn that owed a restart must
       // perform it before the fence check below stops the turn without a spawn.
-      if (plan.restart) await this.restart(entry)
+      if (plan.restart) await this.restartForTurn(live, entry)
       // The abort may have arrived while that lineage teardown held the turn: an
       // aborted turn never spawns, so the wait is followed by a fresh check.
       if (live.fenced.value) throw cancelled()
@@ -3740,7 +3749,7 @@ export class Sessions {
         const reason = reopen?.reason ?? sanitize(error, 300)
         this.note("session.reopen.failed", { sessionID: entry.sessionID, reason })
         this.options.notify?.("warning", replacedNotice(reopening, reason, poison ? "poison" : "idle"))
-        await this.restart(entry, "reopen")
+        await this.restartForTurn(live, entry, "reopen")
         // The seed is the whole visible history, checkpoint included: it is Vibe's context
         // now, so nothing of the old lineage — nor its mirror — survives (§3.3, §3.4).
         plan = {
@@ -4705,6 +4714,20 @@ export class Sessions {
       )
     }
     await this.retire(entry, "graceful")
+  }
+
+  /**
+   * Runs one restart for this turn. A throw leaves the stored row behind after the
+   * mapping was cleared; a fenced turn swallows it, so the failure stays on `live`
+   * for `turn` to keep the revert mark until a later turn restarts.
+   */
+  private async restartForTurn(live: Live, entry: Entry, reason: "lineage" | "reopen" = "lineage"): Promise<void> {
+    try {
+      await this.restart(entry, reason)
+    } catch (error) {
+      live.restartFailed = true
+      throw error
+    }
   }
 
   // ------------------------------------------------------------------ controls
