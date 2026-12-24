@@ -13,7 +13,7 @@
 // retirement keeps the Vibe session id, so that turn reopens it with `session/load`. A
 // process this plugin did not start is never signalled.
 
-import { createHash, randomBytes } from "node:crypto"
+import { createHash, randomBytes, randomInt } from "node:crypto"
 import { statSync } from "node:fs"
 import { isAbsolute, resolve } from "node:path"
 import type { LanguageModelV3Prompt, LanguageModelV3Usage } from "@ai-sdk/provider"
@@ -1676,8 +1676,6 @@ export class Sessions {
   /** Parked bridged calls, keyed `sessionID|rpcId`. */
   private readonly parks = new Map<string, Park>()
   private parkSeq = 0
-  // ARCHITECTURE §4.6: The counter restarts on reload, but OpenCode keeps the old IDs.
-  private readonly parkTag = randomBytes(8).toString("hex")
   /**
    * Forms this activation is waiting on, keyed `sessionID|formID` (§4.7). They
    * are cancelled when the session or the plugin goes away, so a closed turn
@@ -5602,7 +5600,7 @@ export class Sessions {
       key: `${sessionID}|${call.rpcId}`,
       sessionID,
       rpcId: call.rpcId,
-      toolCallId: `host-${this.parkTag}-${++this.parkSeq}`,
+      toolCallId: hostCallId(++this.parkSeq),
       tool: call.tool,
       // OpenCode's own action for a tool call is the tool's name; `subagent` is no
       // exception, and the resource is what it was asked to run when that is knowable.
@@ -6963,13 +6961,36 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((entry) => typeof entry === "string")
 }
 
+/** The alphabet, width and marker of an injected host-call id (ARCHITECTURE §4.6). */
+const HOST_NONCE_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
+const HOST_NONCE_LENGTH = 9
+const HOST_MARK = "host-"
+/** Matches the generated id and the legacy `host-N` id, never anything else. */
+const HOST_RESULT = new RegExp(
+  `^(?:[${HOST_NONCE_ALPHABET}]{${HOST_NONCE_LENGTH}}-${HOST_MARK}\\d+|${HOST_MARK}\\d+)$`,
+)
+
+/**
+ * One injected host-call id: nine random lowercase base-36 characters from
+ * node:crypto, then `-host-<seq>`. OpenCode's Mistral-family normalisation keeps
+ * only the first nine alphanumerics, so the per-call random part comes first and
+ * stays distinct across calls and reloads; the suffix keeps it recognisable.
+ */
+function hostCallId(seq: number): string {
+  let nonce = ""
+  for (let index = 0; index < HOST_NONCE_LENGTH; index += 1) {
+    nonce += HOST_NONCE_ALPHABET.charAt(randomInt(HOST_NONCE_ALPHABET.length))
+  }
+  return `${nonce}-${HOST_MARK}${seq}`
+}
+
 /**
  * The injected host-call ids a request's last message answers, parked or not.
  * Only the last message counts here: a request that ends with a tool message
  * answering a host call that is no longer parked is a late result, while a result
  * followed by a later message (a replayed history entry, a steer) leaves the
  * request an ordinary follow-up — see `parksToResolve`, which reads the last tool
- * message wherever it sits. The `host-` prefix is the id the injected host-call
+ * message wherever it sits. The `-host-` suffix is the marker the injected host-call
  * part carries, so a tool result for one is a bridged round's own message even
  * after its park has left the registry.
  */
@@ -6979,7 +7000,7 @@ function hostResultIds(prompt: LanguageModelV3Prompt): string[] {
   const ids: string[] = []
   for (const part of last.content) {
     // Old sessions can still send results with the original counter-only ID.
-    if (part.type === "tool-result" && /^host-(?:[0-9a-f]{16}-)?\d+$/.test(part.toolCallId)) ids.push(part.toolCallId)
+    if (part.type === "tool-result" && HOST_RESULT.test(part.toolCallId)) ids.push(part.toolCallId)
   }
   return ids
 }

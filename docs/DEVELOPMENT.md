@@ -115,7 +115,7 @@ step that calls a bridged tool and gets no result (`mcpCall` blocks, as Vibe's o
 `backgroundAfterMs` well under the test timeout, and a `synthetic` surface built from `MemorySynthetic`
 (`const recorder = new MemorySynthetic()`, then `synthetic: recorder.synthetic`). `recorder.calls` holds every item
 posted — its `text`, `description`, `metadata` and `resume` — so a case asserts the exact
-`<background-result kind="tool" id="host-TAG-N" …>` envelope, and `recorder.fail` makes the host refuse one. An ask is not
+`<background-result kind="tool" id="NONCE-host-N" …>` envelope, and `recorder.fail` makes the host refuse one. An ask is not
 answered by the plugin in this mode: a case drives a decline with `permissionAsked` and then `permissionReplied`
 (`reply: "reject"`), followed by the `aborted` failure the host publishes. `test/host-tools.test.ts`
 (`describe("the hybrid park")`) is the working reference.

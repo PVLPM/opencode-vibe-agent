@@ -158,9 +158,17 @@ function answered(h: Harness, id: string): string | undefined {
   return outcome?.optionId ?? outcome?.outcome
 }
 
+/** The shape of an injected host call's id (ARCHITECTURE §4.6). */
+const HOST_CALL = /^[0-9a-z]{9}-host-\d+$/
+
+/** What OpenCode's openai-chat Mistral-family normalisation does to tool call ids. */
+function normalizedForMistral(id: string): string {
+  return id.replace(/[^a-zA-Z0-9]/g, "").slice(0, 9).padEnd(9, "0")
+}
+
 /** The injected host tool-call of a live turn. */
 function injected(turn: { parts: readonly { type: string; toolCallId?: string }[] }) {
-  return turn.parts.find((part) => part.type === "tool-call" && part.toolCallId?.startsWith("host-"))
+  return turn.parts.find((part) => part.type === "tool-call" && part.toolCallId !== undefined && HOST_CALL.test(part.toolCallId))
 }
 
 /**
@@ -218,7 +226,7 @@ function endedClean(settled: Settled, h: Harness, said: string): void {
 
 /** How many host tool-calls a turn has injected so far. */
 function hostCallCount(turn: { parts: readonly LanguageModelV3StreamPart[] }): number {
-  return turn.parts.filter((part) => part.type === "tool-call" && part.toolCallId.startsWith("host-")).length
+  return turn.parts.filter((part) => part.type === "tool-call" && HOST_CALL.test(part.toolCallId)).length
 }
 
 /** How many parks the plugin has injected, as its own notes recorded them. */
@@ -2667,7 +2675,7 @@ describe("the provider stream hand-off", () => {
 
   /** The shape every hand-off closes with: the injected call, one `tool-calls` finish. */
   function handOff(h: Harness, delivered: ReadonlyArray<LanguageModelV3StreamPart>) {
-    const call = toolCalls(delivered).find((part) => part.toolCallId.startsWith("host-"))
+    const call = toolCalls(delivered).find((part) => HOST_CALL.test(part.toolCallId))
     expect(call).toBeDefined()
     expect(h.sessions.parkCount).toBe(1)
     expect(finish(delivered)?.finishReason.unified).toBe("tool-calls")
@@ -2686,7 +2694,7 @@ describe("the provider stream hand-off", () => {
       // The stream ended with the injected host call and a `tool-calls` finish
       // while the park is still injected: the turn keeps running, detached.
       handOff(h, firstParts)
-      const call = toolCalls(firstParts).find((part) => part.toolCallId.startsWith("host-"))
+      const call = toolCalls(firstParts).find((part) => HOST_CALL.test(part.toolCallId))
       expect(call?.providerExecuted).toBeUndefined()
       expect(finish(firstParts)?.finishReason.unified).toBe("tool-calls")
       // The rest of the turn is not in the closed stream.
@@ -2956,7 +2964,9 @@ describe("a native call beside a parked bridged call", () => {
       // The first result is in the step, but the second call is still open, so the
       // host call must not have been injected yet.
       await waitFor(() => (at(turn1, "tool-result", "bash-1") >= 0 ? true : undefined))
-      expect(turn1.parts.some((part) => part.type === "tool-call" && part.toolCallId?.startsWith("host-"))).toBe(false)
+      expect(
+        turn1.parts.some((part) => part.type === "tool-call" && part.toolCallId !== undefined && HOST_CALL.test(part.toolCallId)),
+      ).toBe(false)
       h.open("bash-two")
       const toolCallId = await parked(turn1)
       settledBeforeHost(turn1, toolCallId, ["bash-1", "bash-2"])
@@ -3019,7 +3029,9 @@ describe("a native call beside a parked bridged call", () => {
       abort.abort()
       await turn1.done
       // No host call was ever injected, so no native execution outlived the step.
-      expect(turn1.parts.some((part) => part.type === "tool-call" && part.toolCallId?.startsWith("host-"))).toBe(false)
+      expect(
+        turn1.parts.some((part) => part.type === "tool-call" && part.toolCallId !== undefined && HOST_CALL.test(part.toolCallId)),
+      ).toBe(false)
       expect(finish(turn1.parts)?.finishReason.unified).toBe("stop")
       expect(h.sessions.parkCount).toBe(0)
       expect(h.events.some((entry) => entry.event === "park.abandoned")).toBe(true)
@@ -3066,8 +3078,8 @@ test("a reloaded plugin does not reuse a host call ID in the same conversation",
       prompt: [...continuation("delegate this", firstId, completed), ...userPrompt("again")],
     })
     const nextId = await parked(turn)
-    expect(nextId.startsWith("host-")).toBe(true)
-    expect(nextId).not.toBe(firstId)
+    expect(nextId).toMatch(HOST_CALL)
+    expect(normalizedForMistral(nextId)).not.toBe(normalizedForMistral(firstId))
   } finally {
     await second.dispose()
   }
@@ -3345,6 +3357,7 @@ describe("the hybrid park", () => {
       const thirdId = await parked(third)
       expect(waiting.data?.toolCallId).toBe(thirdId)
       expect(thirdId).not.toBe(firstId)
+      expect(new Set([firstId, secondId, thirdId].map(normalizedForMistral)).size).toBe(3)
       // C is declined too, and Vibe's last text is left for the next request.
       await declined(h, thirdId, "todowrite")
       const secondDecline = await mcpAnswer(h, 2)
@@ -3610,7 +3623,7 @@ describe("the hybrid park", () => {
       const notice = carrier("todowrite", secondId)
       expect(synthetic.calls[0]?.text).toBe(notice)
       const third = await h.settle({ prompt: conversation("delegate this", notice) })
-      expect(toolCalls(third.parts).filter((part) => part.toolCallId.startsWith("host-"))).toEqual([])
+      expect(toolCalls(third.parts).filter((part) => HOST_CALL.test(part.toolCallId))).toEqual([])
       expect(finish(third.parts)?.finishReason.unified).toBe("stop")
       expect(h.sessions.parkCount).toBe(0)
     } finally {
