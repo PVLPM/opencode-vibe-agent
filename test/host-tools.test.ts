@@ -960,6 +960,23 @@ describe("a parked bridged call", () => {
     await h.dispose()
   })
 
+  test("a revert while a fallback-seed turn is parked is still owed after that turn", async () => {
+    const h = harness({ turns: [DELEGATE_TURN, [{ text: "after" }]] }, { hostTools: ["subagent"] })
+    await h.ready()
+    // With no session yet there is nothing to rewind, so the first turn owes the seed.
+    await h.sessions.reverted({ sessionID: "session-1", to: "m1" })
+    const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
+    const toolCallId = await parked(turn1)
+    await h.sessions.reverted({ sessionID: "session-1", to: "m1" })
+    await h.settle({ prompt: continuation("delegate this", toolCallId, { type: "text", value: "child done" }) })
+    await turn1.done
+
+    await h.settle({ prompt: [...userPrompt("delegate this"), ...userPrompt("next")] })
+
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
+    await h.dispose()
+  })
+
   test("a call that passed its ask is refused once a steer has closed the turn", async () => {
     // The steer lands between the admitted ask and the `tools/call` that would park it, so
     // the turn is already closing when the call arrives: injecting it would end a stream

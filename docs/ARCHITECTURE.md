@@ -390,7 +390,14 @@ repeated text ("go", "continue") names the right entry. A boundary may name a me
 id OpenCode 2.4.x hands a fork is the answer that ends the last turn — and it is placed by the user messages the host
 showed before it: `through` keeps the turn that answer ended, and `before` and `rewind` keep everything the host showed
 before it — the same prompt edge, because a cut cannot fall inside a turn. A trailing answer leaves `rewind` no entry to
-remove and the seed below runs; an id the hook never showed names nothing at all.
+remove and the seed below runs; an id the hook never showed names nothing at all. A committed revert that arrives while
+the session has a turn running or queued, including one still settling its cancellation, is queued behind that turn: the
+rewind runs on the settled session and the next prompt continues the retained Vibe session. Queuing it does not hold up
+branch events that follow. A prompt already queued ahead of the rewind applies it before planning. The latest committed
+revert wins: it replaces one not yet applied, and runs after one already running. A turn with a parked bridged call
+(§4.6) keeps the fallback seed instead. A prompt that arrives with a revert still staged applies it itself, and the
+commit that follows for that same staged revert is recognised and does nothing; a revert staged after it is a new one,
+even at the same boundary.
 
 Per Vibe entry the row keeps `{ id, covers }`: the id a `session/load` replay named that entry by, and how many
 OpenCode user messages it carries. The count is the part a replay cannot tell back — a seed or a catch-up packs
