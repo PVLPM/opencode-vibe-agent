@@ -108,6 +108,27 @@ async function afterRetirement(h: Harness): Promise<Settled> {
   return h.settle({ prompt: conversation("one", "two") })
 }
 
+/**
+ * Asserts a failed reopen recovered on one fresh seeded session carrying the visible
+ * history, and that its single warning is the whole sentence expected.
+ */
+function seeded(h: Harness, second: Settled, warning: string): void {
+  expect(second.error).toBeUndefined()
+  expect(text(second.parts)).toBe("two")
+  expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
+  // The whole visible history was seeded into it, not the one message this request
+  // carries: a session that started empty would answer out of nothing.
+  expect(h.prompts()).toEqual([
+    "<opencode-transcript>\n<user>\none\n</user>\n</opencode-transcript>",
+    "<opencode-transcript>\n<user>\none\n</user>\n<user>\ntwo\n</user>\n</opencode-transcript>",
+  ])
+  // What the fallback cost is said once, where the user reads it, and it is not an error:
+  // the turn ran and the conversation is intact.
+  expect(h.notified).toHaveLength(1)
+  expect(h.notified[0]?.level).toBe("warning")
+  expect(h.notified[0]?.message).toBe(warning)
+}
+
 describe("a session with nothing to do", () => {
   test("has its child retired once the idle timeout passes", async () => {
     const h = harness({ turns: [[{ text: "one" }]] }, { idleTimeoutMs: 200 })
@@ -310,20 +331,57 @@ describe("the turn after a retirement", () => {
     // The user did nothing to earn a refusal: the plugin is the one that ended that child,
     // so a Vibe session the runtime can no longer serve is replaced by a fresh one seeded
     // with the history OpenCode still shows, which is the path a lineage restart uses.
-    expect(second.error).toBeUndefined()
-    expect(text(second.parts)).toBe("two")
-    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
-    // The whole visible history was seeded into it, not the one message this request
-    // carries: a session that started empty would answer out of nothing.
-    expect(h.prompts()).toEqual([
-      "<opencode-transcript>\n<user>\none\n</user>\n</opencode-transcript>",
-      "<opencode-transcript>\n<user>\none\n</user>\n<user>\ntwo\n</user>\n</opencode-transcript>",
-    ])
-    // What the fallback cost is said once, where the user reads it, and it is not an error:
-    // the turn ran and the conversation is intact.
-    expect(h.notified).toHaveLength(1)
-    expect(h.notified[0]?.level).toBe("warning")
-    expect(h.notified[0]?.message).toContain("could not be reopened")
+    seeded(
+      h,
+      second,
+      "The Vibe session sess-1 could not be reopened after its child was retired for being idle " +
+        "(vibe-acp session/load failed: session not found), so this conversation continues in a new Vibe " +
+        "session seeded with the history OpenCode still shows. The messages are intact; Vibe's own tool, " +
+        "approval and cache state starts over.",
+    )
+    await h.dispose()
+  })
+
+  test("a journal-poisoned load failure recovers on a fresh seeded session, never refuses", async () => {
+    // A cross-provider model switch poisoned the journal: vibe's replay hits the same
+    // "cannot be reconfigured after session creation" rejection every time, so a load
+    // that fails with it can never succeed on retry. The child here dies the way a host
+    // exit kills it — not by the plugin's idle retirement — so nothing marks the end as
+    // the plugin's own doing, and the recovery this case pins is the poisoned-journal
+    // path, not the idle one. The long prefix pushes the rejection past the 600-character
+    // excerpt and starts with a word the busy regex matches, so the case pins Vibe's raw
+    // message and the poison check ahead of the busy one.
+    const h = harness(
+      {
+        load: {
+          error:
+            "session/load failed: " +
+            "blocked ".repeat(80) +
+            "settings.tools.subagents cannot be reconfigured after session creation",
+        },
+        turns: [[{ text: "one" }], [{ text: "two" }]],
+      },
+    )
+    const first = await h.settle({ prompt: userPrompt("one") })
+    expect(first.error).toBeUndefined()
+    const child = await waitFor(() => h.entries("start")[0])
+    process.kill(Number(child.pid))
+    expect(await waitFor(() => (running() === 0 ? true : undefined), WAIT)).toBe(true)
+
+    // The turn recovers on a fresh seeded session carrying the visible history: the chat
+    // continues instead of being refused forever.
+    const second = await h.settle({ prompt: conversation("one", "two") })
+    // The load was attempted once and failed; a fresh session carried the seed.
+    expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+    const reason =
+      "vibe-acp session/load failed: session/load failed: " + "blocked ".repeat(43) + "block…"
+    seeded(
+      h,
+      second,
+      "The Vibe session sess-1 could not be reopened because its saved journal can no longer be replayed " +
+        `(${reason}), so this conversation continues in a new Vibe session seeded with the history OpenCode ` +
+        "still shows. The messages are intact; Vibe's own tool, approval and cache state starts over.",
+    )
     await h.dispose()
   })
 })
