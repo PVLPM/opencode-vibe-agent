@@ -30,6 +30,9 @@
 //     "mcpSpawnDelayMs": 50,         // spawn declared MCP servers this long after the
 //                                     // session/new or session/load reply (a number for
 //                                     // both, or { new, load })
+//     "exitAfterOpenMs": 100,        // exit once, this long after the matching
+//                                     // session/new or session/load reply (a number for
+//                                     // both, or { new, load })
 //     "modeSelectsModel": "m2",       // a mode write also selects this model
 //     "inheritForeign": { "model": "m2", "thinking": "high" },
 //                                     // what another process saved in the shared
@@ -284,6 +287,24 @@ function mcpSpawnAll(servers: unknown): void {
 function mcpSpawnDelay(method: "new" | "load"): number | undefined {
   const delay = script.mcpSpawnDelayMs
   return typeof delay === "number" ? delay : delay?.[method]
+}
+
+/** How long after the reply this session open exits the child, when the script asks. */
+function exitAfterOpen(method: "new" | "load"): number | undefined {
+  const delay = script.exitAfterOpenMs
+  return typeof delay === "number" ? delay : delay?.[method]
+}
+
+/** Schedules the one exit a script asks for after a matching session open answered. */
+function exitAfterOpenReply(method: "new" | "load"): void {
+  const delay = exitAfterOpen(method)
+  if (delay === undefined) return
+  // One shot across respawned children, so the replacement after the crash keeps running.
+  if (counter("exit-after-open") !== 0) return
+  setTimeout(() => {
+    log({ ev: "exit", code: 1 })
+    process.exit(1)
+  }, delay)
 }
 
 /** The one MCP server to call, by name or the only one spawned. */
@@ -549,6 +570,12 @@ interface Script {
    * A server the session already carries in `mcps` is never spawned a second time.
    */
   readonly mcpSpawnDelayMs?: number | { readonly new?: number; readonly load?: number }
+  /**
+   * Exit the first child whose matching `session/new` or `session/load` answers, this many
+   * ms after that reply, as a runtime that crashes before its bridge says hello. A number
+   * applies to both; an object names them separately (`new`, `load`).
+   */
+  readonly exitAfterOpenMs?: number | { readonly new?: number; readonly load?: number }
   /**
    * `_meta.workspace_trust.status` on `session/new`, and on `session/load` unless that
    * names its own: what Vibe says about the session directory's trust, which decides
@@ -1385,6 +1412,7 @@ async function handle(line: string): Promise<void> {
       update({ sessionUpdate: "usage_update", used: 0, size: 200_000, _meta: { promptTokens: 0, completionTokens: 0 } }, sessionId)
       send({ id, result: { sessionId, configOptions: configOptions(), ...trustMeta(script.trust) } })
       if (mcpDelay !== undefined) setTimeout(() => mcpSpawnAll(mcpServers), mcpDelay)
+      exitAfterOpenReply("new")
       return
     }
     case "session/load": {
@@ -1451,6 +1479,7 @@ async function handle(line: string): Promise<void> {
       send({ id, result: { configOptions: configOptions(), ...trustMeta(script.load?.trust ?? script.trust) } })
       if (mcpDelay !== undefined) setTimeout(() => mcpSpawnAll(mcpServers), mcpDelay)
       if (script.load?.usageAfterReply === true && script.load?.omitCounters !== true) usage()
+      exitAfterOpenReply("load")
       return
     }
     case "session/fork": {

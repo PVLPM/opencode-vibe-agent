@@ -2105,10 +2105,10 @@ ${SYSTEM}`)])
 
   test("a hello after the old two-second bound, inside the grace, runs the first turn", async () => {
     // Vibe can answer `session/new` before its background discovery spawns the bridge. A 2.2 s
-    // spawn is past the old 2 s bound; the injected 4 s grace admits it without a ten-second wait.
+    // spawn is past the old 2 s bound; the ten-second grace admits it with room to spare.
     const h = harness(
       { mcpSpawnDelayMs: 2_200, turns: [[{ text: "slow" }]] },
-      { hostTools: [], toolMode: "opencode", bridgeHelloGraceMs: 4_000 },
+      { hostTools: [], toolMode: "opencode", bridgeHelloGraceMs: 10_000 },
     )
     await h.ready()
     const result = await h.settle({ prompt: userPrompt("one") })
@@ -2144,6 +2144,98 @@ ${SYSTEM}`)])
     expect(text(next.parts)).toBe("two")
     expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
     await h.dispose()
+  }, 30_000)
+
+  /** A grace long enough that a wait which ignores its end is unmistakable. */
+  const LONG_GRACE_MS = 20_000
+  /** The turn must settle far inside that grace, with room for a loaded machine's teardown. */
+  const SETTLE_INSIDE_MS = 8_000
+
+  /** Starts one `"opencode"` turn and returns it once it waits for the bridge's hello. */
+  async function waitingTurn(): Promise<{ h: Harness; turn: Promise<Settled> }> {
+    const h = harness(
+      { turns: [] },
+      {
+        hostTools: [],
+        toolMode: "opencode",
+        bridgeScript: join(tmpdir(), "vibe-agent-no-bridge.mjs"),
+        bridgeHelloGraceMs: LONG_GRACE_MS,
+      },
+    )
+    await h.ready()
+    const turn = h.settle({ prompt: userPrompt("one") })
+    await waitFor(() => (h.events.some((entry) => entry.event === "session.created") ? true : undefined))
+    return { h, turn }
+  }
+
+  /** Asserts a fenced turn settled cancelled far inside the grace. */
+  function expectCancelled(result: Settled, started: number): void {
+    expect(Date.now() - started).toBeLessThan(SETTLE_INSIDE_MS)
+    expect(result.error).toBeUndefined()
+    expect(finish(result.parts)?.finishReason.raw).toBe("cancelled")
+  }
+
+  /** Runs the turn after an interrupted one and asserts its bridge was heard in time. */
+  async function recoveredTurn(h: Harness): Promise<void> {
+    const next = await h.settle({ prompt: userPrompt("one") })
+    expect(next.error).toBeUndefined()
+    expect(text(next.parts)).toContain("recovered")
+    expect(h.events.some((entry) => entry.event === "bridge.hello-late")).toBe(false)
+  }
+
+  test("an abort during the hello wait settles at once and the next turn is not refused", async () => {
+    // A long grace makes the timing plain: the aborted turn must not wait it out, and the
+    // child it retired must not leave a miss that refuses the replacement.
+    const h = harness(
+      { mcpSpawnDelayMs: 2_500, turns: [[{ text: "recovered" }]] },
+      { hostTools: [], toolMode: "opencode", bridgeHelloGraceMs: LONG_GRACE_MS },
+    )
+    await h.ready()
+    const abort = new AbortController()
+    const turn = h.settle({ prompt: userPrompt("one"), signal: abort.signal })
+    await waitFor(() => (h.events.some((entry) => entry.event === "session.created") ? true : undefined))
+    const started = Date.now()
+    abort.abort()
+    expectCancelled(await turn, started)
+    // The next turn spawns a fresh child and runs once the delayed bridge says hello.
+    // A miss recorded for the aborted child would refuse it before the hello could.
+    await recoveredTurn(h)
+    await h.dispose()
+  }, 30_000)
+
+  test("a child exit during the hello wait ends the turn and the replacement's hello runs the next", async () => {
+    // The first child dies after `session/new` answers, while the turn waits for its bridge.
+    // The wait must end with the exit, not record a miss for a child that is gone; the next
+    // turn's fresh child hears its bridge on time and runs.
+    const h = harness(
+      { exitAfterOpenMs: { new: 100 }, mcpSpawnDelayMs: 2_000, turns: [[{ text: "recovered" }]] },
+      { hostTools: [], toolMode: "opencode", bridgeHelloGraceMs: LONG_GRACE_MS },
+    )
+    await h.ready()
+    const started = Date.now()
+    const first = await h.settle({ prompt: userPrompt("one") })
+    expect(Date.now() - started).toBeLessThan(SETTLE_INSIDE_MS)
+    expect(first.error).toBeDefined()
+    // SAFETY: the harness hands back the error the turn threw, so its own message is this one.
+    expect((first.error as Error).message).not.toContain("the bridge did not say hello after `session/new`")
+    await waitFor(() => (running() === 0 ? true : undefined), 10_000)
+    await recoveredTurn(h)
+    await h.dispose()
+  }, 30_000)
+
+  test("a session stop during the hello wait ends the turn at once", async () => {
+    const { h, turn } = await waitingTurn()
+    const started = Date.now()
+    await h.sessions.stop("session-1", "session deleted")
+    expectCancelled(await turn, started)
+    await h.dispose()
+  }, 30_000)
+
+  test("dispose during the hello wait resolves promptly", async () => {
+    const { h, turn } = await waitingTurn()
+    const started = Date.now()
+    await h.dispose()
+    expectCancelled(await turn, started)
   }, 30_000)
 })
 

@@ -1114,9 +1114,9 @@ runtime found to run the script — and the way back, `"toolMode": "vibe"`. A br
 `session/new` is the third cause, and its check is bounded at `BRIDGE_HELLO_GRACE_MS` (10 000 ms) and paid once per
 session: Vibe can answer `session/new` before its background MCP discovery has spawned the bridge, so the hello is
 not ordered against that answer and the check cannot sit in `open`. A hello that arrives after the grace still
-clears the refusal for the next turn and is recorded once as `bridge.hello-late` with how late it arrived; a
-session whose bridge never says hello has no `mcp_opencode_host.*` tool to call, and its later turns are refused
-until the child is replaced (§3.11 says the refusal once).
+clears the refusal for the next turn; with `VIBE_AGENT_DEBUG=1` it is noted once as `bridge.hello-late` with how
+late it arrived. A session whose bridge never says hello has no `mcp_opencode_host.*` tool to call, and its later
+turns are refused until the child is replaced (§3.11 says the refusal once).
 
 With the bridge on, each session's `session/new`/`session/load` declares one private stdio MCP server
 (`opencode-host`): a small bridge script spawned *by Vibe* that parks each call over a per-generation pipe to the

@@ -2373,8 +2373,8 @@ export class Sessions {
     this.abandonParks(sessionID, `session stopped: ${reason}`)
     this.pendingWakes.delete(sessionID)
     this.hellos.delete(sessionID)
-    this.helloWaiters.delete(sessionID)
     this.unheard.delete(sessionID)
+    this.wakeHello(sessionID)
     this.serving.delete(sessionID)
     this.tools.delete(sessionID)
     this.contexts.delete(sessionID)
@@ -3638,7 +3638,7 @@ export class Sessions {
       }
       // The session is open; `"opencode"` mode needs its bridge to have said hello before a
       // prompt can be sent, because that hello is what the tools arrived on (§4.6).
-      await this.requireBridge(entry)
+      await this.requireBridge(entry, client, live)
       // A row storage still marks in flight is reconciled against the replay this
       // very load carried, before any setting is written and before anything is sent.
       if (entry.unverified !== undefined) await this.confirm(entry, plan.all)
@@ -4446,9 +4446,10 @@ export class Sessions {
    * The wait is bounded at the grace and paid once per session — Vibe can answer before its
    * background MCP discovery spawns the bridge, so the hello is not ordered against that answer
    * — and a session that missed it refuses later turns until a late hello clears that or its
-   * child is replaced.
+   * child is replaced. A fence ends the wait as the cancellation it is, and a retirement wakes
+   * it so only the child that is still current can record a miss.
    */
-  private async requireBridge(entry: Entry): Promise<void> {
+  private async requireBridge(entry: Entry, client: AcpClient, live: Live): Promise<void> {
     if (this.mode !== "opencode" || this.hellos.has(entry.sessionID)) return
     if (this.unheard.has(entry.sessionID)) {
       throw this.refuseBridge("the bridge did not say hello after `session/new`")
@@ -4465,9 +4466,21 @@ export class Sessions {
       timer.unref?.()
       this.helloWaiters.set(entry.sessionID, waiter)
     })
+    if (live.fenced.value) throw cancelled()
+    // A child that exited or was replaced while the wait ran leaves this turn to fail on the
+    // dead pipe, never as a bridge refusal, and the replacement waits for a hello of its own.
+    if (entry.child !== client) return
     if (this.hellos.has(entry.sessionID)) return
     this.unheard.set(entry.sessionID, deadline)
     throw this.refuseBridge("the bridge did not say hello after `session/new`")
+  }
+
+  /** Wakes the one turn of this session waiting for the bridge's hello, if one is. */
+  private wakeHello(sessionID: string): void {
+    const waiter = this.helloWaiters.get(sessionID)
+    if (waiter === undefined) return
+    this.helloWaiters.delete(sessionID)
+    waiter()
   }
 
   /**
@@ -5196,7 +5209,7 @@ export class Sessions {
     const due = this.unheard.get(sessionID)
     if (due !== undefined) this.note("bridge.hello-late", { sessionID, lateMs: Math.max(0, Date.now() - due) })
     this.unheard.delete(sessionID)
-    this.helloWaiters.get(sessionID)?.()
+    this.wakeHello(sessionID)
   }
 
   /**
@@ -6618,9 +6631,11 @@ export class Sessions {
     // session whose child is already gone, and dispose must leave nothing scheduled.
     this.stopIdle(entry)
     // The pipe is that child's, so its hello and its silence say nothing about the one that
-    // replaces it: the next turn waits for a hello of its own (§4.6).
+    // replaces it: the next turn waits for a hello of its own (§4.6). Waking the waiter stops
+    // a wait that outlived its child and keeps it from recording a miss for the replacement.
     this.hellos.delete(entry.sessionID)
     this.unheard.delete(entry.sessionID)
+    this.wakeHello(entry.sessionID)
     entry.idleRetired = idle ? true : undefined
     const client = entry.child
     if (!client) return entry.closing ?? Promise.resolve()
