@@ -3684,11 +3684,11 @@ export class Sessions {
     /** The child this turn's prompt went to, so a retirement is visible at settle time. */
     let child: AcpClient | undefined
     try {
-      // An abort already on the signal when `start` began fences before any lineage teardown:
-      // a turn that never starts owes the session no restart.
-      if (live.fenced.value) throw cancelled()
       // A lineage restart begins on a child of its own: the old Vibe session's
-      // child is retired before the seeded session opens (§3.4).
+      // child is retired before the seeded session opens (§3.4). It runs even when
+      // the signal was already aborted: `turn` settles the revert mark that forced
+      // it only once `start` returns, so an aborted turn that owed a restart must
+      // perform it before the fence check below stops the turn without a spawn.
       if (plan.restart) await this.restart(entry)
       // The abort may have arrived while that lineage teardown held the turn: an
       // aborted turn never spawns, so the wait is followed by a fresh check.
