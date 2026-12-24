@@ -735,17 +735,20 @@ carrying every pending block in order — one message per turn, advancing the §
 the `notificationID` alone: never the child session id, state or text, so repeat rounds of the same child and several
 notifications arriving together each deliver as their own message.
 Committed ids are persisted in the session row (and inside the in-flight marker, so a proven §3.1 recovery commits
-them); a request carrying an already-committed id is refused rather than replayed, and delivery is idempotent across
-reloads. Nothing is deduplicated by content. The pending set travels in the session row beside the committed ids —
-every row writer stores it — so a notification enqueued between two requests survives a reload and is delivered
-afterwards; it leaves the set only where an accepted prompt commits it (`commitWakes`), where a proven §3.1 recovery
-does (`confirm`), or where the host cancels that message (`session.inbox.cancelled`, so a withdrawn background result is
-never published), never at admission, because an id deleted before Vibe accepted the prompt could never be delivered
-again. A row written by an older plugin has no such field and is read as an empty set, so an upgrade neither invents a
-wake nor drops a committed one. The restore is not immediate, and cannot be: the row is read in `restore()`, which only
-`turn()` calls, while the `context` hook that publishes the ids runs before the request reaches `turn()`. A restored id
-is therefore published from the *second* request after a reload — the reload's first request loads the row and is sent
-without that wake.
+them). A request carrying an already-committed id drops it from its wakes — one `wake.dropped` note names the dropped
+ids — and the rest of the turn runs; the notification block the id names was a user message in the prompt that
+committed it, so the delivered lineage excludes it and only the request's new user messages travel, while a request
+that adds none still refuses in `start()`. Delivery is idempotent across reloads, and nothing is deduplicated by
+content. The pending set travels in the session row beside the committed ids — every row writer stores it — so a
+notification enqueued between two requests survives a reload and is delivered afterwards; it leaves the set only where
+an accepted prompt commits it (`commitWakes`), where a proven §3.1 recovery does (`confirm`), or where the host cancels
+that message (`session.inbox.cancelled`, so a withdrawn background result is never published), never at admission,
+because an id deleted before Vibe accepted the prompt could never be delivered again. A row written by an older plugin
+has no such field and is read as an empty set, so an upgrade neither invents a wake nor drops a committed one. The
+restore is not immediate, and cannot be: the row is read in `restore()`, which only `turn()` calls, while the `context`
+hook that publishes the ids runs before the request reaches `turn()`. A pending id the request's own message ids carry
+is committed with the prompt on acceptance even when the hook could not publish it; an id the request does not carry
+stays pending, and a later request that carries it publishes it as a wake.
 
 ### 3.10 TUI entrypoint
 

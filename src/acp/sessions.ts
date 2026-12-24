@@ -2831,15 +2831,25 @@ export class Sessions {
     // A background notification already delivered to Vibe is never delivered
     // again: the ledger is keyed on the notification id alone, never on child
     // session, state or text, so a second round of the same child is a new id
-    // and still delivers (§3.9).
-    if (this.bridge !== undefined && input.wakes !== undefined && input.wakes.length > 0) {
+    // and still delivers (§3.9). An id the ledger already commits is dropped from
+    // the request rather than refusing the whole turn; a request that adds no
+    // user message still refuses in `start`.
+    let wakes = input.wakes
+    if (this.bridge !== undefined) {
       const committed = new Set(entry.wakes ?? [])
-      const duplicate = input.wakes.find((id) => committed.has(id))
-      if (duplicate !== undefined) {
-        throw new Refused(
-          `vibe-agent: the background notification ${duplicate} was already delivered to Vibe, so this request ` +
-            "is refused rather than replayed. Nothing was sent to Vibe.",
-        )
+      const dropped = (input.wakes ?? []).filter((id) => committed.has(id))
+      if (dropped.length > 0) this.note("wake.dropped", { sessionID, wakes: dropped })
+      // A pending id this request's own messages carry — restored after the hook
+      // published wakes, or published with them — is committed when Vibe accepts
+      // the prompt, so an accepted delivery cannot be published as a wake later.
+      const pending = this.pendingWakes.get(sessionID)
+      const carried = (this.serving.get(sessionID) ?? []).filter(
+        (id) => pending !== undefined && pending.has(id) && !committed.has(id),
+      )
+      if (dropped.length > 0 || carried.length > 0) {
+        const kept = (input.wakes ?? []).filter((id) => !committed.has(id))
+        const next = [...new Set([...kept, ...carried])]
+        wakes = next.length === 0 ? undefined : next
       }
     }
     // Checked after the restore, so a request aborted while the mapping was being
@@ -3013,7 +3023,7 @@ export class Sessions {
       detached: false,
     }
     // A turn that carries no notification ids has no `wakes` at all, rather than an empty one.
-    if (input.wakes !== undefined && input.wakes.length > 0) live.wakes = input.wakes
+    if (wakes !== undefined && wakes.length > 0) live.wakes = wakes
     entry.live = live
     try {
       await this.start(entry, live, input, plan)

@@ -1505,15 +1505,19 @@ describe("a parked bridged call", () => {
     const result = { type: "text" as const, value: "done" }
     const history = continuation("go", await parked(start), result)
     history.push(...userPrompt("Instructions from: /project/lib/AGENTS.md\nUse strict mode."))
-    const first = h.driveLive({ prompt: history })
+    // Both continuations carry the same wake id; only the active one runs the turn that
+    // delivers the replayed message and commits it.
+    const first = h.driveLive({ prompt: history, wakes: ["msg_w"] })
     const second = continuation([], await parked(first), result)
-    const last = await h.settle({ prompt: [...history, ...second] })
+    const last = await h.settle({ prompt: [...history, ...second], wakes: ["msg_w"] })
     expect(last.error).toBeUndefined()
     expect(text(last.parts)).toContain("instructions received")
     expect((await first.done).error).toBeUndefined()
     expect((await start.done).error).toBeUndefined()
     expect(h.prompts()).toHaveLength(2)
     expect(h.prompts()[1]).toContain("Use strict mode.")
+    const row = h.storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[] }
+    expect(row.wakes).toEqual(["msg_w"])
     await h.dispose()
   })
 
@@ -2396,7 +2400,33 @@ describe("the wake ledger", () => {
     await h.dispose()
   })
 
-  test("a committed notification id is refused after a reload, and nothing is sent", async () => {
+  test("a duplicate id is dropped while a new message and a genuinely new notification deliver", async () => {
+    const h = harness({ turns: [[{ text: "one" }], [{ text: "two" }], [{ text: "three" }]] }, { hostTools: ["subagent"] })
+    await h.ready()
+    const first = wakeBlock("first")
+    const second = wakeBlock("second")
+    await h.drive({ prompt: userPrompt(first), wakes: ["msg_first"] })
+    // The same id arrives again with a new user message. The id is dropped and only the
+    // new message reaches Vibe: the delivered notification block stays in its prefix.
+    await h.drive({ prompt: conversation(first, "carry on"), wakes: ["msg_first"] })
+    expect(h.prompts()).toHaveLength(2)
+    expect(h.prompts()[1]).toBe("<user>\ncarry on\n</user>")
+    expect(h.events.find((event) => event.event === "wake.dropped")?.data).toEqual({
+      sessionID: "session-1",
+      wakes: ["msg_first"],
+    })
+    // A new notification id and its block still deliver exactly once.
+    await h.drive({ prompt: conversation(first, "carry on", second), wakes: ["msg_second"] })
+    expect(h.prompts()).toHaveLength(3)
+    expect(h.prompts()[2]).toContain("second")
+    expect(h.prompts()[2]).not.toContain("first")
+    const row = h.storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[]; seen?: { count: number } }
+    expect(row.wakes).toEqual(["msg_first", "msg_second"])
+    expect(row.seen?.count).toBe(3)
+    await h.dispose()
+  })
+
+  test("a committed notification id is dropped, and a request with nothing new still refuses", async () => {
     const storage = new MemoryStorage()
     const h = harness({ turns: [[{ text: "wake" }]] }, { hostTools: ["subagent"], storage })
     await h.ready()
@@ -2409,8 +2439,53 @@ describe("the wake ledger", () => {
     const revived = harness({ turns: [[{ text: "never" }]] }, { hostTools: ["subagent"], storage })
     await revived.ready()
     const second = await revived.settle({ prompt: conversation(wakeBlock("done")), wakes: ["msg_r"] })
-    expect(String(second.error)).toContain("already delivered")
+    // The committed id is dropped rather than refused whole, and the request adds no message.
+    expect(String(second.error)).toContain("adds no user message")
     expect(revived.prompts()).toHaveLength(0)
+    expect(revived.events.filter((event) => event.event === "wake.dropped").map((event) => event.data)).toEqual([
+      { sessionID: "session-1", wakes: ["msg_r"] },
+    ])
+    await revived.dispose()
+  })
+
+  test("a restored pending notification whose message is delivered is committed, not published later", async () => {
+    const storage = new MemoryStorage()
+    const first = harness({ turns: [[{ text: "one" }], [{ text: "two" }]] }, { hostTools: ["subagent"], storage })
+    await first.ready()
+    await first.drive({ prompt: userPrompt("one") })
+    first.sessions.inboxEvent("session.inbox.enqueued", {
+      sessionID: "session-1",
+      inboxID: "msg_late",
+      item: { type: "synthetic", payload: { metadata: { source: "subagent", childID: "ses_child" } } },
+    })
+    // An ordinary turn carries the pending id into the row.
+    await first.drive({ prompt: conversation("one", "two") })
+    const before = storage.values.get(STORAGE_SESSION + "session-1") as { pending?: string[]; wakes?: string[] }
+    expect(before.pending).toEqual(["msg_late"])
+    expect(before.wakes).toBeUndefined()
+    await first.dispose()
+
+    // The reload's first request carries the notification's message, but the hook that
+    // publishes wakes ran before `restore()` read the row, so it carries no wake id.
+    const revived = harness({ turns: [[{ text: "resumed" }], [{ text: "next" }]] }, { hostTools: ["subagent"], storage })
+    await revived.ready()
+    expect(revived.sessions.wakeIdsFor("session-1", ["msg_late"])).toEqual([])
+    revived.sessions.requestIds("session-1", ["msg_one", "msg_two", "msg_late"])
+    const resumed = await revived.settle({ prompt: conversation("one", "two", wakeBlock("late")) })
+    expect(resumed.error).toBeUndefined()
+    expect(revived.prompts()).toHaveLength(1)
+    // The accepted request delivered the message, so its restored id is committed and no
+    // later hook publishes it as a wake.
+    expect(revived.sessions.wakeIdsFor("session-1", ["msg_late"])).toEqual([])
+    const row = storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[]; pending?: string[] }
+    expect(row.wakes).toEqual(["msg_late"])
+    expect(row.pending ?? []).toEqual([])
+    // The next request delivers only its own new message.
+    revived.sessions.requestIds("session-1", ["msg_one", "msg_two", "msg_late", "msg_three"])
+    const next = await revived.settle({ prompt: conversation("one", "two", wakeBlock("late"), "again") })
+    expect(next.error).toBeUndefined()
+    expect(revived.prompts()).toHaveLength(2)
+    expect(revived.prompts()[1]).toBe("<user>\nagain\n</user>")
     await revived.dispose()
   })
 

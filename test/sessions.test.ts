@@ -3974,10 +3974,10 @@ describe("reconciling a stranded marker", () => {
       messages: 3,
       wakes: ["msg_p"],
     })
-    // Committed for good: the same id offered again is refused, not delivered twice.
+    // Committed for good: the same id offered again is dropped, and the new message runs.
     const again = await h.settle({ prompt: conversation("one", "two", "three", "again"), wakes: ["msg_p"] })
-    expect(String(again.error)).toContain("already delivered")
-    expect(h.prompts()).toHaveLength(1)
+    expect(again.error).toBeUndefined()
+    expect(h.prompts()).toHaveLength(2)
     await h.dispose()
   })
 })
