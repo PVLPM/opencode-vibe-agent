@@ -88,9 +88,12 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   meantime keeps its child, and a park keeps it off for as long as the call waits: no deadline in this plugin bounds a
   parked call, and this one is not the exception that ends one. A `session/load` that fails after that retirement is not
   the refusal this section gives a session that cannot be read: the plugin is what ended that child, so the turn starts a
-  new Vibe session and sends the seed a first turn would have sent, and one warning says what the re-seed cost. A row
-  whose last request is still unproven keeps the refusal, because a seeded copy would run messages the reopened session
-  may already hold.
+  new Vibe session and sends the seed a first turn would have sent, and one warning says what the re-seed cost. A
+  `session/load` Vibe rejects with `cannot be reconfigured after session creation` fails the same way on every retry, so
+  it recovers the same way: the turn starts a new Vibe session seeded with the visible history, and one warning states
+  the replacement. A row whose last request is still unproven keeps the refusal here too, because a seeded copy would
+  run messages the reopened session may already hold; every other failed load keeps the refusal this section gives a
+  session that cannot be read.
 - One spare `vibe-acp` is kept ahead of the sessions it serves, unless the `prestart` option is `false`: at
   activation, once the runtime resolves and any catalogue refresh has finished, one child is started for the location's
   directory — or, when that ask only runs after a child was already spawned here, for the directory of that spawn — and
@@ -410,7 +413,9 @@ them back nor takes them away.
 
 When the native branch cannot name the boundary, the plugin starts a new Vibe session seeded with the OpenCode messages
 rendered as plain text (the existing `model/prompt.ts` render), and the stream begins with a short visible notice that
-the Vibe session was restarted. The first request after that is not cache-warm. No other recovery exists.
+the Vibe session was restarted. The first request after that is not cache-warm. A journal Vibe refuses to replay
+(`cannot be reconfigured after session creation`) also recovers on a new seeded session, with one warning naming the
+replacement (§3.1). No other recovery exists.
 
 The user-message lineage cannot see an answer or tool round another provider added: the user sequence is unchanged, so
 only the assistant message's own model tells the difference. On every turn the registry reads `ctx.session.context` and

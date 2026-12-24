@@ -108,6 +108,28 @@ async function afterRetirement(h: Harness): Promise<Settled> {
   return h.settle({ prompt: conversation("one", "two") })
 }
 
+/**
+ * Asserts a failed reopen recovered on one fresh seeded session carrying the visible
+ * history, and that its single warning names the cause.
+ */
+function seeded(h: Harness, second: Settled, cause: string): void {
+  expect(second.error).toBeUndefined()
+  expect(text(second.parts)).toBe("two")
+  expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
+  // The whole visible history was seeded into it, not the one message this request
+  // carries: a session that started empty would answer out of nothing.
+  expect(h.prompts()).toEqual([
+    "<opencode-transcript>\n<user>\none\n</user>\n</opencode-transcript>",
+    "<opencode-transcript>\n<user>\none\n</user>\n<user>\ntwo\n</user>\n</opencode-transcript>",
+  ])
+  // What the fallback cost is said once, where the user reads it, and it is not an error:
+  // the turn ran and the conversation is intact.
+  expect(h.notified).toHaveLength(1)
+  expect(h.notified[0]?.level).toBe("warning")
+  expect(h.notified[0]?.message).toContain("could not be reopened")
+  expect(h.notified[0]?.message).toContain(cause)
+}
+
 describe("a session with nothing to do", () => {
   test("has its child retired once the idle timeout passes", async () => {
     const h = harness({ turns: [[{ text: "one" }]] }, { idleTimeoutMs: 200 })
@@ -310,20 +332,7 @@ describe("the turn after a retirement", () => {
     // The user did nothing to earn a refusal: the plugin is the one that ended that child,
     // so a Vibe session the runtime can no longer serve is replaced by a fresh one seeded
     // with the history OpenCode still shows, which is the path a lineage restart uses.
-    expect(second.error).toBeUndefined()
-    expect(text(second.parts)).toBe("two")
-    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
-    // The whole visible history was seeded into it, not the one message this request
-    // carries: a session that started empty would answer out of nothing.
-    expect(h.prompts()).toEqual([
-      "<opencode-transcript>\n<user>\none\n</user>\n</opencode-transcript>",
-      "<opencode-transcript>\n<user>\none\n</user>\n<user>\ntwo\n</user>\n</opencode-transcript>",
-    ])
-    // What the fallback cost is said once, where the user reads it, and it is not an error:
-    // the turn ran and the conversation is intact.
-    expect(h.notified).toHaveLength(1)
-    expect(h.notified[0]?.level).toBe("warning")
-    expect(h.notified[0]?.message).toContain("could not be reopened")
+    seeded(h, second, "after its child was retired for being idle")
     await h.dispose()
   })
 
@@ -333,12 +342,15 @@ describe("the turn after a retirement", () => {
     // that fails with it can never succeed on retry. The child here dies the way a host
     // exit kills it — not by the plugin's idle retirement — so nothing marks the end as
     // the plugin's own doing, and the recovery this case pins is the poisoned-journal
-    // port, not the idle path.
+    // path, not the idle one. The long prefix pins the match to the raw error, before the
+    // 400-character excerpt in the refusal can cut the rejection off.
     const h = harness(
       {
         load: {
           error:
-            "session/load failed: settings.tools.subagents cannot be reconfigured after session creation",
+            "session/load failed: " +
+            "diagnostic ".repeat(40) +
+            "settings.tools.subagents cannot be reconfigured after session creation",
         },
         turns: [[{ text: "one" }], [{ text: "two" }]],
       },
@@ -352,19 +364,10 @@ describe("the turn after a retirement", () => {
     // The turn recovers on a fresh seeded session carrying the visible history: the chat
     // continues instead of being refused forever.
     const second = await h.settle({ prompt: conversation("one", "two") })
-    expect(second.error).toBeUndefined()
-    expect(text(second.parts)).toBe("two")
     // The load was attempted once and failed; a fresh session carried the seed.
     expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
-    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
-    expect(h.prompts()).toEqual([
-      "<opencode-transcript>\n<user>\none\n</user>\n</opencode-transcript>",
-      "<opencode-transcript>\n<user>\none\n</user>\n<user>\ntwo\n</user>\n</opencode-transcript>",
-    ])
-    // What the replacement cost is said once, where the user reads it, and it is not an error.
-    expect(h.notified).toHaveLength(1)
-    expect(h.notified[0]?.level).toBe("warning")
-    expect(h.notified[0]?.message).toContain("could not be reopened")
+    seeded(h, second, "because its saved journal can no longer be replayed")
+    expect(h.notified[0]?.message).not.toContain("retired for being idle")
     await h.dispose()
   })
 })

@@ -1419,6 +1419,9 @@ export class Refused extends Error {
   }
 }
 
+/** A `session/load` refusal from a journal Vibe can never replay (§3.1). */
+class PoisonedJournal extends Refused {}
+
 /** The one refusal of a turn the fence already stopped. */
 function cancelled(): Refused {
   return new Refused("vibe-agent: the request was cancelled")
@@ -3600,30 +3603,21 @@ export class Sessions {
       try {
         opened = await this.open(client, entry, live)
       } catch (error) {
-        // A session Vibe will not reopen after this plugin ended its child for being idle
-        // is the plugin's own doing, so it is never the user's refusal (§3.1, §2.4): the
-        // turn restarts the lineage and sends the seed a first turn would have sent, which
-        // is the visible history and nothing else, and says what that cost. A row whose
-        // in-flight marker is still unproven keeps its refusal, because a seeded copy would
-        // run messages the reopened session may already hold.
+        // A saved session Vibe will not reopen — after this plugin ended its child for
+        // being idle, or with the journal-poison rejection ("cannot be reconfigured after
+        // session creation") whose replay fails identically on every retry — never
+        // recovers by retrying. The turn restarts the lineage and sends the seed a first
+        // turn would have sent, the visible history and nothing else, and says what that
+        // cost (§3.1, §2.4). A row whose in-flight marker is still unproven keeps its
+        // refusal, because a seeded copy would run messages the reopened session may
+        // already hold.
         const reopening = entry.vibeSessionId
-        // PORT (dsh-ntr's fresh-start recovery): a load that fails with vibe's
-        // journal-poison rejection ("cannot be reconfigured after session
-        // creation" — a cross-provider model switch poisoned the journal) can
-        // never succeed on retry: the replay deterministically fails again.
-        // Treat it like the plugin's own idle retirement — the turn recovers
-        // on a fresh seeded session — instead of refusing this chat forever.
-        // The unverified gate still holds: a row whose delivery is unproven
-        // keeps its refusal, because a seeded copy would run messages the
-        // reopened session may already hold.
-        const poison = typeof (error as Error | undefined)?.message === "string"
-          && (error as Error).message.includes("cannot be reconfigured after session creation")
-        const ours = (reopening !== undefined && entry.idleRetired === true && entry.unverified === undefined)
-          || (poison && entry.unverified === undefined)
+        const poison = error instanceof PoisonedJournal
+        const ours = reopening !== undefined && entry.unverified === undefined && (entry.idleRetired === true || poison)
         if (!ours || live.fenced.value) throw error
         const reason = sanitize(error, 300)
         this.note("session.reopen.failed", { sessionID: entry.sessionID, reason })
-        this.options.notify?.("warning", replacedNotice(reopening, reason))
+        this.options.notify?.("warning", replacedNotice(reopening, reason, poison ? "poison" : "idle"))
         await this.restart(entry, "reopen")
         // The seed is the whole visible history, checkpoint included: it is Vibe's context
         // now, so nothing of the old lineage — nor its mirror — survives (§3.3, §3.4).
@@ -6868,6 +6862,9 @@ function after(ms: number): Promise<void> {
 
 /** A `session/load` failure, named as what the user has to do about it (§3.1). */
 function loadFailure(sessionId: string, error: unknown): Refused {
+  // The full message decides a poisoned journal: the 400-character excerpt below can cut
+  // the rejection off after a long prefix (§3.1).
+  const whole = sanitize(error, 1_200)
   const text = sanitize(error, 400)
   if (/busy|lease|in use|locked|already open/i.test(text)) {
     return new Refused(
@@ -6875,20 +6872,27 @@ function loadFailure(sessionId: string, error: unknown): Refused {
         "Vibe client using this account and session, then retry; a session has one owner at a time.",
     )
   }
-  return new Refused(
+  const message =
     `vibe-agent: the saved Vibe session ${sessionId} could not be reopened (${text}). Its log may have been ` +
-      "removed or its Vibe home changed. Start a new OpenCode session to begin a fresh Vibe session.",
-  )
+    "removed or its Vibe home changed. Start a new OpenCode session to begin a fresh Vibe session."
+  return whole.includes("cannot be reconfigured after session creation")
+    ? new PoisonedJournal(message)
+    : new Refused(message)
 }
 
 /**
- * What a reopen that failed after an idle retirement costs, said where the user reads it
- * (§3.1, §3.11). The turn itself recovers, so this is a warning and not an error: what
- * starts over is Vibe's own state, never the conversation, which OpenCode still holds.
+ * What a reopen that failed costs, said where the user reads it (§3.1, §3.11). The turn
+ * itself recovers, so this is a warning and not an error: what starts over is Vibe's own
+ * state, never the conversation, which OpenCode still holds. `cause` names what failed:
+ * an idle retirement, or a journal Vibe can no longer replay.
  */
-function replacedNotice(sessionId: string, reason: string): string {
+function replacedNotice(sessionId: string, reason: string, cause: "idle" | "poison"): string {
+  const why =
+    cause === "poison"
+      ? "because its saved journal can no longer be replayed"
+      : "after its child was retired for being idle"
   return (
-    `The Vibe session ${sessionId} could not be reopened after its child was retired for being idle (${reason}), ` +
+    `The Vibe session ${sessionId} could not be reopened ${why} (${reason}), ` +
     "so this conversation continues in a new Vibe session seeded with the history OpenCode still shows. The " +
     "messages are intact; Vibe's own tool, approval and cache state starts over."
   )
