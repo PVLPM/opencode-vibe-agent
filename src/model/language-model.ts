@@ -237,12 +237,9 @@ export function providerOptions(value: unknown): ModelOptions {
   if (!value || typeof value !== "object") return {}
   const record = value as Record<string, unknown>
   const channel = record[WAKE_CHANNEL] as { notifications?: unknown; messages?: unknown } | undefined
-  const notifications = Array.isArray(channel?.notifications)
-    ? channel.notifications.filter((id): id is string => typeof id === "string" && id.length > 0)
-    : []
-  const messages = Array.isArray(channel?.messages)
-    ? channel.messages.filter((id): id is string => typeof id === "string" && id.length > 0)
-    : []
+  const [notifications = [], messages = []] = [channel?.notifications, channel?.messages].map((list): string[] =>
+    Array.isArray(list) ? list.filter((id): id is string => typeof id === "string" && id.length > 0) : [],
+  )
   const options: ModelOptions = {}
   if (typeof record.thinking === "string" && record.thinking.length > 0) options.thinking = record.thinking
   if (typeof record.mode === "string" && record.mode.length > 0) options.mode = record.mode
