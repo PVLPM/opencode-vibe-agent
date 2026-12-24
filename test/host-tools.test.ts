@@ -26,20 +26,24 @@ import type {
   LanguageModelV3ToolResultOutput,
 } from "@ai-sdk/provider"
 
+import { Effect } from "effect"
+
 import {
   AGENT_HEADER,
   BRIDGE_SERVER,
   DEFAULT_TOOL_MODE,
   decideHostTools,
   KIND_HEADER,
+  PROVIDER_ID,
   ROUTE_HEADER,
   SESSION_HEADER,
   STORAGE_SESSION,
   toolSteer,
+  WAKE_CHANNEL,
   type ToolMode,
 } from "../src/config.ts"
 import { bridgeEndpoint } from "../src/acp/bridge.ts"
-import { bridgeBinaryOption } from "../src/plugin.ts"
+import { bridgeBinaryOption, contextHook, type ContextEvent } from "../src/plugin.ts"
 import { parseSettings, resolveOptions } from "../src/settings.ts"
 
 import { VibeLanguageModel } from "../src/model/language-model.ts"
@@ -382,6 +386,21 @@ async function restarted(storage: MemoryStorage): Promise<Harness> {
   const revived = harness({ turns: [[{ text: "resumed" }], [{ text: "next" }]] }, { hostTools: [], storage })
   await revived.ready()
   return revived
+}
+
+/** Storage whose session row holds `msg_late` pending after two delivered messages. */
+async function pendingAcrossReload(storage: MemoryStorage): Promise<void> {
+  const first = harness({ turns: [[{ text: "one" }], [{ text: "two" }]] }, { hostTools: ["subagent"], storage })
+  await first.ready()
+  await first.drive({ prompt: userPrompt("one") })
+  first.sessions.inboxEvent("session.inbox.enqueued", {
+    sessionID: "session-1",
+    inboxID: "msg_late",
+    item: { type: "synthetic", payload: { metadata: { source: "subagent", childID: "ses_child" } } },
+  })
+  // An ordinary turn carries the pending id into the row.
+  await first.drive({ prompt: conversation("one", "two") })
+  await first.dispose()
 }
 
 describe("the hostTools option", () => {
@@ -2427,6 +2446,40 @@ describe("a native Vibe call in the opencode tool mode", () => {
 })
 
 describe("the wake ledger", () => {
+  /** Runs the plugin's real `context` hook over one request and returns its event (§3.5, §3.9). */
+  async function hookRequest(h: Harness, ids: readonly string[]): Promise<ContextEvent> {
+    const event: ContextEvent = { sessionID: "session-1", messages: ids.map((id) => ({ id })), options: {} }
+    await Effect.runPromise(contextHook(h.sessions, true)(event))
+    return event
+  }
+
+  /** Drives one request through the real model with the hook's provider option (§3.9). */
+  async function modelTurn(
+    h: Harness,
+    prompt: LanguageModelV3Prompt,
+    options: ContextEvent["options"],
+  ): Promise<Settled> {
+    register(h.dir, h.sessions)
+    const stream = (
+      await new VibeLanguageModel("test-model").doStream({
+        prompt,
+        tools: [...PASSED_TOOLS],
+        headers: {
+          [SESSION_HEADER]: "session-1",
+          [KIND_HEADER]: "primary",
+          [AGENT_HEADER]: "build",
+          [ROUTE_HEADER]: h.dir,
+        },
+        // SAFETY: the provider option dictionary the context hook wrote is string arrays, which the
+        // cast widens to the JSON object type the SDK's per-provider option map asks for.
+        providerOptions: { [PROVIDER_ID]: options } as LanguageModelV3CallOptions["providerOptions"],
+      })
+    ).stream
+    const list: LanguageModelV3StreamPart[] = []
+    for await (const part of stream) list.push(part)
+    return { parts: list, error: parts(list, "error")[0]?.error }
+  }
+
   test("two rounds of the same child, distinct notification ids, are both delivered", async () => {
     const h = harness({ turns: [[{ text: "one" }], [{ text: "two" }]] }, { hostTools: ["subagent"] })
     await h.ready()
@@ -2465,7 +2518,33 @@ describe("the wake ledger", () => {
     await h.dispose()
   })
 
-  test("a committed notification id is refused after a reload, and nothing is sent", async () => {
+  test("a duplicate id is dropped while a new message and a genuinely new notification deliver", async () => {
+    const h = harness({ turns: [[{ text: "one" }], [{ text: "two" }], [{ text: "three" }]] }, { hostTools: ["subagent"] })
+    await h.ready()
+    const first = wakeBlock("first")
+    const second = wakeBlock("second")
+    await h.drive({ prompt: userPrompt(first), wakes: ["msg_first"] })
+    // The same id arrives again with a new user message. The id is dropped and only the
+    // new message reaches Vibe: the delivered notification block stays in its prefix.
+    await h.drive({ prompt: conversation(first, "carry on"), wakes: ["msg_first"] })
+    expect(h.prompts()).toHaveLength(2)
+    expect(h.prompts()[1]).toBe("<user>\ncarry on\n</user>")
+    expect(h.events.find((event) => event.event === "wake.dropped")?.data).toEqual({
+      sessionID: "session-1",
+      wakes: ["msg_first"],
+    })
+    // A new notification id and its block still deliver exactly once.
+    await h.drive({ prompt: conversation(first, "carry on", second), wakes: ["msg_second"] })
+    expect(h.prompts()).toHaveLength(3)
+    expect(h.prompts()[2]).toContain("second")
+    expect(h.prompts()[2]).not.toContain("first")
+    const row = h.storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[]; seen?: { count: number } }
+    expect(row.wakes).toEqual(["msg_first", "msg_second"])
+    expect(row.seen?.count).toBe(3)
+    await h.dispose()
+  })
+
+  test("a committed notification id is dropped, and a request with nothing new still refuses", async () => {
     const storage = new MemoryStorage()
     const h = harness({ turns: [[{ text: "wake" }]] }, { hostTools: ["subagent"], storage })
     await h.ready()
@@ -2478,8 +2557,120 @@ describe("the wake ledger", () => {
     const revived = harness({ turns: [[{ text: "never" }]] }, { hostTools: ["subagent"], storage })
     await revived.ready()
     const second = await revived.settle({ prompt: conversation(wakeBlock("done")), wakes: ["msg_r"] })
-    expect(String(second.error)).toContain("already delivered")
+    // The committed id is dropped rather than refused whole, and the request adds no message.
+    expect(String(second.error)).toContain("adds no user message")
     expect(revived.prompts()).toHaveLength(0)
+    expect(revived.events.filter((event) => event.event === "wake.dropped").map((event) => event.data)).toEqual([
+      { sessionID: "session-1", wakes: ["msg_r"] },
+    ])
+    await revived.dispose()
+  })
+
+  test("a restored pending notification whose message is delivered is committed, not published later", async () => {
+    const storage = new MemoryStorage()
+    await pendingAcrossReload(storage)
+    const before = storage.values.get(STORAGE_SESSION + "session-1") as { pending?: string[]; wakes?: string[] }
+    expect(before.pending).toEqual(["msg_late"])
+    expect(before.wakes).toBeUndefined()
+
+    // The reload's first request goes through the real context hook and provider option:
+    // the hook runs before `restore()` read the row, so its request carries no wake
+    // notification — only the request's own message ids.
+    const revived = harness({ turns: [[{ text: "resumed" }], [{ text: "next" }]] }, { hostTools: ["subagent"], storage })
+    await revived.ready()
+    expect(revived.sessions.wakeIdsFor("session-1", ["msg_late"])).toEqual([])
+    const resumedHook = await hookRequest(revived, ["msg_one", "msg_two", "msg_late"])
+    expect(resumedHook.options[WAKE_CHANNEL]).toEqual({ messages: ["msg_one", "msg_two", "msg_late"] })
+    const resumed = await modelTurn(revived, conversation("one", "two", wakeBlock("late")), resumedHook.options)
+    expect(resumed.error).toBeUndefined()
+    expect(revived.prompts()).toHaveLength(1)
+    // The accepted request delivered the message, so its restored id is committed and no
+    // later hook publishes it as a wake.
+    expect(revived.sessions.wakeIdsFor("session-1", ["msg_late"])).toEqual([])
+    // SAFETY: the row is this plugin's own session record, written by the accepted turn above.
+    const row = storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[]; pending?: string[] }
+    expect(row.wakes).toEqual(["msg_late"])
+    expect(row.pending ?? []).toEqual([])
+    // The next request's hook carries its own message ids alone, and its prompt delivers
+    // only the new message.
+    const nextHook = await hookRequest(revived, ["msg_one", "msg_two", "msg_late", "msg_three"])
+    expect(nextHook.options[WAKE_CHANNEL]).toEqual({ messages: ["msg_one", "msg_two", "msg_late", "msg_three"] })
+    const next = await modelTurn(revived, conversation("one", "two", wakeBlock("late"), "again"), nextHook.options)
+    expect(next.error).toBeUndefined()
+    expect(revived.prompts()).toHaveLength(2)
+    expect(revived.prompts()[1]).toBe("<user>\nagain\n</user>")
+    await revived.dispose()
+  })
+
+  test("a request accepted after another request's hook ran does not commit the later request's pending notification", async () => {
+    let release = () => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let waiting = false
+    let gated = true
+    const h = harness(
+      { turns: [[{ text: "a" }], [{ text: "b" }]] },
+      {
+        hostTools: ["subagent"],
+        history: async () => {
+          if (gated) {
+            gated = false
+            waiting = true
+            await held
+          }
+          return []
+        },
+      },
+    )
+    await h.ready()
+    // Request A's real hook publishes A's own message ids in its provider option, and
+    // A's turn parks before reading them.
+    const a = await hookRequest(h, ["msg_a"])
+    const started = modelTurn(h, conversation("a"), a.options)
+    await waitFor(() => (waiting ? true : undefined))
+    // X is enqueued and request B's hook runs with X among its messages only.
+    h.sessions.inboxEvent("session.inbox.enqueued", {
+      sessionID: "session-1",
+      inboxID: "msg_x",
+      item: { type: "synthetic", payload: { metadata: { source: "subagent", childID: "ses_child" } } },
+    })
+    const b = await hookRequest(h, ["msg_a", "msg_x"])
+    expect(b.options[WAKE_CHANNEL]).toEqual({ notifications: ["msg_x"], messages: ["msg_a", "msg_x"] })
+    release()
+    const settled = await started
+    expect(settled.error).toBeUndefined()
+    // A's accepted prompt did not carry X, so X stays pending and B's option still
+    // publishes it.
+    // SAFETY: the row is this plugin's own session record, written by the turn A accepted.
+    const row = h.storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[]; pending?: string[] }
+    expect(row.wakes).toBeUndefined()
+    expect(row.pending).toEqual(["msg_x"])
+    expect(h.sessions.wakeIdsFor("session-1", ["msg_a", "msg_x"])).toEqual(["msg_x"])
+    await h.dispose()
+  })
+
+  test("a pending id is not committed when the stamped prompt no longer renders its message", async () => {
+    const storage = new MemoryStorage()
+    await pendingAcrossReload(storage)
+
+    const revived = harness({ turns: [[{ text: "three" }]] }, { hostTools: ["subagent"], storage })
+    await revived.ready()
+    const request = await hookRequest(revived, ["msg_one", "msg_two", "msg_late"])
+    // The context still lists msg_late, but the stamped prompt renders only three, so
+    // the accepted turn cannot claim the notification was delivered.
+    const stamped = [
+      ...conversation("one", "two").map((message, index) => ({ ...message, id: ["msg_one", "msg_two"][index]! })),
+      { role: "user" as const, id: "msg_three", content: [{ type: "text" as const, text: "three" }] },
+    ]
+    const settled = await modelTurn(revived, stamped, request.options)
+    expect(settled.error).toBeUndefined()
+    expect(revived.prompts()).toHaveLength(1)
+    // SAFETY: the row is this plugin's own session record, written by the turn above.
+    const row = storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[]; pending?: string[] }
+    expect(row.wakes).toBeUndefined()
+    expect(row.pending).toEqual(["msg_late"])
+    expect(revived.sessions.wakeIdsFor("session-1", ["msg_late"])).toEqual(["msg_late"])
     await revived.dispose()
   })
 

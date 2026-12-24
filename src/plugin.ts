@@ -18,6 +18,7 @@
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { Model, Plugin, Provider } from "@opencode/plugin/effect"
+import type { SessionRequestOptions } from "@opencode/plugin/effect/session"
 import { Session } from "@opencode/schema/session"
 import { Cause, Effect, Exit, Schema, Stream, type Scope } from "effect"
 import {
@@ -682,25 +683,10 @@ export default Plugin.define({
       // publication inside it stays the bridge's (§3.9): a subagent background
       // notification is enqueued on the bus before the request that carries it is
       // built, and the ids cannot travel in the prompt itself — core strips them — so
-      // the intersection of the pending set with those ids is published as a provider
-      // option the model reads back in `doStream`. With the bridge off nothing is
-      // tracked and no option is written.
-      yield* ctx.session.hook(
-        "context",
-        (event) =>
-          Effect.sync(() => {
-            sessions.observeContext(event.sessionID, event.messages)
-            const ids = event.messages.map((message) => message.id)
-            sessions.requestIds(
-              event.sessionID,
-              ids.filter((id): id is string => id !== undefined),
-            )
-            if (!hostBridge) return
-            const wakes = sessions.wakeIdsFor(event.sessionID, ids)
-            if (wakes.length > 0) event.options[WAKE_CHANNEL] = { notifications: wakes }
-          }),
-        { providerID: PROVIDER_ID },
-      )
+      // the request's message ids and the intersection of the pending set with them
+      // ride the provider option the model reads back in `doStream`. With the bridge
+      // off nothing is tracked and no option is written.
+      yield* ctx.session.hook("context", contextHook(sessions, hostBridge), { providerID: PROVIDER_ID })
       // Every inbox event decides something for a running turn: an enqueue is a steer or a
       // wake, a delivery change can promote a queued message into a steer, and a
       // cancellation withdraws both a steer the turn recorded before Vibe started it and a
@@ -1123,6 +1109,36 @@ export function vetRetry(): (event: { decision: { retry: boolean; delay?: number
   return (event) =>
     Effect.sync(() => {
       event.decision = { retry: false }
+    })
+}
+
+/** The `context` hook event, as far as this plugin reads it and writes its option. */
+export interface ContextEvent {
+  readonly sessionID: string
+  readonly messages: ReadonlyArray<{ readonly id?: string; readonly role?: unknown; readonly content?: unknown }>
+  readonly options: SessionRequestOptions
+}
+
+/**
+ * The `context` hook's work (ARCHITECTURE §3.5, §3.9): records the request's message
+ * ids for the steer guard, and with the host bridge on publishes this request's own
+ * message ids and the wake ids among them as the provider option `doStream` reads
+ * back. The option is written even when no wake is pending, because after a reload
+ * the row that names a pending id is read only inside `turn()`; the message ids let
+ * that turn commit only the ids this request carried.
+ */
+export function contextHook(
+  sessions: Pick<Sessions, "observeContext" | "requestIds" | "wakeIdsFor">,
+  hostBridge: boolean,
+): (event: ContextEvent) => Effect.Effect<void> {
+  return (event) =>
+    Effect.sync(() => {
+      sessions.observeContext(event.sessionID, event.messages)
+      const ids = event.messages.map((message) => message.id).filter((id): id is string => id !== undefined)
+      sessions.requestIds(event.sessionID, ids)
+      if (!hostBridge) return
+      const wakes = sessions.wakeIdsFor(event.sessionID, ids)
+      event.options[WAKE_CHANNEL] = wakes.length > 0 ? { notifications: wakes, messages: ids } : { messages: ids }
     })
 }
 

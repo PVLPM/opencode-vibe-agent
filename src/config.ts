@@ -581,10 +581,12 @@ function callExample(prefix: string, tools: readonly string[]): string {
 }
 
 /**
- * The provider-option key the `context` hook uses to carry the background
- * notification ids of one request to `doStream` (ARCHITECTURE §3.9). Core wraps
- * every non-generation option key under the provider id, so the model reads it
- * back as `providerOptions["vibe-agent"][WAKE_CHANNEL]`.
+ * The provider-option key the `context` hook uses to carry one request's message
+ * ids and its background notification ids to `doStream` (ARCHITECTURE §3.9). Core
+ * wraps every non-generation option key under the provider id, so the model reads
+ * it back as `providerOptions["vibe-agent"][WAKE_CHANNEL]`. The message ids are
+ * the request's own and keep it bound to its turn; `notifications` is absent when
+ * no pending wake id was in the request.
  */
 export const WAKE_CHANNEL = "wakes"
 

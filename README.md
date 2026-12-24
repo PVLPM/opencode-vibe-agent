@@ -1023,9 +1023,11 @@ session the host's history stands for.
   [opencode#67116](https://github.com/anomalyco/opencode/issues/67116).
 - **A background result survives a plugin reload.** A bridged `subagent` notification enqueued between two requests no
   longer disappears when the plugin reloads: its id is stored in the session row beside the committed ones. The reload's
-  first request is sent without it, because the row is read while that request is being built and the wake ids are
-  published before then, so the notification is delivered with the second request. An id leaves the pending set only
-  where an accepted prompt commits it, or where you cancel that message.
+  first request is sent without the row's wake ids, because the wake ids are published while that request is being built
+  and the row is read later; a pending id that request's own message ids carry is committed when the prompt is accepted,
+  and one it does not carry is published as a wake on the later request that carries it. An id leaves the pending set
+  only where an accepted prompt commits it, or where you cancel that message. A notification id the ledger already
+  commits is dropped from a request rather than refusing the whole turn, and only the request's new message runs.
 - **A backgrounded bridged call does not survive one.** Its result would have to be posted back as a wake, and the
   object that owned the park is gone with the reload, so one warning names the call and says its result will not reach
   Vibe ([Tool modes](#tool-modes)).
@@ -1187,7 +1189,7 @@ naming the file. Set `VIBE_AGENT_DEBUG=1` in the OpenCode process environment to
 one line per lifecycle event as well (`child.started`, `session.created|loaded|reused`, `config.selected`,
 `permission.answered`, `turn.fenced`, `turn.orphaned`, `turn.orphan_retry`, `turn.orphan_update`, `session.retired`,
 `tools.received`,
-`tools.advertised`, `tools.skipped`, `tools.no-delegation`, `wake.enqueued`,
+`tools.advertised`, `tools.skipped`, `tools.no-delegation`, `wake.enqueued`, `wake.dropped`,
 `park.injected|background|resolved|refused|abandoned|lost`, ...). The lines carry session ids, tool names, outcomes and reasons, never
 prompt, file or credential content, each payload is capped at 400 characters after the same redaction every message
 crosses, and one activation writes at most 200 of them — then one `debug.suppressed <n>` line says how many it dropped.
