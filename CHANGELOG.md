@@ -9,12 +9,12 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 
 - **A turn with several bridged tool calls no longer fails or drops its follow-up.** When more than one host call
-  shared a turn, each continuation could try to deliver the same pending message - such as dynamically loaded
-  instructions - and the duplicate attempt failed the turn with "this request adds no user message to the conversation".
+  shared a turn, each continuation could try to deliver the same pending message, such as dynamically loaded
+  instructions, and the duplicate attempt failed the turn with "this request adds no user message to the conversation".
   The turn could also finish before the follow-up reply arrived. Only the continuation that still owns the stream
   delivers pending messages, and the turn's finish is held until the follow-up decision is made, so each message is
   delivered once and the reply reaches the stream.
-- **Reopening a Vibe session no longer fails because the tool bridge did not say hello.** Vibe caches MCP tool
+- **Reopening a Vibe session no longer fails because the tool bridge did not say hello (#69).** Vibe caches MCP tool
   descriptors by command line, so a `session/load` or idle reopen after the first open in the same plugin generation
   skipped spawning the bridge and the turn was refused after the hello wait. Each session declaration now carries a
   fresh nonce in its arguments, so Vibe starts the bridge and the session reopens normally, at the cost of one extra
@@ -42,8 +42,8 @@ All notable changes to this project are documented here. The format follows
 - **The tool bridge now gets 10 seconds to say hello, and a cancelled turn or form ends the wait at once (#68).** A
   slow or busy machine could exceed the previous 2-second wait and refuse a turn even though the bridge came up
   moments later; the wait now also stops immediately on cancel, stop, disposal or process exit, and a late hello
-  clears the refusal for the next turn. A turn or elicitation form cancelled before its listener was attached - while
-  an undo was still being applied, for example - is now actually cancelled instead of sent.
+  clears the refusal for the next turn. A turn or elicitation form cancelled before its listener was attached, for example while
+  an undo was still being applied, is now actually cancelled instead of sent.
 - **An already delivered background notification no longer refuses the whole turn (#71).** A request that still carried
   a delivered notification id failed every turn in the session; the id is now dropped from the request, noted once,
   and the rest of the turn runs. After a reload, a pending notification the request carries is committed when Vibe
@@ -58,7 +58,8 @@ All notable changes to this project are documented here. The format follows
 @Johannbr for delivering pending messages on the active continuation (#66); @martinderm for the bridge descriptor
 nonce on reopen (#79); @rorotheworld for host call ids across reloads (#78, #77) and queueing a revert behind a
 settling turn (#81, #80); @d1-myst for recovering a poisoned journal (#74); @Lauri-Nomme for seeding the note when a
-request carries no system message (#73).
+request carries no system message (#73, #72), and for reporting the missing bridge on reopen with a first fix (#69,
+#70); @BerwanGus and @FNXDOOM for reporting the short hello wait (#68) and the refused notification turns (#71).
 
 ## [0.5.1] — 2026-12-18
 
