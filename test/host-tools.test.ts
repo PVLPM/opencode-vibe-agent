@@ -2118,9 +2118,10 @@ ${SYSTEM}`)])
   test("a hello after the grace refuses the turn, notes how late it was, and the next turn runs", async () => {
     // An idle retirement makes the next turn `session/load`; the bridge then says hello 3 s
     // after that answer, past the injected 0.5 s grace, and the next turn reuses the session.
+    // The 6 s idle keeps the child alive past the delayed spawn so the late hello can land.
     const h = harness(
       { mcpSpawnDelayMs: { load: 3_000 }, turns: [[{ text: "one" }], [{ text: "two" }]] },
-      { hostTools: [], toolMode: "opencode", bridgeHelloGraceMs: 500, idleTimeoutMs: 3_000 },
+      { hostTools: [], toolMode: "opencode", bridgeHelloGraceMs: 500, idleTimeoutMs: 6_000 },
     )
     await h.ready()
     const tools = [tool("read")]

@@ -6,7 +6,7 @@
 import { describe, expect, test } from "bun:test"
 import { Schema } from "effect"
 import { running } from "../src/runtime/process.ts"
-import { conversation, harness, MemoryStorage, text, waitFor, type HarnessOptions } from "./lib/harness.ts"
+import { conversation, finish, harness, MemoryStorage, text, waitFor, type HarnessOptions } from "./lib/harness.ts"
 
 type UserItem = string | { readonly id: string; readonly text: string }
 
@@ -406,6 +406,49 @@ describe("native branch", () => {
 
     expect(received(h, "_rewind/to")[0]?.messageId).toBe("u2")
     editedInPlace(h, parts)
+    await h.dispose()
+  })
+
+  test("an abort while the staged rewind is held fences the turn and sends no prompt", async () => {
+    // The abort lands after `turn`'s early aborted check, while the staged revert is awaiting
+    // the history read that follows `_rewind/to`, before `start` registers its listener. The
+    // turn must still be fenced, spawn nothing to prompt, and leave the session's mapping alone.
+    let release!: () => void
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let holding = false
+    let h: ReturnType<typeof harness> | undefined
+    h = harness(
+      { loadLeak: true, turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]] },
+      {
+        history: async () => {
+          if (!holding && h !== undefined && h.entries("recv").some((entry) => entry.method === "_rewind/to")) {
+            holding = true
+            await held
+          }
+          return []
+        },
+      },
+    )
+    await say(h, "session-1", "one")
+    await say(h, "session-1", "one", "two")
+    h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+    const abort = new AbortController()
+    const turn = h.settle({
+      prompt: journal("one", { id: "m2b", text: "two edited" }),
+      sessionID: "session-1",
+      signal: abort.signal,
+    })
+    await waitFor(() => (holding ? true : undefined))
+    const prompts = h.prompts().length
+    abort.abort()
+    release()
+    const result = await turn
+    expect(h.prompts()).toHaveLength(prompts)
+    expect(result.error).toBeUndefined()
+    expect(finish(result.parts)?.finishReason.raw).toBe("cancelled")
+    expect(h.events.some((entry) => entry.event === "session.restarted")).toBe(false)
     await h.dispose()
   })
 

@@ -3592,11 +3592,15 @@ export class Sessions {
       void this.fence(live, "aborted")
     }
     input.signal.addEventListener("abort", onAbort, { once: true })
+    if (input.signal.aborted) onAbort()
     let failure: unknown
     let response: PromptResponse | undefined
     /** The child this turn's prompt went to, so a retirement is visible at settle time. */
     let child: AcpClient | undefined
     try {
+      // An abort already on the signal when `start` began fences before any lineage teardown:
+      // a turn that never starts owes the session no restart.
+      if (live.fenced.value) throw cancelled()
       // A lineage restart begins on a child of its own: the old Vibe session's
       // child is retired before the seeded session opens (§3.4).
       if (plan.restart) await this.restart(entry)
@@ -5425,6 +5429,7 @@ export class Sessions {
     const controller = new AbortController()
     const forward = () => controller.abort()
     signal.addEventListener("abort", forward, { once: true })
+    if (signal.aborted) forward()
     const timer = setTimeout(
       () => controller.abort(),
       this.options.elicitationTimeoutMs ?? DEFAULT_ELICITATION_TIMEOUT_MS,
