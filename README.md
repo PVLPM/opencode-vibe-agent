@@ -187,7 +187,8 @@ replaces each Vibe builtin — and points the catalogue's `<available_skills>` a
 is named inside that block, so a reworded catalogue and an MCP server's own `<server>:<skill>` entry are pointed at it
 too. The block is carried again when it changed, with one sentence saying it replaces the earlier one, and after a
 compaction — Vibe's own included, reported as its compaction checkpoint. The record is memory only, so a plugin
-restart re-sends it once
+restart re-sends it once. In `"opencode"` mode a first request that carries no system message still seeds the block
+holding the note alone; `"vibe"` mode seeds no block for it
 ([ARCHITECTURE §3.2](docs/ARCHITECTURE.md#32-turns), [§4.6](docs/ARCHITECTURE.md#46-host-tool-bridge-on-by-default)).
 A request that passes no `subagent` leaves the session with no delegation tool at all, which is said once as
 `tools.no-delegation`.

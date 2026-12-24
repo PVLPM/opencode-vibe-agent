@@ -204,8 +204,10 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   Vibe's own system prompt, which the plugin leaves as Mistral ships it — it never sets `system_prompt_id`, which
   would switch off the per-model tuning in `model_system_prompts` — and OpenCode's, which ACP cannot append to it (no
   system-append call: [mistralai/mistral-vibe#1703](https://github.com/mistralai/mistral-vibe/issues/1703)) and so
-  travels in the user turn inside `<opencode-system>`. Later prompts carry every user input admitted
-  since the last delivered one, in order (normally one message).
+  travels in the user turn inside `<opencode-system>`. A request carrying no system message still seeds a block
+  holding the note alone in `"opencode"` mode, because that mode denies Vibe's own tools and the note is the only
+  place a session learns how a call reaches a bridged one; `"vibe"` mode renders no block for such a request. Later
+  prompts carry every user input admitted since the last delivered one, in order (normally one message).
   Vibe keeps the history, so the provider-side prefix cache is reused. The forwarded instructions omit the
   `Instructions from: <path>` blocks for the two `AGENTS.md` files Vibe loads itself — the session directory's own, and
   `VIBE_HOME`'s — because OpenCode renders each instruction file into that prompt and Vibe reads the same files itself.
@@ -235,8 +237,11 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   the current block ahead of the user input, opened with `This block replaces the earlier one sent in this session.`
   The tools the note names are sorted, so a host that reorders the tools it offers is not a change, and a date line that
   moves once a day re-sends once a day. A re-send merges every system message the request carries into one block, so
-  one sentence announces it and the note opens it once; the seed renders one block per system message. A turn whose
-  block is unchanged carries none. The block is the plugin's
+  one sentence announces it and the note opens it once; the seed renders one block per system message, or the note
+  alone for a request carrying none in `"opencode"` mode. A note-only block is hashed and counted the same way, so a
+  changed note or a compaction sends it again. It never replaces a block that carried OpenCode's instructions: while
+  such a block is tracked, a request rendering only the note sends none and leaves the tracked hash and count alone. A
+  turn whose block is unchanged carries none. The block is the plugin's
   paragraph and OpenCode's render, never a user message, so no lineage key moves and no seed is needed: the session
   continues (§3.4). A command prompt carries none, because it has to open with its command (below), and a prompt that
   delivers no user message is refused rather than sent as a block alone; both leave the re-send to the next prompt that
@@ -366,7 +371,8 @@ completion delivered twice. A `session/load` replay arrives as one `tool_call` a
 the `/compact` command's own pair — no `_meta`, title `Compacting conversation history...` — carries no checkpoint and
 stays the hook's path. The count is what `vibeCompacted` increments in `entry.compactions`, and the next prompt compares
 it against the count its block was sent at and sends the `<opencode-system>` block again when it moved (§3.2), as it
-does after the two compactions the plugin performs itself.
+does after the two compactions the plugin performs itself; that includes a note-only block (a `"opencode"`-mode seed
+for a request with no system message, or any seed whose system message rendered nothing).
 
 A runtime that sends no compaction checkpoint gives no notice of its own compaction, so the block is not re-sent after
 one and the session keeps instructions the compaction may have dropped. That is the only remaining compaction limit.
@@ -1051,9 +1057,11 @@ namespace: "opencode", codemode: true }`, `tool/plugin/opencode.ts:234-238`), so
 and a guessed id earns the host's own `Model "<provider>/<id>" is not available.` (`tool/plugin/subagent.ts:88`).
 `"opencode"` mode names that call as `tools.mcp_opencode_host.execute(...)` inside a `run_typescript` program, the only
 `execute` the session has.
-Every session's first prompt opens its `<opencode-system>` block with the plugin's own note, bridge on or off, and the
-note opens with where the model runs: Mistral Vibe inside OpenCode, where the user reads the replies and answers the
-approval asks, and where titles, compaction and slash commands are OpenCode's. Vibe's terminal shortcuts do not apply
+Every session's first prompt with a system message opens its `<opencode-system>` block with the plugin's own note,
+bridge on or off, and a `"opencode"`-mode request carrying none still seeds a block holding the note alone; `"vibe"`
+mode seeds no block for that request. The note opens with where the model runs: Mistral Vibe inside OpenCode, where
+the user reads the replies and answers the approval asks, and where titles, compaction and slash commands are
+OpenCode's. Vibe's terminal shortcuts do not apply
 and its four commands reach it only as the user's `/vibe-<name>` commands (`VIBE_COMMANDS`), so the note never tells
 the model to run one. Live, a session that had never been told answered "/usage isn't a command this session
 supports". The note is the plugin's paragraph ahead of whatever OpenCode forwarded, never a user block, so the lineage
@@ -1062,7 +1070,8 @@ stripped to nothing because Vibe already holds every file it named, still render
 where 0.1.1 rendered the empty one with an empty body. It costs under a hundred words once per Vibe session, about
 half that with no bridge, against the system prompt the seed already carries. A later prompt carries that block again
 when it changed or a compaction may have emptied Vibe's context, and says in one sentence that it replaces the earlier
-one (§3.2, §3.3).
+one (§3.2, §3.3); a note-only block (a system-less `"opencode"` seed, or any seed whose system message rendered
+nothing) is tracked the same way, except that it never replaces a block carrying OpenCode's instructions.
 With the bridge on, the note then says that the tools and skills the block names are OpenCode's, reached through these
 `mcp_opencode_host` tools, and names the bundled skill when this activation registered it: the block is where the
 model first reads a skill id, so a note that arrives only in a tool description arrives after the model has already
