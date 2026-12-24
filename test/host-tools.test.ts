@@ -2063,7 +2063,12 @@ ${SYSTEM}`)])
     // Vibe whose MCP client cannot start leaves behind.
     const h = harness(
       { turns: [] },
-      { hostTools: [], toolMode: "opencode", bridgeScript: join(tmpdir(), "vibe-agent-no-bridge.mjs") },
+      {
+        hostTools: [],
+        toolMode: "opencode",
+        bridgeScript: join(tmpdir(), "vibe-agent-no-bridge.mjs"),
+        bridgeHelloGraceMs: 100,
+      },
     )
     const result = await h.settle({ prompt: userPrompt("one") })
     // SAFETY: the harness hands back the error the turn threw, so its own message is this one.
@@ -2082,7 +2087,7 @@ ${SYSTEM}`)])
     copyFileSync(BRIDGE_SCRIPT, script)
     const h = harness(
       { turns: [[{ text: "one" }]] },
-      { hostTools: [], toolMode: "opencode", bridgeScript: script, idleTimeoutMs: 100 },
+      { hostTools: [], toolMode: "opencode", bridgeScript: script, idleTimeoutMs: 100, bridgeHelloGraceMs: 1_000 },
     )
     await h.ready()
     const tools = [tool("read")]
@@ -2097,6 +2102,49 @@ ${SYSTEM}`)])
     expect((next.error as Error).message).toContain("the bridge did not say hello after `session/new`")
     await h.dispose()
   })
+
+  test("a hello after the old two-second bound, inside the grace, runs the first turn", async () => {
+    // Vibe can answer `session/new` before its background discovery spawns the bridge. A 2.2 s
+    // spawn is past the old 2 s bound; the injected 4 s grace admits it without a ten-second wait.
+    const h = harness(
+      { mcpSpawnDelayMs: 2_200, turns: [[{ text: "slow" }]] },
+      { hostTools: [], toolMode: "opencode", bridgeHelloGraceMs: 4_000 },
+    )
+    await h.ready()
+    const result = await h.settle({ prompt: userPrompt("one") })
+    expect(result.error).toBeUndefined()
+    expect(text(result.parts)).toBe("slow")
+    expect(h.events.some((entry) => entry.event === "bridge.hello-late")).toBe(false)
+    await h.dispose()
+  }, 20_000)
+
+  test("a hello after the grace refuses the turn, notes how late it was, and the next turn runs", async () => {
+    // An idle retirement makes the next turn `session/load`; the bridge then says hello 2 s
+    // after that answer, past the injected 1.2 s grace, and the next turn reuses the session.
+    const h = harness(
+      { mcpSpawnDelayMs: { load: 2_000 }, turns: [[{ text: "one" }], [{ text: "two" }]] },
+      { hostTools: [], toolMode: "opencode", bridgeHelloGraceMs: 1_200, idleTimeoutMs: 3_000 },
+    )
+    await h.ready()
+    const tools = [tool("read")]
+    const first = await h.settle({ prompt: systemPrompt(SYSTEM, "one"), tools })
+    expect(first.error).toBeUndefined()
+    expect(text(first.parts)).toBe("one")
+    await waitFor(() => (running() === 0 ? true : undefined), 10_000)
+    const refused = await h.settle({ prompt: conversation("one", "two"), tools })
+    // SAFETY: the harness hands back the error the turn threw, so its own message is this one.
+    expect((refused.error as Error).message).toContain("the bridge did not say hello after `session/new`")
+    const late = await waitFor(
+      () => h.events.find((entry) => entry.event === "bridge.hello-late" && entry.data?.sessionID === "session-1"),
+      10_000,
+    )
+    expect(Number(late.data?.lateMs)).toBeGreaterThan(0)
+    const next = await h.settle({ prompt: conversation("one", "two"), tools })
+    expect(next.error).toBeUndefined()
+    expect(text(next.parts)).toBe("two")
+    expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+    await h.dispose()
+  }, 30_000)
 })
 
 // A native Vibe call in `"opencode"` mode is either the model's mistake or a configuration

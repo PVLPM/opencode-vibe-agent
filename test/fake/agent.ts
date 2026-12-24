@@ -27,6 +27,9 @@
 //                                     // `"hang"` child only ends by being killed, which
 //                                     // is what an unprovable teardown needs
 //     "stallInitializeMs": 50,        // delay the handshake (fence during startup)
+//     "mcpSpawnDelayMs": 50,         // spawn declared MCP servers this long after the
+//                                     // session/new or session/load reply (a number for
+//                                     // both, or { new, load })
 //     "modeSelectsModel": "m2",       // a mode write also selects this model
 //     "inheritForeign": { "model": "m2", "thinking": "high" },
 //                                     // what another process saved in the shared
@@ -275,6 +278,12 @@ function mcpSpawnAll(servers: unknown): void {
       }
     })()
   }
+}
+
+/** How long after the reply this session open delays spawning its declared MCP servers. */
+function mcpSpawnDelay(method: "new" | "load"): number | undefined {
+  const delay = script.mcpSpawnDelayMs
+  return typeof delay === "number" ? delay : delay?.[method]
 }
 
 /** The one MCP server to call, by name or the only one spawned. */
@@ -533,6 +542,13 @@ interface Script {
    */
   readonly loadLeak?: boolean
   readonly stallInitializeMs?: number
+  /**
+   * Delay spawning the MCP servers a `session/new` or `session/load` declares until this
+   * many ms after that reply, as Vibe's background discovery can run after the session
+   * opens. A number applies to both; an object names them separately (`new`, `load`).
+   * A server the session already carries in `mcps` is never spawned a second time.
+   */
+  readonly mcpSpawnDelayMs?: number | { readonly new?: number; readonly load?: number }
   /**
    * `_meta.workspace_trust.status` on `session/new`, and on `session/load` unless that
    * names its own: what Vibe says about the session directory's trust, which decides
@@ -1359,12 +1375,16 @@ async function handle(line: string): Promise<void> {
       const sessionId = nextSessionId()
       loads.set(sessionId, 1)
       log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId, model: currentModel })
-      // Vibe spawns every declared MCP server when the session opens.
-      mcpSpawnAll(params.mcpServers)
+      // Vibe spawns every declared MCP server when the session opens, or its background
+      // discovery can do so after `session/new` has answered.
+      const mcpServers = params.mcpServers
+      const mcpDelay = mcpSpawnDelay("new")
+      if (mcpDelay === undefined) mcpSpawnAll(mcpServers)
       // A new session starts on Vibe's own default mode, not on this provider's.
       currentMode = "accept-edits"
       update({ sessionUpdate: "usage_update", used: 0, size: 200_000, _meta: { promptTokens: 0, completionTokens: 0 } }, sessionId)
       send({ id, result: { sessionId, configOptions: configOptions(), ...trustMeta(script.trust) } })
+      if (mcpDelay !== undefined) setTimeout(() => mcpSpawnAll(mcpServers), mcpDelay)
       return
     }
     case "session/load": {
@@ -1383,13 +1403,16 @@ async function handle(line: string): Promise<void> {
           refused: 0,
         }
       }
-      mcpSpawnAll(params.mcpServers)
+      const mcpServers = params.mcpServers
+      const mcpDelay = mcpSpawnDelay("load")
+      if (mcpDelay === undefined) mcpSpawnAll(mcpServers)
       if (script.load?.error) {
         // `errorOnce` is durable: the state directory remembers the attempt, so a
         // replacement child starts with the retry rather than the same failure.
         const attempt = counter(`load-attempt-${sessionId.replaceAll(/[^A-Za-z0-9_-]/g, "_")}`)
         if (script.load.errorOnce !== true || attempt === 0) {
           send({ id, error: { code: -32000, message: script.load.error } })
+          if (mcpDelay !== undefined) setTimeout(() => mcpSpawnAll(mcpServers), mcpDelay)
           return
         }
       }
@@ -1426,6 +1449,7 @@ async function handle(line: string): Promise<void> {
         }
       }
       send({ id, result: { configOptions: configOptions(), ...trustMeta(script.load?.trust ?? script.trust) } })
+      if (mcpDelay !== undefined) setTimeout(() => mcpSpawnAll(mcpServers), mcpDelay)
       if (script.load?.usageAfterReply === true && script.load?.omitCounters !== true) usage()
       return
     }

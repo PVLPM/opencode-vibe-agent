@@ -215,6 +215,11 @@ export interface HarnessOptions {
   readonly bridgeScript?: string
   /** A fixed endpoint name, so a test can occupy the path first. Absent means random. */
   readonly bridgeName?: string
+  /**
+   * How long `"opencode"` mode waits for the bridge hello (ARCHITECTURE §4.6): a short value
+   * keeps the cases that never hear one fast instead of paying the default ten seconds.
+   */
+  readonly bridgeHelloGraceMs?: number
   /** The host's pending-permission surface, for the unattended-ask path. */
   readonly permissionWatch?: PermissionWatch
   /** The host's synthetic inbox surface, for the hybrid park's late results (§4.6). */
@@ -392,6 +397,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     ...(options.permissionWatch === undefined ? undefined : { permissionWatch: options.permissionWatch }),
     ...(options.synthetic === undefined ? undefined : { synthetic: options.synthetic }),
     ...(options.backgroundAfterMs === undefined ? undefined : { backgroundAfterMs: options.backgroundAfterMs }),
+    ...(options.bridgeHelloGraceMs === undefined ? undefined : { bridgeHelloGraceMs: options.bridgeHelloGraceMs }),
     ...(options.forms === undefined ? undefined : { forms: formSourceOf(options.forms) }),
     ...(options.elicitationTimeoutMs === undefined ? undefined : { elicitationTimeoutMs: options.elicitationTimeoutMs }),
     ...(options.allowPayg === undefined ? undefined : { allowPayg: options.allowPayg }),

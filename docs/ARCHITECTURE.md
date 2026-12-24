@@ -1111,9 +1111,12 @@ native call is a violation this section states below.
 Without a bridge that mode has no tools at all, so `Sessions.run` refuses the turn before a child is spawned
 (`bridgeRefusal`): the sentence names the cause — `the "hostTools" option turns the bridge off`, or no JavaScript
 runtime found to run the script — and the way back, `"toolMode": "vibe"`. A bridge that never says hello after
-`session/new` is the third cause, and its check is bounded at `BRIDGE_HELLO_GRACE_MS` (2 000 ms, the bridge's own
-`HOLD_MS` on the same pipe) and paid once per session: the hello is not ordered against that answer, so the check cannot
-sit in `open`, and a session that missed it has no `mcp_opencode_host.*` tool to call (§3.11 says the refusal once).
+`session/new` is the third cause, and its check is bounded at `BRIDGE_HELLO_GRACE_MS` (10 000 ms) and paid once per
+session: Vibe can answer `session/new` before its background MCP discovery has spawned the bridge, so the hello is
+not ordered against that answer and the check cannot sit in `open`. A hello that arrives after the grace still
+clears the refusal for the next turn and is recorded once as `bridge.hello-late` with how late it arrived; a
+session whose bridge never says hello has no `mcp_opencode_host.*` tool to call, and its later turns are refused
+until the child is replaced (§3.11 says the refusal once).
 
 With the bridge on, each session's `session/new`/`session/load` declares one private stdio MCP server
 (`opencode-host`): a small bridge script spawned *by Vibe* that parks each call over a per-generation pipe to the

@@ -352,6 +352,11 @@ export interface SessionOptions {
    */
   readonly backgroundAfterMs?: number
   /**
+   * How long `"opencode"` mode waits for the bridge's hello once a session opens (§4.6);
+   * absent uses `BRIDGE_HELLO_GRACE_MS`. A test seam in the same way as `cancelSettleMs`.
+   */
+  readonly bridgeHelloGraceMs?: number
+  /**
    * The host's `ctx.session.synthetic`: the one channel a backgrounded call's result reaches
    * Vibe through, as an inbox item that wakes the session (§3.9, §4.6).
    */
@@ -391,14 +396,14 @@ const BACKGROUND_AFTER_MS = 45_000
 const REJECTED = "rejected by the user"
 
 /**
- * How long `"opencode"` mode waits for the bridge's hello once a session is open (§4.6). The
- * hello is not ordered against `session/new`'s answer: the spike's runs show it before that
- * answer in every run but one, and after it in that one, so the check cannot sit in `open`.
- * Two seconds is the bridge's own budget on the same pipe — `HOLD_MS` in `src/bridge.mjs` holds
- * `tools/list` that long for the plugin's list — so a hello this pipe has not carried by then is
- * one it will not carry.
+ * How long `"opencode"` mode waits for the bridge's hello once a session is open (§4.6).
+ * The hello is not ordered against `session/new`'s answer: Vibe can answer that request
+ * before its background MCP discovery spawns the bridge, so the wait covers the loaded
+ * host's process spawn and pipe connect. The bridge's own `HOLD_MS` in `src/bridge.mjs`
+ * bounds only `tools/list`, never when the hello is sent. A hello that arrives after the
+ * grace clears the refusal and is noted as `bridge.hello-late`.
  */
-const BRIDGE_HELLO_GRACE_MS = 2_000
+const BRIDGE_HELLO_GRACE_MS = 10_000
 
 /**
  * How long a `/compact` that already answered waits for the completed update carrying its
@@ -1671,8 +1676,11 @@ export class Sessions {
   private readonly hellos = new Set<string>()
   /** The one turn of a session waiting on that hello, so it stops waiting when it arrives. */
   private readonly helloWaiters = new Map<string, () => void>()
-  /** Sessions whose bridge missed the grace, so a dead one does not pay it on every turn. */
-  private readonly unheard = new Set<string>()
+  /**
+   * Sessions whose bridge missed the grace, mapped to when that grace was due, so a dead one
+   * does not pay it on every turn and a late hello can say how late it arrived.
+   */
+  private readonly unheard = new Map<string, number>()
   /** Parked bridged calls, keyed `sessionID|rpcId`. */
   private readonly parks = new Map<string, Park>()
   private parkSeq = 0
@@ -4435,26 +4443,30 @@ export class Sessions {
   /**
    * `"opencode"` mode's one fence over the bridge (§4.6): every tool the model has is an
    * `mcp_opencode_host.*` tool, so a bridge that never said hello leaves the session with none.
-   * The wait is bounded and paid once per session — a hello is a local pipe connect, and the
-   * spike's runs show it around `session/new`'s answer rather than ordered against it.
+   * The wait is bounded at the grace and paid once per session — Vibe can answer before its
+   * background MCP discovery spawns the bridge, so the hello is not ordered against that answer
+   * — and a session that missed it refuses later turns until a late hello clears that or its
+   * child is replaced.
    */
   private async requireBridge(entry: Entry): Promise<void> {
     if (this.mode !== "opencode" || this.hellos.has(entry.sessionID)) return
     if (this.unheard.has(entry.sessionID)) {
       throw this.refuseBridge("the bridge did not say hello after `session/new`")
     }
+    const grace = this.options.bridgeHelloGraceMs ?? BRIDGE_HELLO_GRACE_MS
+    const deadline = Date.now() + grace
     await new Promise<void>((resolve) => {
       const waiter = () => {
         clearTimeout(timer)
         if (this.helloWaiters.get(entry.sessionID) === waiter) this.helloWaiters.delete(entry.sessionID)
         resolve()
       }
-      const timer = setTimeout(waiter, BRIDGE_HELLO_GRACE_MS)
+      const timer = setTimeout(waiter, grace)
       timer.unref?.()
       this.helloWaiters.set(entry.sessionID, waiter)
     })
     if (this.hellos.has(entry.sessionID)) return
-    this.unheard.add(entry.sessionID)
+    this.unheard.set(entry.sessionID, deadline)
     throw this.refuseBridge("the bridge did not say hello after `session/new`")
   }
 
@@ -5181,6 +5193,8 @@ export class Sessions {
     transport.tools(tools)
     // `"opencode"` mode's fence reads this (§4.6): until a hello, the session has no tools.
     this.hellos.add(sessionID)
+    const due = this.unheard.get(sessionID)
+    if (due !== undefined) this.note("bridge.hello-late", { sessionID, lateMs: Math.max(0, Date.now() - due) })
     this.unheard.delete(sessionID)
     this.helloWaiters.get(sessionID)?.()
   }
