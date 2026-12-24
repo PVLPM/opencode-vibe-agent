@@ -3980,6 +3980,27 @@ describe("reconciling a stranded marker", () => {
     expect(h.prompts()).toHaveLength(1)
     await h.dispose()
   })
+
+  test("a poisoned journal on a row whose last request is unproven keeps the refusal and opens no new session", async () => {
+    const storage = new MemoryStorage()
+    stranded(storage, 1, 2, 1)
+    const h = harness(
+      {
+        load: { error: "settings.tools.subagents cannot be reconfigured after session creation" },
+        turns: [[{ text: "never" }]],
+      },
+      { storage },
+    )
+    const result = await h.settle({ prompt: conversation("one", "two", "three") })
+    const message = String((result.error as Error).message)
+    expect(message).toContain("could not be reopened")
+    expect(message).toContain("cannot be reconfigured")
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(0)
+    expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+    expect(h.prompts()).toEqual([])
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ inflight: { count: 2 } })
+    await h.dispose()
+  })
 })
 
 describe("generation routing", () => {

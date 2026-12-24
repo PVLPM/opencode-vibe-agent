@@ -46,6 +46,7 @@ import { settles, stopAll, type SpawnSeam, type Teardown } from "../runtime/proc
 import {
   AcpClient,
   levelId,
+  rawFailureMessage,
   type ConfigOption,
   type PermissionAnswer,
   type PermissionRequest,
@@ -1419,8 +1420,16 @@ export class Refused extends Error {
   }
 }
 
-/** A `session/load` refusal from a journal Vibe can never replay (§3.1). */
-class PoisonedJournal extends Refused {}
+/** A `session/load` refusal: Vibe's sanitised reason, and whether its journal can never replay (§3.1). */
+class ReopenRefused extends Refused {
+  readonly reason: string
+  readonly poisoned: boolean
+  constructor(message: string, reason: string, poisoned: boolean) {
+    super(message)
+    this.reason = reason
+    this.poisoned = poisoned
+  }
+}
 
 /** The one refusal of a turn the fence already stopped. */
 function cancelled(): Refused {
@@ -3612,10 +3621,11 @@ export class Sessions {
         // refusal, because a seeded copy would run messages the reopened session may
         // already hold.
         const reopening = entry.vibeSessionId
-        const poison = error instanceof PoisonedJournal
+        const reopen = error instanceof ReopenRefused ? error : undefined
+        const poison = reopen?.poisoned === true
         const ours = reopening !== undefined && entry.unverified === undefined && (entry.idleRetired === true || poison)
         if (!ours || live.fenced.value) throw error
-        const reason = sanitize(error, 300)
+        const reason = reopen?.reason ?? sanitize(error, 300)
         this.note("session.reopen.failed", { sessionID: entry.sessionID, reason })
         this.options.notify?.("warning", replacedNotice(reopening, reason, poison ? "poison" : "idle"))
         await this.restart(entry, "reopen")
@@ -6861,23 +6871,26 @@ function after(ms: number): Promise<void> {
 }
 
 /** A `session/load` failure, named as what the user has to do about it (§3.1). */
-function loadFailure(sessionId: string, error: unknown): Refused {
-  // The full message decides a poisoned journal: the 400-character excerpt below can cut
-  // the rejection off after a long prefix (§3.1).
-  const whole = sanitize(error, 1_200)
+function loadFailure(sessionId: string, error: unknown): ReopenRefused {
   const text = sanitize(error, 400)
-  if (/busy|lease|in use|locked|already open/i.test(text)) {
-    return new Refused(
-      `vibe-agent: the Vibe session ${sessionId} is owned by another live process (${text}). Close the other ` +
-        "Vibe client using this account and session, then retry; a session has one owner at a time.",
-    )
-  }
   const message =
     `vibe-agent: the saved Vibe session ${sessionId} could not be reopened (${text}). Its log may have been ` +
     "removed or its Vibe home changed. Start a new OpenCode session to begin a fresh Vibe session."
-  return whole.includes("cannot be reconfigured after session creation")
-    ? new PoisonedJournal(message)
-    : new Refused(message)
+  // Vibe's raw message decides poison, before truncation and ahead of the busy regex: the
+  // rejection can sit behind a long prefix, and that prefix can match `/locked/` ("blocked").
+  const raw = rawFailureMessage(error)
+  if (raw !== undefined && raw.includes("cannot be reconfigured after session creation")) {
+    return new ReopenRefused(message, text, true)
+  }
+  if (/busy|lease|in use|locked|already open/i.test(text)) {
+    return new ReopenRefused(
+      `vibe-agent: the Vibe session ${sessionId} is owned by another live process (${text}). Close the other ` +
+        "Vibe client using this account and session, then retry; a session has one owner at a time.",
+      text,
+      false,
+    )
+  }
+  return new ReopenRefused(message, text, false)
 }
 
 /**
