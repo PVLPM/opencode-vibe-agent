@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **The `env` setting in `vibe-agent.json` passes environment variables to `vibe-acp` (#75).** A desktop app or a
+  background service may not inherit the variables your shell sets, such as `VIBE_TOKEN_STORE`, which can end in a
+  "Sign in to Mistral" error. The setting is read from that file only, never from a project's `opencode.json`. Thanks to
+  @d1-myst, and to @GDWhisper, whose dsh-ntr has the design it follows.
+
 ### Fixed
 
 - **A second OpenCode process no longer reverts a session (#76).** With the desktop app and the background service on

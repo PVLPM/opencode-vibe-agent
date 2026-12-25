@@ -323,6 +323,17 @@ describe("delivery accounting", () => {
     await waitFor(() => (notes() >= TEARDOWN.length || observed() ? true : undefined))
   }
 
+  /**
+   * Asserts a recorded steer has fired nothing, the recovery's own cancel being the only one
+   * on the wire, then releases the resend's held first update and waits for the steer.
+   */
+  async function firesOnResend(h: Harness, steered: () => number): Promise<void> {
+    expect(steered()).toBe(0)
+    expect(h.entries("cancel")).toHaveLength(1)
+    h.open("resend-may-stream")
+    await waitFor(() => (steered() === 1 ? true : undefined), 3_000)
+  }
+
   // The shape a live re-check reproduced twice: the child is killed after Vibe journalled
   // the prompt, `session/load` reopens the session, and Vibe still reports the crash's own
   // turn as running. `session/cancel` is a notification, so the teardown it starts
@@ -563,14 +574,8 @@ describe("delivery accounting", () => {
     // A build that fired early may never resend, so that ends the wait too.
     await waitFor(() => h.entries("turn-pending")[0] ?? (steered() > 0 ? true : undefined))
     // The resend is admitted and has sent nothing: there is still no turn the steer may end.
-    expect(steered()).toBe(0)
-    // The recovery's own cancel is the only one on the wire.
-    expect(h.entries("cancel")).toHaveLength(1)
-
-    // The resend's first update is the evidence that Vibe is running a turn this side can
-    // end, and the steer lands there.
-    h.open("resend-may-stream")
-    await waitFor(() => (steered() === 1 ? true : undefined), 3_000)
+    // Its first update is the evidence that Vibe is running one, and the steer lands there.
+    await firesOnResend(h, steered)
     // The steer is noted before its cancel reaches the fake's log, so the second cancel is
     // waited for rather than read in the same instant.
     await waitFor(() => (h.entries("cancel").length === 2 ? true : undefined), 3_000)
@@ -621,14 +626,9 @@ describe("delivery accounting", () => {
     })
 
     // Nothing Vibe is running can be ended here, so the steer is recorded: no cancel beside the
-    // one the recovery issued, and no turn left closing while it runs.
-    expect(steered()).toBe(0)
-    expect(h.entries("cancel")).toHaveLength(1)
-
-    // The attempt Vibe admits streams its own update first, and that — not the teardown — is
-    // what makes the recorded steer fire.
-    h.open("resend-may-stream")
-    await waitFor(() => (steered() === 1 ? true : undefined), 3_000)
+    // one the recovery issued, and no turn left closing while it runs. The attempt Vibe admits
+    // streams its own update first, and that — not the teardown — makes the steer fire.
+    await firesOnResend(h, steered)
     const result = await second
     expect(result.error).toBeUndefined()
     expect(steered()).toBe(1)
