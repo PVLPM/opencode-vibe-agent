@@ -34,6 +34,11 @@ All notable changes to this project are documented here. The format follows
   running turn also held up branch events for every other session. The latest revert is now queued behind the active
   work and applied before the next prompt is planned, and only an idle session's revert is awaited. A turn with a
   parked bridged call keeps the fallback restart.
+- **Undoing a message no longer makes Vibe forget OpenCode's instructions.** A native undo removed the Vibe journal
+  entry that carried the `<opencode-system>` block while the plugin still tracked the block as delivered, so the next
+  prompt sent none and Vibe ran without OpenCode's instructions or the note on how to reach its tools. A successful
+  undo now forgets the tracked block, so the next prompt that can carry it sends it again; a lineage restart forgets
+  it as well.
 - **A request with no system message still learns how to reach OpenCode's tools in `"opencode"` mode (#72).** That
   block is the only place a session is told to call tools through `run_typescript`, so a bare request ran with no tool
   instructions. Such a request now seeds a block holding the plugin's note alone, while `"vibe"` mode renders as
