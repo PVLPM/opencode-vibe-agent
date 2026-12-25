@@ -1760,6 +1760,11 @@ export class Sessions {
    */
   private readonly pendingWakes = new Map<string, Set<string>>()
   /**
+   * Pending ids whose messages a compaction summarised (§3.9). They stay pending, and
+   * publishable, and no longer keep an idle child.
+   */
+  private readonly summarised = new Set<string>()
+  /**
    * The message ids of the request the host is building, per OpenCode session (§3.5).
    * The `context` hook writes it before the turn exists, and a steer whose inbox id is
    * in it is that turn's own message, never a reason to cancel.
@@ -2372,7 +2377,15 @@ export class Sessions {
    * as it always did. Counts and a hash are what gets kept; the swallowed messages live in
    * memory until the turn that delivers them.
    */
-  observeCompaction(sessionID: string, users: ReadonlyArray<RequestContent>): void {
+  observeCompaction(sessionID: string, users: ReadonlyArray<RequestContent>, ids: ReadonlyArray<unknown> = []): void {
+    // A notification in the history being summarised reaches later requests as the checkpoint's
+    // text, without its id, so nothing would ever clear it. It is not dropped: the host may
+    // not apply this summary, and a later request can then still carry it (§3.9).
+    const folded = this.wakeIdsFor(sessionID, ids)
+    if (folded.length > 0) {
+      for (const id of folded) this.summarised.add(id)
+      this.clockOn(sessionID)
+    }
     const entry = this.entries.get(sessionID)
     if (entry === undefined) return
     if (entry.vibeSessionId === undefined || entry.seen === undefined) {
@@ -2891,6 +2904,7 @@ export class Sessions {
     this.stagedReverts.clear()
     this.consumedReverts.clear()
     this.rewindTargets.clear()
+    this.summarised.clear()
     this.titles.clear()
     this.claimed.clear()
     this.adopted.clear()
@@ -6825,8 +6839,7 @@ export class Sessions {
     for (const pending of this.elicitations.values()) {
       if (pending.sessionID === entry.sessionID) return false
     }
-    const wakes = this.pendingWakes.get(entry.sessionID)
-    return wakes === undefined || wakes.size === 0
+    return [...(this.pendingWakes.get(entry.sessionID) ?? [])].every((id) => this.summarised.has(id))
   }
 
   /**

@@ -16,8 +16,10 @@
 // below, because each is a reason the child must be kept.
 
 import { describe, expect, test } from "bun:test"
+import { Effect } from "effect"
 
 import type { FormBridge } from "../src/acp/forms.ts"
+import { compactionAnswer } from "../src/plugin.ts"
 import { running } from "../src/runtime/process.ts"
 import {
   conversation,
@@ -43,6 +45,15 @@ const WAIT = 10_000
 /** Children this activation started, from the fake's own log. */
 function started(h: Harness): number {
   return h.entries("start").length
+}
+
+/** Announces a background result waiting for the session's next request. */
+function enqueueResult(h: Harness): void {
+  h.sessions.inboxEvent("session.inbox.enqueued", {
+    sessionID: SESSION,
+    inboxID: "in_1",
+    item: { type: "synthetic", payload: { metadata: { source: "subagent", childID: "ses_child" } } },
+  })
 }
 
 /** Whether this activation retired a child for being idle. */
@@ -221,11 +232,7 @@ describe("a session with nothing to do", () => {
     const h = harness({ turns: [[{ text: "one" }]] }, { hostTools: ["subagent"], idleTimeoutMs: 200 })
     await h.settle({ prompt: userPrompt("one") })
     // A background result waiting for the next request: this session has work coming.
-    h.sessions.inboxEvent("session.inbox.enqueued", {
-      sessionID: SESSION,
-      inboxID: "in_1",
-      item: { type: "synthetic", payload: { metadata: { source: "subagent", childID: "ses_child" } } },
-    })
+    enqueueResult(h)
 
     await survivesPause(h)
 
@@ -233,6 +240,30 @@ describe("a session with nothing to do", () => {
     h.sessions.inboxEvent("session.inbox.cancelled", { sessionID: SESSION, inboxID: "in_1" })
     expect(await waitFor(() => (running() === 0 ? true : undefined), WAIT)).toBe(true)
     expect(retired(h)).toBe(true)
+    await h.dispose()
+  })
+
+  test("retires a child whose pending notification a compaction summarised, and keeps the notification", async () => {
+    const h = harness(
+      { turns: [[{ text: "one" }]], compact: { summary: "Vibe remembered one." } },
+      { hostTools: ["subagent"], idleTimeoutMs: 200 },
+    )
+    await h.settle({ prompt: userPrompt("one") })
+    enqueueResult(h)
+
+    // The host compacts with the notification in the history it summarizes, so its id is gone
+    // from the requests that follow.
+    await Effect.runPromise(
+      compactionAnswer(h.sessions)({
+        sessionID: SESSION,
+        messages: [{ id: "in_1", role: "user", content: [{ type: "text", text: "the result" }] }],
+      }),
+    )
+
+    expect(await waitFor(() => (running() === 0 ? true : undefined), WAIT)).toBe(true)
+    expect(retired(h)).toBe(true)
+    // The host may not have applied that summary, so a request can still carry it.
+    expect(h.sessions.wakeIdsFor(SESSION, ["in_1"])).toEqual(["in_1"])
     await h.dispose()
   })
 

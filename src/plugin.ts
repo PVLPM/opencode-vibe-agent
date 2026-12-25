@@ -1148,13 +1148,13 @@ export function contextHook(
  */
 export interface CompactionEvent {
   readonly sessionID: string
-  readonly messages: ReadonlyArray<{ readonly role?: unknown; readonly content?: RequestContent }>
+  readonly messages: ReadonlyArray<{ readonly id?: unknown; readonly role?: unknown; readonly content?: RequestContent }>
   result?: { readonly summary: string }
 }
 
 /** What the hook needs from the registry: the checkpoint it covers and Vibe's own compaction. */
 export interface CompactionSessions {
-  observeCompaction(sessionID: string, users: ReadonlyArray<RequestContent>): void
+  observeCompaction(sessionID: string, users: ReadonlyArray<RequestContent>, ids: ReadonlyArray<unknown>): void
   /**
    * Runs Vibe's `/compact` in the session this checkpoint describes (§3.3). It answers
    * with the summary the runtime returned, or the reason no summary may be used.
@@ -1192,7 +1192,8 @@ export function compactionAnswer(
         if (message.role !== "user" || message.content === undefined) continue
         users.push(message.content)
       }
-      sessions.observeCompaction(event.sessionID, users)
+      const ids = event.messages.map((message) => message.id)
+      sessions.observeCompaction(event.sessionID, users, ids)
       try {
         const attempt = await sessions.compact(event.sessionID, event.messages, signal)
         // An interrupted hook answers with the deterministic summary: the compaction it

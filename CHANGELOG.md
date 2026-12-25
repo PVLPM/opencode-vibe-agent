@@ -26,6 +26,9 @@ All notable changes to this project are documented here. The format follows
 - **A background result carried by a cancelled turn is recorded as delivered (#91).** When Vibe's replay proved the
   prompt had arrived, its notification stayed pending, so it could be offered again and kept the session's `vibe-acp`
   process from being retired.
+- **A background result lost to a compaction no longer keeps an idle `vibe-acp` process running (#90).** It stays
+  pending, so a request that still carries it delivers it. This needs the compaction to be run with a `vibe-agent`
+  model.
 
 ## [0.5.2] — 2026-12-25
 

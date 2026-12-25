@@ -78,7 +78,7 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
 
   A child whose session has nothing to do is retired the same way: when no turn is running or queued for it, no bridged
   host-tool call is parked (§4.6), no question is open (§4.7) and no background notification is waiting for its next
-  request (§3.9) for longer than `idleTimeout` minutes — five when the setting is absent, `0` or `false` for never
+  request (§3.9; one whose message a compaction summarized is not) for longer than `idleTimeout` minutes — five when the setting is absent, `0` or `false` for never
   (§3.12) — the tree is ended through the teardown every other end uses (§3.5), and the entry keeps its Vibe session id
   and its delivered counts. The next turn spawns a child, or adopts the spare, and reopens that session with
   `session/load`; a retirement therefore costs one cold start and nothing else, because the lineage, the journal and the
@@ -777,7 +777,10 @@ content. The pending set travels in the session row beside the committed ids —
 notification enqueued between two requests survives a reload and is delivered afterwards; it leaves the set only where
 an accepted prompt commits it (`commitWakes`), where a proven §3.1 recovery does (`confirm`), or where the host cancels
 that message (`session.inbox.cancelled`, so a withdrawn background result is never published), never at admission,
-because an id deleted before Vibe accepted the prompt could never be delivered again. A row written by an older plugin
+because an id deleted before Vibe accepted the prompt could never be delivered again. A pending id among the messages
+the `compaction` hook is asked to summarize also stays in the set: the checkpoint carries its message as text, so no
+later request is expected to name it, but the host may not apply that summary. From then on it no longer keeps an idle
+child (§3.1). That mark is memory only, and a compaction answered by another provider's model never reaches this hook. A row written by an older plugin
 has no such field and is read as an empty set, so an upgrade neither invents a wake nor drops a committed one. The
 restore is not immediate, and cannot be: the row is read in `restore()`, which only `turn()` calls, while the `context`
 hook that publishes the option runs before the request reaches `turn()`. A pending id the request's own message ids
