@@ -16,8 +16,10 @@
 // below, because each is a reason the child must be kept.
 
 import { describe, expect, test } from "bun:test"
+import { Effect } from "effect"
 
 import type { FormBridge } from "../src/acp/forms.ts"
+import { compactionAnswer } from "../src/plugin.ts"
 import { running } from "../src/runtime/process.ts"
 import {
   conversation,
@@ -43,6 +45,15 @@ const WAIT = 10_000
 /** Children this activation started, from the fake's own log. */
 function started(h: Harness): number {
   return h.entries("start").length
+}
+
+/** Announces a background result waiting for the session's next request. */
+function enqueueResult(h: Harness): void {
+  h.sessions.inboxEvent("session.inbox.enqueued", {
+    sessionID: SESSION,
+    inboxID: "in_1",
+    item: { type: "synthetic", payload: { metadata: { source: "subagent", childID: "ses_child" } } },
+  })
 }
 
 /** Whether this activation retired a child for being idle. */
@@ -221,11 +232,7 @@ describe("a session with nothing to do", () => {
     const h = harness({ turns: [[{ text: "one" }]] }, { hostTools: ["subagent"], idleTimeoutMs: 200 })
     await h.settle({ prompt: userPrompt("one") })
     // A background result waiting for the next request: this session has work coming.
-    h.sessions.inboxEvent("session.inbox.enqueued", {
-      sessionID: SESSION,
-      inboxID: "in_1",
-      item: { type: "synthetic", payload: { metadata: { source: "subagent", childID: "ses_child" } } },
-    })
+    enqueueResult(h)
 
     await survivesPause(h)
 
@@ -236,13 +243,38 @@ describe("a session with nothing to do", () => {
     await h.dispose()
   })
 
+  test("retires a child whose pending notification a compaction summarised, and keeps the notification", async () => {
+    const h = harness(
+      { turns: [[{ text: "one" }]], compact: { summary: "Vibe remembered one." } },
+      { hostTools: ["subagent"], idleTimeoutMs: 200 },
+    )
+    await h.settle({ prompt: userPrompt("one") })
+    enqueueResult(h)
+
+    // The host compacts with the notification in the history it summarizes, so its id is gone
+    // from the requests that follow.
+    await Effect.runPromise(
+      compactionAnswer(h.sessions)({
+        sessionID: SESSION,
+        messages: [{ id: "in_1", role: "user", content: [{ type: "text", text: "the result" }] }],
+      }),
+    )
+
+    expect(await waitFor(() => (running() === 0 ? true : undefined), WAIT)).toBe(true)
+    expect(retired(h)).toBe(true)
+    // The host may not have applied that summary, so a request can still carry it.
+    expect(h.sessions.wakeIdsFor(SESSION, ["in_1"])).toEqual(["in_1"])
+    await h.dispose()
+  })
+
   test("a spare nobody adopted is retired once the idle timeout passes, and the next turn there still runs", async () => {
     // `prestart` keeps one child ahead of the sessions it serves. It belongs to no entry, so the
     // clock it sits on is the spare's own; without one, an app with many activated locations
     // keeps one idle `vibe-acp` per location for as long as it runs.
     const h = harness({ turns: [[{ text: "one" }]] }, { idleTimeoutMs: 150 })
     h.sessions.warm(h.cwd)
-    expect(await waitFor(() => h.entries("start")[0])).toBeDefined()
+    // Read before anything is awaited: the clock may end the spare while it is still booting,
+    // so nothing the child itself does is certain to happen.
     expect(running()).toBe(1)
 
     expect(await waitFor(() => (running() === 0 ? true : undefined), WAIT)).toBe(true)
@@ -255,16 +287,16 @@ describe("a session with nothing to do", () => {
     const result = await h.settle({ prompt: userPrompt("one") })
     expect(result.error).toBeUndefined()
     expect(text(result.parts)).toBe("one")
-    expect(started(h)).toBe(2)
+    expect(h.events.filter((entry) => entry.event === "child.started")).toHaveLength(1)
     await h.dispose()
   })
 
   test("a spare a turn adopts is never the spare's clock to end", async () => {
     const h = harness({ turns: [[{ text: "a" }, { afterMs: 500 }, { text: "b" }]] }, { idleTimeoutMs: 150 })
     h.sessions.warm(h.cwd)
-    expect(await waitFor(() => h.entries("start")[0])).toBeDefined()
-
-    // The turn runs on the warmed child, and outlives the clock that child arrived with.
+    // The turn runs on the warmed child, and outlives the clock that child arrived with. It is
+    // driven before anything is awaited: it reaches adoption without yielding to a timer, so a
+    // slow boot cannot let the clock take the spare first.
     const live = h.driveLive({ prompt: userPrompt("one") })
     await waitFor(() => (h.prompts().length === 1 ? true : undefined), WAIT)
     await pause(400)

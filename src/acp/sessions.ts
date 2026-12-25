@@ -671,7 +671,7 @@ interface Live {
     readonly hash: string
     readonly at: number
     readonly noteOnly: boolean
-    readonly resent?: { readonly reason: "changed" | "compacted"; readonly replaces: boolean }
+    readonly resent?: { readonly reason: "changed" | "compacted" | "rewound"; readonly replaces: boolean }
   }
   /** The snapshot immediately before `usage`, so the final call's prompt is a delta. */
   before?: Counts
@@ -874,6 +874,12 @@ interface Entry {
    * `system` and `systemSentAt` alone (§3.2).
    */
   systemNoteOnly?: boolean
+  /**
+   * The Vibe session may hold a full block that `system` does not describe, because it was
+   * reopened from storage or a fork, or a rewind dropped what was tracked. While set, a
+   * note-only block never claims to replace one (§3.2).
+   */
+  systemUntracked?: "reopened" | "rewound"
   /**
    * How many times Vibe was seen to compact this session (§3.3): the hook's `/compact`, the
    * mirror's, and Vibe's own checkpoint each count. A block sent before one may be gone with
@@ -1754,6 +1760,11 @@ export class Sessions {
    */
   private readonly pendingWakes = new Map<string, Set<string>>()
   /**
+   * Pending ids whose messages a compaction summarised (§3.9). They stay pending, and
+   * publishable, and no longer keep an idle child.
+   */
+  private readonly summarised = new Set<string>()
+  /**
    * The message ids of the request the host is building, per OpenCode session (§3.5).
    * The `context` hook writes it before the turn exists, and a steer whose inbox id is
    * in it is that turn's own message, never a reason to cancel.
@@ -1976,6 +1987,11 @@ export class Sessions {
     // triggered it carries newer messages than the summary covered, and the fallback keeps
     // them while the cached text would drop them.
     if (entry.live !== undefined || this.queues.has(sessionID)) return { reason: "busy" }
+    // An undo still owed means Vibe's session, and any summary held from it, may carry the
+    // undone messages. Nothing is queued here, so a committed undo has been drained (§3.4). A
+    // staged one counts too: the host commits it before compacting, and that event can still
+    // be on its way when the hook runs.
+    if (this.revertPending.has(sessionID) || this.stagedReverts.has(sessionID)) return { reason: "held" }
     // OpenCode asks again when it replaces or discards a held background summary. While the
     // request is still the checkpoint Vibe compacted, that text serves it; once a turn has
     // delivered newer history, the request is a new checkpoint and Vibe is asked again.
@@ -2284,23 +2300,27 @@ export class Sessions {
     if (noteOnly && entry.system !== undefined && entry.systemNoteOnly !== true) return sent
     if (!stale && entry.system === hash) return sent
     const known = entry.system !== undefined
+    // A note-only block goes out plain while the Vibe session may hold a full block that is
+    // not tracked here, or nothing is tracked at all: it must not claim to replace one.
+    const plain = noteOnly && (!known || entry.systemUntracked !== undefined)
+    // The first block after a rewind is owed to the rewind, whatever compactions preceded it.
+    const rewound = !known && entry.systemUntracked === "rewound"
     live.system = {
       hash,
       at,
       noteOnly,
-      resent: { reason: stale ? "compacted" : "changed", replaces: known },
+      resent: { reason: rewound ? "rewound" : stale ? "compacted" : "changed", replaces: !plain },
     }
-    // A note-only block with nothing tracked (a restart or fork child) goes out plain: the
-    // Vibe session may still hold a full block, so the note must not claim to replace it.
-    return `${noteOnly && !known ? block : replacingBlock(block)}\n\n${sent}`
+    return `${plain ? block : replacingBlock(block)}\n\n${sent}`
   }
 
   /**
    * Forgets the block this Vibe session was tracked as holding, so the next prompt carries it
    * again: a native rewind may remove the entry that held it, and a restart starts a session
-   * that never received it (§3.2).
+   * that never received it (§3.2). `held` says why the session may still carry one.
    */
-  private forgetSystem(entry: Entry): void {
+  private forgetSystem(entry: Entry, held?: Entry["systemUntracked"]): void {
+    entry.systemUntracked = held
     entry.system = undefined
     entry.systemSentAt = undefined
     entry.systemNoteOnly = undefined
@@ -2359,7 +2379,15 @@ export class Sessions {
    * as it always did. Counts and a hash are what gets kept; the swallowed messages live in
    * memory until the turn that delivers them.
    */
-  observeCompaction(sessionID: string, users: ReadonlyArray<RequestContent>): void {
+  observeCompaction(sessionID: string, users: ReadonlyArray<RequestContent>, ids: ReadonlyArray<unknown> = []): void {
+    // A notification in the history being summarised reaches later requests as the checkpoint's
+    // text, without its id, so nothing would ever clear it. It is not dropped: the host may
+    // not apply this summary, and a later request can then still carry it (§3.9).
+    const folded = this.wakeIdsFor(sessionID, ids)
+    if (folded.length > 0) {
+      for (const id of folded) this.summarised.add(id)
+      this.clockOn(sessionID)
+    }
     const entry = this.entries.get(sessionID)
     if (entry === undefined) return
     if (entry.vibeSessionId === undefined || entry.seen === undefined) {
@@ -2529,6 +2557,12 @@ export class Sessions {
           if (timer !== undefined) clearTimeout(timer)
         }
         if (parent.live !== undefined || this.disposed || this.closed.has(input.parentID)) return
+        // Read on the queue, behind any committed undo's own work: one still owed leaves
+        // the journal holding what the user took back (§3.4).
+        if (this.revertPending.has(input.parentID)) {
+          this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "undo not applied" })
+          return
+        }
         await this.restore(parent)
         if (parent.vibeSessionId === undefined) return
         const at = this.branchAt(parent, index, input.boundary.type)
@@ -2753,7 +2787,7 @@ export class Sessions {
       await reopened.rewindTo(entry.vibeSessionId, messageId, false)
       // The rewind may have removed the entry that carried the block, so the next prompt
       // sends it again; this happens before the bookkeeping below can fail or return.
-      this.forgetSystem(entry)
+      this.forgetSystem(entry, "rewound")
       // The entries before the removed one stay: they are the OpenCode messages before the
       // entry that contains `to`. A packed entry — the notice a host stores in front of each
       // user message, a catch-up carrying several turns — goes as a whole, so its messages
@@ -2872,6 +2906,7 @@ export class Sessions {
     this.stagedReverts.clear()
     this.consumedReverts.clear()
     this.rewindTargets.clear()
+    this.summarised.clear()
     this.titles.clear()
     this.claimed.clear()
     this.adopted.clear()
@@ -2958,6 +2993,7 @@ export class Sessions {
       this.pendingForks.delete(sessionID)
       if (pending.cwd === cwd) {
         entry.vibeSessionId = pending.vibeSessionId
+        entry.systemUntracked = "reopened"
         entry.seen = pending.seen
         entry.covers = pending.covers === undefined ? undefined : [...pending.covers]
         entry.messages = pending.messages
@@ -3256,6 +3292,8 @@ export class Sessions {
     if (!value || typeof value !== "object") return
     const record = value as Record<string, unknown>
     if (typeof record.vibeSessionId !== "string" || record.vibeSessionId.length === 0) return
+    // A stored session was sent blocks this process has no record of (§3.2).
+    entry.systemUntracked = "reopened"
     if (isStringArray(record.wakes) && record.wakes.length > 0) entry.wakes = [...record.wakes]
     // An id the row already commits was delivered, so it is never pending: the `context`
     // hook publishes from the pending set alone, and a published-but-committed id makes
@@ -3595,10 +3633,13 @@ export class Sessions {
     }
     // The replay proved the marker's messages arrived, so the notification ids
     // that request carried are committed with them.
+    // A marker read from a row lists them beside the committed ones; one this process built
+    // carries them inside `inflight` alone.
     const committed = entry.wakes
-    if (unverified.wakes !== undefined && unverified.wakes.length > 0) {
-      entry.wakes = unverified.wakes
-      for (const id of unverified.wakes) this.pendingWakes.get(entry.sessionID)?.delete(id)
+    const delivered = unverified.wakes ?? inflight.wakes
+    if (delivered !== undefined && delivered.length > 0) {
+      entry.wakes = [...new Set([...(committed ?? []), ...delivered])]
+      for (const id of delivered) this.pendingWakes.get(entry.sessionID)?.delete(id)
     }
     const stored = await this.persist(entry, inflight, unverified.messages + adds)
     if (stored !== undefined) {
@@ -3853,7 +3894,6 @@ export class Sessions {
       // one rebuilding its context from the host's summary.
       if (plan.mirror) await this.mirror(client, entry, opened.sessionId, plan.all[0])
       this.attested(entry, options, input)
-      if (plan.restart) live.emit({ type: "text", text: NOTICE })
       // What is still undelivered is derived here, not in `turn`: `confirm` can move
       // the delivered count after that plan was made. A checkpoint stands for every message
       // before it, so what a continuation delivers starts right after it instead.
@@ -3966,6 +4006,8 @@ export class Sessions {
       // The child this turn's prompt goes to, so the settle block can tell a kept child
       // from a retired one: `retire` clears the entry's child (§3.6).
       child = client
+      // Said only now that the prompt leaves: a turn stopped before this re-sent nothing (§3.4).
+      if (plan.restart) live.emit({ type: "text", text: NOTICE })
       const pending = this.dispatch(client, entry, opened.sessionId, content(text, images), live)
       // Dispatched from here on: the prompt is out, but only Vibe's evidence — or its
       // answer — establishes that it was taken, which is what the record follows. A steer
@@ -6799,8 +6841,7 @@ export class Sessions {
     for (const pending of this.elicitations.values()) {
       if (pending.sessionID === entry.sessionID) return false
     }
-    const wakes = this.pendingWakes.get(entry.sessionID)
-    return wakes === undefined || wakes.size === 0
+    return [...(this.pendingWakes.get(entry.sessionID) ?? [])].every((id) => this.summarised.has(id))
   }
 
   /**

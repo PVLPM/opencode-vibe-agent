@@ -21,6 +21,21 @@ All notable changes to this project are documented here. The format follows
   messages OpenCode no longer showed. Waiting undos are now applied oldest to newest, each with its own context
   snapshot, and when one cannot be applied the later ones are left uncut and the next request reseeds the visible
   history in a new Vibe session.
+- **Compaction and fork no longer bring back undone messages (#92).** While an undo has not been applied to Vibe's
+  history, a compaction is answered with the deterministic summary of what OpenCode shows, and a fork starts from the
+  visible history as plain text.
+- **A tool note no longer claims to replace instructions Vibe still holds (#88).** After an undo or a plugin restart,
+  a request with no system message could send a note saying it replaced the earlier block, which the model could read
+  as withdrawing OpenCode's instructions. The `system.resent` log line names an undo as `rewound` and reports whether
+  the block claimed to replace one.
+- **A cancelled turn no longer says the history was re-sent (#89).** The restart notice appears only when the prompt
+  is sent to Vibe.
+- **A background result carried by a cancelled turn is recorded as delivered (#91).** When Vibe's replay proved the
+  prompt had arrived, its notification stayed pending, so it could be offered again and kept the session's `vibe-acp`
+  process from being retired.
+- **A background result lost to a compaction no longer keeps an idle `vibe-acp` process running (#90).** It stays
+  pending, so a request that still carries it delivers it. This needs the compaction to be run with a `vibe-agent`
+  model.
 
 ## [0.5.2] — 2026-12-25
 

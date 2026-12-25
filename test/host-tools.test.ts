@@ -57,6 +57,7 @@ import { register } from "../src/runtime/router.ts"
 
 import {
   BRIDGE_SCRIPT,
+  HELD_SECOND_TURN,
   conversation,
   finish,
   harness,
@@ -2943,6 +2944,39 @@ describe("the wake ledger", () => {
     expect(h.sessions.wakeIdsFor("session-1", ["msg_in"])).toEqual([])
     const row = h.storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[] }
     expect(row.wakes).toEqual(["msg_in"])
+    await h.dispose()
+  })
+
+  test("a replay that proves a cancelled turn arrived commits the notification it carried", async () => {
+    const storage = new MemoryStorage()
+    // The second prompt is journalled and never confirmed, so the next turn has to read the replay.
+    const h = harness(
+      { ...HELD_SECOND_TURN, echoGate: [null, "abort-now"] },
+      { hostTools: [], cancelSettleMs: 100, storage },
+    )
+    await h.ready()
+    const enqueue = (inboxID: string) =>
+      h.sessions.inboxEvent("session.inbox.enqueued", {
+        sessionID: "session-1",
+        inboxID,
+        item: { type: "synthetic", payload: { metadata: { source: "subagent", childID: "ses_child" } } },
+      })
+    enqueue("msg_a")
+    await h.drive({ prompt: userPrompt("one"), wakes: ["msg_a"] })
+    enqueue("msg_b")
+    const abort = new AbortController()
+    const cancelledTurn = h.settle({ prompt: conversation("one", "two"), wakes: ["msg_b"], signal: abort.signal })
+    await waitFor(() => (h.entries("turn-pending").length > 0 ? true : undefined))
+    abort.abort()
+    await cancelledTurn
+
+    await h.drive({ prompt: conversation("one", "two", "three") })
+
+    // SAFETY: the row is this plugin's own session record, written by the turn above.
+    const row = storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[]; pending?: string[] }
+    expect(row.wakes).toEqual(["msg_a", "msg_b"])
+    expect(row.pending).toBeUndefined()
+    expect(h.sessions.wakeIdsFor("session-1", ["msg_b"])).toEqual([])
     await h.dispose()
   })
 

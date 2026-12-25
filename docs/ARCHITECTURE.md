@@ -78,7 +78,7 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
 
   A child whose session has nothing to do is retired the same way: when no turn is running or queued for it, no bridged
   host-tool call is parked (§4.6), no question is open (§4.7) and no background notification is waiting for its next
-  request (§3.9) for longer than `idleTimeout` minutes — five when the setting is absent, `0` or `false` for never
+  request (§3.9; one whose message a compaction summarized is not) for longer than `idleTimeout` minutes — five when the setting is absent, `0` or `false` for never
   (§3.12) — the tree is ended through the teardown every other end uses (§3.5), and the entry keeps its Vibe session id
   and its delivered counts. The next turn spawns a child, or adopts the spare, and reopens that session with
   `session/load`; a retirement therefore costs one cold start and nothing else, because the lineage, the journal and the
@@ -247,10 +247,12 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   continues (§3.4). A command prompt carries none, because it has to open with its command (below), and a prompt that
   delivers no user message is refused rather than sent as a block alone; both leave the re-send to the next prompt that
   can carry it. What is kept is the hash of the block and the count of compactions it was sent at — memory only, so a
-  plugin restart sends one block and claims nothing about replacing what it cannot prove the session holds, and a turn
+  plugin restart sends one block, and a turn
   Vibe refuses, fences or leaves unproven commits neither, so the retry sends the block again. A successful native undo
   forgets the tracked hash, compaction count and note-only flag, because the entry the rewind removed may have carried
-  the block: the next prompt that can carry it sends it once, and acceptance records it again. A lineage restart forgets
+  the block: the next prompt that can carry it sends it once, logged as `system.resent` with reason `rewound`, and
+  acceptance records it again. A session reopened from storage, a fork child and a rewound session may hold a full block
+  nothing tracks, so from then on a note-only block never claims to replace one. A lineage restart forgets
   them too, because the new Vibe session holds none of what the old one received, and a seed that carries a block
   records it on acceptance as any other prompt does.
 - Attached images are prompt content, not filenames. `initialize` records
@@ -413,7 +415,9 @@ is recognised and does nothing; a revert staged after it is a new one, even at t
 while others are being applied waits for its own commit or the next prompt. A boundary Vibe's journal cannot name, or
 a rewind that returns early or fails, leaves the mark set and drops the waiting reverts, so the turn seeds the visible
 history instead of cutting a later one by a position the journal no longer shares. A successful rewind forgets the
-tracked system block, because the entry it removed may have carried it (§3.2).
+tracked system block, because the entry it removed may have carried it (§3.2). While an undo is still owed, the Vibe
+session holds what the user took back, so it is neither compacted nor forked: the compaction hook answers with the
+deterministic fallback (§3.3), and a fork is left to the seed with a `session.fork.skipped` line.
 
 Per Vibe entry the row keeps `{ id, covers }`: the id a `session/load` replay named that entry by, and how many
 OpenCode user messages it carries. The count is the part a replay cannot tell back — a seed or a catch-up packs
@@ -436,7 +440,7 @@ them back nor takes them away.
 
 When the native branch cannot name the boundary, the plugin starts a new Vibe session seeded with the OpenCode messages
 rendered as plain text (the existing `model/prompt.ts` render), and the stream begins with a short visible notice that
-the Vibe session was restarted. The first request after that is not cache-warm. A journal Vibe refuses to replay
+the Vibe session was restarted, emitted as that prompt is sent so a turn stopped earlier claims nothing. The first request after that is not cache-warm. A journal Vibe refuses to replay
 (`cannot be reconfigured after session creation`) also recovers on a new seeded session, with one warning naming the
 replacement (§3.1). No other recovery exists.
 
@@ -774,7 +778,10 @@ content. The pending set travels in the session row beside the committed ids —
 notification enqueued between two requests survives a reload and is delivered afterwards; it leaves the set only where
 an accepted prompt commits it (`commitWakes`), where a proven §3.1 recovery does (`confirm`), or where the host cancels
 that message (`session.inbox.cancelled`, so a withdrawn background result is never published), never at admission,
-because an id deleted before Vibe accepted the prompt could never be delivered again. A row written by an older plugin
+because an id deleted before Vibe accepted the prompt could never be delivered again. A pending id among the messages
+the `compaction` hook is asked to summarize also stays in the set: the checkpoint carries its message as text, so no
+later request is expected to name it, but the host may not apply that summary. From then on it no longer keeps an idle
+child (§3.1). That mark is memory only, and a compaction answered by another provider's model never reaches this hook. A row written by an older plugin
 has no such field and is read as an empty set, so an upgrade neither invents a wake nor drops a committed one. The
 restore is not immediate, and cannot be: the row is read in `restore()`, which only `turn()` calls, while the `context`
 hook that publishes the option runs before the request reaches `turn()`. A pending id the request's own message ids
