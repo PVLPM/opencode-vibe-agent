@@ -19,10 +19,11 @@ All notable changes to this project are documented here. The format follows
 
 - **A second OpenCode process no longer reverts a session (#76).** With the desktop app and the background service on
   one database, a process kept using the Vibe session it remembered, could miss the other's answers and wrote its own
-  stale row back. Each turn, compaction, fork and undo now re-reads the row and follows it when another process changed
-  it. If the other process still has that session open, the message is no longer refused: the conversation continues in
-  a new Vibe session with its visible history, and a warning says so. Turns running at the same moment in both processes are still
-  not coordinated. Thanks to @chromaticsequence for the report.
+  stale row back. Each turn, compaction, fork and undo now re-reads the row and follows it when another process
+  changed it. If the other process still has that session open, the conversation continues in a new Vibe session with
+  its visible history, and a warning says so. While the other process is still answering, the message is refused.
+  Turns running at the same moment in both processes are still not coordinated. Thanks to @chromaticsequence for the
+  report.
 - **Cancelling a session's first prompt no longer produces a restart notice.** When the prompt was stopped before it
   was sent, the next turn said the visible history had been re-sent although Vibe never had one.
 - **Overlapping undos are applied in the order they happened, and an undo that cannot be applied falls back to a

@@ -937,10 +937,16 @@ describe("A6 persistence", () => {
     await h.dispose()
   })
 
-  test("a missing saved session is reported instead of silently replaced", async () => {
+  // The last three carry words a held session's error also uses; nobody else holds this one.
+  test.each([
+    "session not found",
+    "database is locked",
+    "address already in use",
+    "request blocked by policy: see the release notes",
+  ])("a saved session that cannot be read is reported instead of silently replaced: %s", async (error) => {
     const storage = new MemoryStorage()
     seeded(storage, userPrompt("one"), 1, "gone")
-    const h = harness({ load: { error: "session not found" }, turns: [] }, { storage })
+    const h = harness({ load: { error }, turns: [] }, { storage })
     const result = await h.settle({ prompt: userPrompt("one") })
     expect(String((result.error as Error).message)).toContain("could not be reopened")
     expect(h.prompts()).toHaveLength(0)

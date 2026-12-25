@@ -7225,6 +7225,11 @@ function after(ms: number): Promise<void> {
   })
 }
 
+/** Vibe's `SessionOpenElsewhereError` (vibe/acp/exceptions.py:61,118-126). */
+const SESSION_OPEN_ELSEWHERE = -31011
+/** The messages runtimes have named another owner with, for one that sends no code of its own. */
+const HELD_ELSEWHERE = /SessionBusy|session is leased|session is already open|session is open in another/i
+
 /** A `session/load` failure, named as what the user has to do about it (§3.1). */
 function loadFailure(sessionId: string, error: unknown): ReopenRefused {
   const text = sanitize(error, 400)
@@ -7237,8 +7242,10 @@ function loadFailure(sessionId: string, error: unknown): ReopenRefused {
   if (raw !== undefined && raw.includes("cannot be reconfigured after session creation")) {
     return new ReopenRefused(message, text, "poison")
   }
-  // "open in another Vibe window" is `SessionOpenElsewhereError` (vibe/acp/exceptions.py:118-126).
-  if (/busy|lease|in use|locked|already open|open in another/i.test(text)) {
+  // Read from the code and Vibe's own message only: `text` also carries the child's stderr, and
+  // a word there such as "locked" must not replace a session nobody else holds.
+  const code = (error as { code?: unknown } | undefined)?.code
+  if (code === SESSION_OPEN_ELSEWHERE || (raw !== undefined && HELD_ELSEWHERE.test(raw))) {
     return new ReopenRefused(
       `vibe-agent: the Vibe session ${sessionId} is owned by another live process (${text}). Close the other ` +
         "Vibe client using this account and session, then retry; a session has one owner at a time.",
