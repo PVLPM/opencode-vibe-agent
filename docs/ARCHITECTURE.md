@@ -246,10 +246,12 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   continues (§3.4). A command prompt carries none, because it has to open with its command (below), and a prompt that
   delivers no user message is refused rather than sent as a block alone; both leave the re-send to the next prompt that
   can carry it. What is kept is the hash of the block and the count of compactions it was sent at — memory only, so a
-  plugin restart sends one block and claims nothing about replacing what it cannot prove the session holds, and a turn
+  plugin restart sends one block, and a turn
   Vibe refuses, fences or leaves unproven commits neither, so the retry sends the block again. A successful native undo
   forgets the tracked hash, compaction count and note-only flag, because the entry the rewind removed may have carried
-  the block: the next prompt that can carry it sends it once, and acceptance records it again. A lineage restart forgets
+  the block: the next prompt that can carry it sends it once, logged as `system.resent` with reason `rewound`, and
+  acceptance records it again. A session reopened from storage, a fork child and a rewound session may hold a full block
+  nothing tracks, so from then on a note-only block never claims to replace one. A lineage restart forgets
   them too, because the new Vibe session holds none of what the old one received, and a seed that carries a block
   records it on acceptance as any other prompt does.
 - Attached images are prompt content, not filenames. `initialize` records

@@ -58,6 +58,13 @@ async function expectEditedReply(
   await h.dispose()
 }
 
+/** Undoes the second turn of `twoSystemTurns` and sends it again, edited. */
+async function undoSecondAndEdit(h: Harness): Promise<void> {
+  h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+  await h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+  await h.drive({ prompt: request(SYSTEM, "one", "two edited") })
+}
+
 /** Two delivered turns, the second under `secondSystem`, for the later-message undo cases. */
 async function twoSystemTurns(toolMode: "vibe" | "opencode", secondSystem = SYSTEM): Promise<Harness> {
   const h = harness(
@@ -765,9 +772,7 @@ describe("the system block after an undo", () => {
       const h = await twoSystemTurns(toolMode)
       expect(h.prompts()[1]).toBe("<user>\ntwo\n</user>")
 
-      h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
-      await h.sessions.reverted({ sessionID: "session-1", to: "m2" })
-      await h.drive({ prompt: request(SYSTEM, "one", "two edited") })
+      await undoSecondAndEdit(h)
       const resent = h.prompts().at(-1)!
       expect(resent.startsWith("<opencode-system>\n")).toBe(true)
       expect(resent.split("<opencode-system>")).toHaveLength(2)
@@ -779,6 +784,59 @@ describe("the system block after an undo", () => {
       await h.dispose()
     },
   )
+
+  /** The second bare request changes the tool list, so it sends a changed note. */
+  async function changedNote(h: Harness, turns: ReadonlyArray<ReadonlyArray<string>>): Promise<string> {
+    await h.drive({ prompt: conversation(...turns[0]!), tools: [tool("read")] })
+    await h.drive({ prompt: conversation(...turns[1]!), tools: [tool("shell")] })
+    const sent = h.prompts().at(-1)!
+    expect(sent.startsWith(`<opencode-system>\n${VIBE_IDENTITY}\n`)).toBe(true)
+    return sent
+  }
+
+  test("a note changed after an undo does not claim to replace the block Vibe kept", async () => {
+    const h = await twoSystemTurns("opencode")
+    h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+    await h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+
+    const sent = await changedNote(h, [
+      ["one", "two edited"],
+      ["one", "two edited", "three"],
+    ])
+
+    expect(sent).not.toContain(SYSTEM_REPLACES)
+    await h.dispose()
+  })
+
+  test("a note changed after a plugin restart does not claim to replace the block Vibe kept", async () => {
+    const first = harness({ turns: [[{ text: "a" }]] }, modeOptions("opencode"))
+    await first.ready()
+    await first.drive({ prompt: request(SYSTEM, "one") })
+    await first.dispose()
+    const restarted = harness(
+      { turns: [[{ text: "b" }], [{ text: "c" }]] },
+      { ...modeOptions("opencode"), storage: first.storage },
+    )
+    await restarted.ready()
+
+    const sent = await changedNote(restarted, [
+      ["one", "two"],
+      ["one", "two", "three"],
+    ])
+
+    expect(sent).not.toContain(SYSTEM_REPLACES)
+    await restarted.dispose()
+  })
+
+  test("the resend an undo owes is logged as one, with what the block claimed", async () => {
+    const h = await twoSystemTurns("vibe")
+
+    await undoSecondAndEdit(h)
+
+    expect(h.prompts().at(-1)!.startsWith(REOPENED)).toBe(true)
+    expect(resent(h)).toEqual([{ reason: "rewound", replaces: true }])
+    await h.dispose()
+  })
 
   test("in vibe mode a restart seed with no block leaves the next matching block to be sent", async () => {
     const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }], [{ text: "d" }]] })

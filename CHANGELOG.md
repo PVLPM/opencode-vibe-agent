@@ -17,6 +17,10 @@ All notable changes to this project are documented here. The format follows
 - **Compaction and fork no longer bring back undone messages (#92).** While an undo has not been applied to Vibe's
   history, a compaction is answered with the deterministic summary of what OpenCode shows, and a fork starts from the
   visible history as plain text.
+- **A tool note no longer claims to replace instructions Vibe still holds (#88).** After an undo or a plugin restart,
+  a request with no system message could send a note saying it replaced the earlier block, which the model could read
+  as withdrawing OpenCode's instructions. The `system.resent` log line names an undo as `rewound` and reports whether
+  the block claimed to replace one.
 
 ## [0.5.2] — 2026-12-25
 

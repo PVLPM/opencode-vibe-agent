@@ -671,7 +671,7 @@ interface Live {
     readonly hash: string
     readonly at: number
     readonly noteOnly: boolean
-    readonly resent?: { readonly reason: "changed" | "compacted"; readonly replaces: boolean }
+    readonly resent?: { readonly reason: "changed" | "compacted" | "rewound"; readonly replaces: boolean }
   }
   /** The snapshot immediately before `usage`, so the final call's prompt is a delta. */
   before?: Counts
@@ -874,6 +874,12 @@ interface Entry {
    * `system` and `systemSentAt` alone (§3.2).
    */
   systemNoteOnly?: boolean
+  /**
+   * The Vibe session may hold a full block that `system` does not describe, because it was
+   * reopened from storage or a fork, or a rewind dropped what was tracked. While set, a
+   * note-only block never claims to replace one (§3.2).
+   */
+  systemUntracked?: "reopened" | "rewound"
   /**
    * How many times Vibe was seen to compact this session (§3.3): the hook's `/compact`, the
    * mirror's, and Vibe's own checkpoint each count. A block sent before one may be gone with
@@ -2287,23 +2293,27 @@ export class Sessions {
     if (noteOnly && entry.system !== undefined && entry.systemNoteOnly !== true) return sent
     if (!stale && entry.system === hash) return sent
     const known = entry.system !== undefined
+    // A note-only block goes out plain while the Vibe session may hold a full block that is
+    // not tracked here, or nothing is tracked at all: it must not claim to replace one.
+    const plain = noteOnly && (!known || entry.systemUntracked !== undefined)
+    // The first block after a rewind is owed to the rewind, whatever compactions preceded it.
+    const rewound = !known && entry.systemUntracked === "rewound"
     live.system = {
       hash,
       at,
       noteOnly,
-      resent: { reason: stale ? "compacted" : "changed", replaces: known },
+      resent: { reason: rewound ? "rewound" : stale ? "compacted" : "changed", replaces: !plain },
     }
-    // A note-only block with nothing tracked (a restart or fork child) goes out plain: the
-    // Vibe session may still hold a full block, so the note must not claim to replace it.
-    return `${noteOnly && !known ? block : replacingBlock(block)}\n\n${sent}`
+    return `${plain ? block : replacingBlock(block)}\n\n${sent}`
   }
 
   /**
    * Forgets the block this Vibe session was tracked as holding, so the next prompt carries it
    * again: a native rewind may remove the entry that held it, and a restart starts a session
-   * that never received it (§3.2).
+   * that never received it (§3.2). `held` says why the session may still carry one.
    */
-  private forgetSystem(entry: Entry): void {
+  private forgetSystem(entry: Entry, held?: Entry["systemUntracked"]): void {
+    entry.systemUntracked = held
     entry.system = undefined
     entry.systemSentAt = undefined
     entry.systemNoteOnly = undefined
@@ -2762,7 +2772,7 @@ export class Sessions {
       await reopened.rewindTo(entry.vibeSessionId, messageId, false)
       // The rewind may have removed the entry that carried the block, so the next prompt
       // sends it again; this happens before the bookkeeping below can fail or return.
-      this.forgetSystem(entry)
+      this.forgetSystem(entry, "rewound")
       // The entries before the removed one stay: they are the OpenCode messages before the
       // entry that contains `to`. A packed entry — the notice a host stores in front of each
       // user message, a catch-up carrying several turns — goes as a whole, so its messages
@@ -2967,6 +2977,7 @@ export class Sessions {
       this.pendingForks.delete(sessionID)
       if (pending.cwd === cwd) {
         entry.vibeSessionId = pending.vibeSessionId
+        entry.systemUntracked = "reopened"
         entry.seen = pending.seen
         entry.covers = pending.covers === undefined ? undefined : [...pending.covers]
         entry.messages = pending.messages
@@ -3265,6 +3276,8 @@ export class Sessions {
     if (!value || typeof value !== "object") return
     const record = value as Record<string, unknown>
     if (typeof record.vibeSessionId !== "string" || record.vibeSessionId.length === 0) return
+    // A stored session was sent blocks this process has no record of (§3.2).
+    entry.systemUntracked = "reopened"
     if (isStringArray(record.wakes) && record.wakes.length > 0) entry.wakes = [...record.wakes]
     // An id the row already commits was delivered, so it is never pending: the `context`
     // hook publishes from the pending set alone, and a published-but-committed id makes
