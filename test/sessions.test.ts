@@ -3534,6 +3534,75 @@ describe("session control", () => {
     await h.dispose()
   })
 
+  // Windows refuses to replace `config.toml` while another process is using it, and Vibe
+  // reports that without trying again (§3.2).
+  const SAVE_DENIED = "Layer 'user-toml': cannot write config file at C:\\Users\\u\\.vibe\\config.toml"
+  const denied = { configId: "model", value: "test-model", message: SAVE_DENIED }
+
+  test("a save that fails once is sent again and the turn runs on the chosen model", async () => {
+    const h = harness({ turns: [[{ text: "a" }]], refuseConfig: { ...denied, times: 1 } })
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    expect(writes(h, "model")).toEqual(["test-model", "test-model"])
+    expect(selections(h)).toContain("model:test-model")
+    expect(h.prompts()).toHaveLength(1)
+    expect(h.events.filter((entry) => entry.event === "config.retry")).toHaveLength(1)
+    expect(h.notified).toEqual([])
+    await h.dispose()
+  })
+
+  test("a save that keeps failing is refused after five attempts", async () => {
+    const h = harness({ turns: [[{ text: "a" }]], refuseConfig: denied })
+    const result = await h.settle({ prompt: userPrompt("one") })
+    expect(result.error).toHaveProperty(
+      "message",
+      'vibe-agent: Vibe rejected the model option "test-model", so the request is refused ' +
+        `(vibe-acp session/set_config_option failed: ${SAVE_DENIED})`,
+    )
+    expect(writes(h, "model")).toHaveLength(5)
+    expect(h.prompts()).toHaveLength(0)
+    await h.dispose()
+  })
+
+  const otherRejections = [
+    ["another message", {}],
+    ["a file Vibe cannot read", { message: "Layer 'user-toml': cannot read config file at config.toml" }],
+    ["the phrase on stderr alone", { stderr: SAVE_DENIED }],
+  ] as const
+  for (const [description, refusal] of otherRejections) {
+    test(`${description} is refused at once`, async () => {
+      const refuseConfig = { configId: "model", value: "test-model", ...refusal }
+      const h = harness({ turns: [[{ text: "a" }]], refuseConfig })
+      const result = await h.settle({ prompt: userPrompt("one") })
+      expect(String(result.error)).toContain("rejected the model option")
+      if ("stderr" in refusal) expect(String(result.error)).toContain("cannot write config file")
+      expect(writes(h, "model")).toHaveLength(1)
+      await h.dispose()
+    })
+  }
+
+  test("a cancel during the wait ends the turn without another save", async () => {
+    const stop = new AbortController()
+    const h = harness(
+      { turns: [[{ text: "a" }]], refuseConfig: denied },
+      { onNote: (event) => void (event === "config.retry" && setTimeout(() => stop.abort(), 0)) },
+    )
+    const result = await h.settle({ prompt: userPrompt("one"), signal: stop.signal })
+    expect(result.error).toBeUndefined()
+    expect(finish(result.parts)?.finishReason.raw).toBe("cancelled")
+    expect(writes(h, "model")).toHaveLength(1)
+    expect(h.prompts()).toHaveLength(0)
+    await h.dispose()
+  })
+
+  test("a child that dies during the wait fails the turn instead of holding it", async () => {
+    const h = harness({ turns: [[{ text: "a" }]], refuseConfig: { ...denied, exit: true } })
+    const result = await h.settle({ prompt: userPrompt("one") })
+    expect(String(result.error)).toContain("rejected the model option")
+    expect(writes(h, "model")).toHaveLength(1)
+    expect(h.prompts()).toHaveLength(0)
+    await h.dispose()
+  })
+
   test("an answer that omits the effective value is a failure too", async () => {
     const h = harness({ turns: [[{ text: "a" }]], omitConfigOptions: true })
     const result = await h.settle({ prompt: userPrompt("one") })

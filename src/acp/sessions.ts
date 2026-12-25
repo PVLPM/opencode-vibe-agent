@@ -4942,7 +4942,8 @@ export class Sessions {
     try {
       let current = entry.options ?? []
       const pinned = entry.pinned
-      current = await this.select(client, entry, live, current, "model", input.model, pinned?.model === input.model)
+      const { signal } = input
+      current = await this.select(client, entry, live, current, "model", input.model, pinned?.model === input.model, signal)
       if (input.thinking !== undefined) {
         current = await this.select(
           client,
@@ -4952,10 +4953,11 @@ export class Sessions {
           levelId(current),
           input.thinking,
           pinned?.model === input.model && pinned.thinking === input.thinking,
+          signal,
         )
       }
       // The mode is the session's own: a matching value needs no write.
-      current = await this.select(client, entry, live, current, "mode", parseMode(input.mode), true)
+      current = await this.select(client, entry, live, current, "mode", parseMode(input.mode), true, signal)
       this.verify(current, input)
       return current
     } catch (error) {
@@ -5024,12 +5026,18 @@ export class Sessions {
     configId: string,
     value: string,
     settled: boolean,
+    signal: AbortSignal,
   ): Promise<ReadonlyArray<ConfigOption>> {
     if (settled && option(options, configId)?.currentValue === value) return options
     if (live.fenced.value) throw cancelled()
     let response
     try {
-      response = await client.setConfigOption(entry.vibeSessionId ?? "", configId, value)
+      response = await client.setConfigOption(entry.vibeSessionId ?? "", configId, value, {
+        signal,
+        stopped: () => live.fenced.value,
+        onRetry: (attempt, delayMs) =>
+          this.note("config.retry", { sessionID: entry.sessionID, configId, value, attempt, delayMs }),
+      })
     } catch (error) {
       if (live.fenced.value) throw cancelled()
       throw new Refused(

@@ -217,6 +217,8 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
     void client.close().catch(() => {})
   }
   input.signal?.addEventListener("abort", onAbort, { once: true })
+  // A stopped discovery ends the wait of a save being retried, and sends no other.
+  const wait = { signal: input.signal }
   let failure: unknown
   let found: Discovery | undefined
   let restore: string | undefined
@@ -238,7 +240,7 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
     // discovery's to change. A runtime that advertises no current value leaves nothing to repeat,
     // and the first advertised value loads the catalogue then: no catalogue costs the provider.
     const load = original ?? models[0]
-    const loaded = load === undefined ? undefined : await client.setConfigOption(opened.sessionId, "model", load)
+    const loaded = load === undefined ? undefined : await client.setConfigOption(opened.sessionId, "model", load, wait)
     if (loaded) {
       options = loaded.configOptions ?? options
       const refreshed = selectValues(options, "model")
@@ -253,7 +255,7 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
       const levels = levelsOf(current, id)
       if (levels === undefined && id !== currentModel(current)) {
         if (original !== undefined) restoreTo ??= { sessionId: opened.sessionId, model: original }
-        const response = await client.setConfigOption(opened.sessionId, "model", id)
+        const response = await client.setConfigOption(opened.sessionId, "model", id, wait)
         current = response.configOptions ?? current
       }
       const name = optionValueName(current, "model", id) ?? id
@@ -278,7 +280,7 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
   } finally {
     if (restoreTo !== undefined) {
       try {
-        await client.setConfigOption(restoreTo.sessionId, "model", restoreTo.model)
+        await client.setConfigOption(restoreTo.sessionId, "model", restoreTo.model, wait)
       } catch (error) {
         // The catalogue, when there is one, was established before this: a refused restore costs
         // one line for the caller, never the catalogue (§2.4). A failed discovery carries the

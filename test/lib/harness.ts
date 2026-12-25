@@ -173,6 +173,8 @@ export async function disposeAbandoned(): Promise<void> {
 }
 
 export interface HarnessOptions {
+  /** Told each log event as it is written, so a case can act at that moment. */
+  readonly onNote?: (event: string) => void
   /** The assertion the session runs; defaults to allow. */
   readonly assert?: Assert
   readonly env?: NodeJS.ProcessEnv
@@ -413,7 +415,10 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
       notified.push(overrides === undefined ? { level, message } : { level, message, options: overrides })
       options.notify?.(level, message, overrides)
     },
-    note: (event, data) => events.push(data === undefined ? { event } : { event, data }),
+    note: (event, data) => {
+      events.push(data === undefined ? { event } : { event, data })
+      options.onNote?.(event)
+    },
   })
 
   const log = (): LogEntry[] =>

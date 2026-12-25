@@ -24,6 +24,7 @@ import { CLIENT_INFO } from "../config.ts"
 import { Tail, sanitize } from "../redact.ts"
 import { spawn, stop, type SpawnSeam, type Teardown } from "../runtime/process.ts"
 import type { McpServerEntry } from "./bridge.ts"
+import { sleep } from "./forms.ts"
 
 /** What `initialize` said this runtime can take in a prompt (ARCHITECTURE §3.2). */
 export interface RuntimeCapabilities {
@@ -556,8 +557,32 @@ export class AcpClient {
     await this.request("session/close", { sessionId })
   }
 
-  async setConfigOption(sessionId: string, configId: string, value: string): Promise<SetConfigResponse> {
-    return this.request("session/set_config_option", { sessionId, configId, value })
+  /**
+   * Vibe saves the choice to the `config.toml` all its processes share, and Windows refuses
+   * to replace that file while another process is using it. Vibe does not try again, so a
+   * save it reports as failed is sent again after a short wait; every other rejection is
+   * thrown at once (ARCHITECTURE §3.2).
+   */
+  async setConfigOption(
+    sessionId: string,
+    configId: string,
+    value: string,
+    wait: ConfigWait = {},
+  ): Promise<SetConfigResponse> {
+    const signal = wait.signal ?? new AbortController().signal
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.request("session/set_config_option", { sessionId, configId, value })
+      } catch (error) {
+        const base = SAVE_RETRY_MS[attempt]
+        // Vibe's own message only: the wrapped one also carries the child's stderr.
+        if (base === undefined || !SAVE_FAILED.test(rawFailureMessage(error) ?? "")) throw error
+        // Jitter, so processes that failed together do not come back together.
+        const ms = Math.round(base * (0.75 + Math.random() / 2))
+        wait.onRetry?.(attempt + 1, ms)
+        if ((await sleep(ms, signal)) || wait.stopped?.()) throw error
+      }
+    }
   }
 
   async prompt(sessionId: string, content: ReadonlyArray<Record<string, unknown>>): Promise<PromptResponse> {
@@ -677,6 +702,23 @@ export function workspaceTrust(response: SessionResponse): WorkspaceTrust | unde
   const status = meta?.workspace_trust?.status
   return status === "trusted" || status === "session" || status === "untrusted" ? status : undefined
 }
+
+/** How a config write's wait ends early, and who hears of a retry. */
+export interface ConfigWait {
+  readonly signal?: AbortSignal | undefined
+  /** A stop the signal does not carry, read after each wait. */
+  readonly stopped?: () => boolean
+  readonly onRetry?: (attempt: number, delayMs: number) => void
+}
+
+/** `ConfigStorageError`'s words for a failed save (vibe/core/config/layer.py). */
+const SAVE_FAILED = /cannot write config file/
+
+/**
+ * The waits between saves, each jittered by a quarter either way: under a second in all,
+ * because a read-only `config.toml` fails with the same message and is refused after them.
+ */
+const SAVE_RETRY_MS = [50, 100, 200, 400]
 
 export interface SetConfigResponse {
   readonly configOptions?: ReadonlyArray<ConfigOption> | null

@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A message is no longer refused at the first failed save of the model choice (#98).** Every `vibe-acp` process shares
+  `config.toml`, and on Windows Vibe cannot replace it while another process is using it. The plugin now sends the
+  choice again, up to four more times within about a second. A `config.toml` that stays unwritable, such as a read-only
+  one, is refused as before.
+
 ## [0.5.3] — 2026-12-25
 
 ### Added

@@ -189,6 +189,14 @@ describe("A2 discovery", () => {
     expect(reason).toContain(`model refuses ${MODELS[1]!.id}`)
   })
 
+  test("a catalogue write Vibe could not save is sent again", async () => {
+    const message = "Layer 'user-toml': cannot write config file at config.toml"
+    const f = fixture({ models: MODELS, refuseConfig: { configId: "model", value: MODELS[0]!.id, times: 1, message } })
+    const { models: catalog } = await discover({ binary: process.execPath, args: f.args, env: process.env })
+    expect(catalog).toHaveLength(MODELS.length)
+    expect(modelValues(f.stateDir).slice(0, 2)).toEqual([MODELS[0]!.id, MODELS[0]!.id])
+  })
+
   // `_meta` is another process's input, so an entry that carries something other than
   // levels costs those levels only: the names it does hold are kept, and nothing is thrown.
   const badEntries = [

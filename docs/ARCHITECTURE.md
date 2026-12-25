@@ -212,6 +212,9 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   reasoning level is written to the config option ACP categorises as `thought_level`, whatever id that option holds,
   and falls back to `thinking` when the snapshot carries no such option: Vibe keeps the historical id today, so the
   lookup is by category rather than by name. Vibe persists model and thinking as the user's defaults (documented, §6).
+  Windows refuses to replace `config.toml` while another process is using it, so a write Vibe refuses with `cannot write
+  config file` is sent up to four more times, within about a second, before it is refused; the discovery session's writes
+  do the same. Every other rejection is refused at once, and a stopped turn or discovery sends no further write.
 - The first prompt of a Vibe session carries the OpenCode system/role instructions for the task, followed by the user
   input, in a system block that opens with the plugin's own note (§4.6). The model therefore sees two system inputs:
   Vibe's own system prompt, which the plugin leaves as Mistral ships it — it never sets `system_prompt_id`, which
