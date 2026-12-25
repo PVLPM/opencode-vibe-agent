@@ -137,6 +137,13 @@ function readText(path: string): string | undefined {
   }
 }
 
+/** The usage one turn reports: what it spent, whatever the session had counted before it. */
+function expectTurnUsage(parts: Parameters<typeof finish>[0], input: number, output: number): void {
+  const usage = finish(parts)!.usage
+  expect(usage.inputTokens.total).toBe(input)
+  expect(usage.outputTokens.total).toBe(output)
+}
+
 function seeded(storage: MemoryStorage, prompt: LanguageModelV3Prompt, count = 1, id = FIRST): void {
   storage.values.set(STORAGE_SESSION + "session-1", { vibeSessionId: id, seen: seenOf(prompt, count) })
 }
@@ -913,8 +920,7 @@ describe("A6 persistence", () => {
     expect(h.prompts()[0]).toContain("two")
     expect(h.prompts()[0]).not.toContain("replayed answer")
     // Per-turn usage is the difference from the baseline the load carried.
-    expect(finish(result.parts)!.usage.inputTokens.total).toBe(50)
-    expect(finish(result.parts)!.usage.outputTokens.total).toBe(20)
+    expectTurnUsage(result.parts, 50, 20)
     await h.dispose()
   })
 
@@ -927,33 +933,7 @@ describe("A6 persistence", () => {
     )
     const result = await h.settle({ prompt: conversation("one", "two") })
     expect(result.error).toBeUndefined()
-    expect(finish(result.parts)!.usage.inputTokens.total).toBe(50)
-    expect(finish(result.parts)!.usage.outputTokens.total).toBe(20)
-    await h.dispose()
-  })
-
-  test("a busy lease is reported as a clear error", async () => {
-    const storage = new MemoryStorage()
-    seeded(storage, userPrompt("one"))
-    const h = harness({ load: { error: "HarnessSessionBusyError: session is leased" }, turns: [] }, { storage })
-    const result = await h.settle({ prompt: userPrompt("one") })
-    expect(String((result.error as Error).message)).toContain("owned by another live process")
-    expect(h.prompts()).toHaveLength(0)
-    await h.dispose()
-  })
-
-  test("Vibe's `Session is already open` is another owner, not a lost log", async () => {
-    const storage = new MemoryStorage()
-    seeded(storage, userPrompt("one"))
-    // The exact message a second process names the session with: the journal is intact, the
-    // session is simply still held.
-    const h = harness({ load: { error: "Session is already open" }, turns: [] }, { storage })
-    const result = await h.settle({ prompt: userPrompt("one") })
-    const message = String((result.error as Error).message)
-    expect(message).toContain("owned by another live process")
-    expect(message).toContain("Session is already open")
-    expect(message).not.toContain("log may have been removed")
-    expect(h.prompts()).toHaveLength(0)
+    expectTurnUsage(result.parts, 50, 20)
     await h.dispose()
   })
 
@@ -963,6 +943,40 @@ describe("A6 persistence", () => {
     const h = harness({ load: { error: "session not found" }, turns: [] }, { storage })
     const result = await h.settle({ prompt: userPrompt("one") })
     expect(String((result.error as Error).message)).toContain("could not be reopened")
+    expect(h.prompts()).toHaveLength(0)
+    await h.dispose()
+  })
+
+  // The three ways a runtime has named a session another process has open. The last is what
+  // vibe-acp 3.2.3 answers (`SessionOpenElsewhereError`, code -31011).
+  const HELD = [
+    "HarnessSessionBusyError: session is leased",
+    "Session is already open",
+    "This session is open in another Vibe window. Close it there, then try again.",
+  ]
+
+  test.each(HELD)("a session another process has open is continued on a seed: %s", async (error) => {
+    const storage = new MemoryStorage()
+    seeded(storage, userPrompt("one"))
+    const h = harness({ load: { error }, turns: [[{ text: "ok" }]] }, { storage })
+    const result = await h.settle({ prompt: conversation("one", "two") })
+    expect(result.error).toBeUndefined()
+    expect(h.prompts()).toHaveLength(1)
+    for (const message of ["one", "two"]) expect(h.prompts()[0]).toContain(message)
+    expect(h.notified).toHaveLength(1)
+    expect(h.notified[0]?.message).toContain("because another process has it open")
+    await h.dispose()
+  })
+
+  test.each(HELD)("a session held mid-turn is refused, naming the other owner: %s", async (error) => {
+    const storage = new MemoryStorage()
+    storedRow(storage, 1, 2, 1)
+    const h = harness({ load: { error }, turns: [] }, { storage })
+    const result = await h.settle({ prompt: conversation("one", "two") })
+    const message = String((result.error as Error).message)
+    // The journal is intact and the session is simply still held.
+    expect(message).toContain("owned by another live process")
+    expect(message).not.toContain("log may have been removed")
     expect(h.prompts()).toHaveLength(0)
     await h.dispose()
   })
