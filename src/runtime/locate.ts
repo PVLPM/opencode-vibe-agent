@@ -332,7 +332,7 @@ export async function runtimeHealth(
  * resolution failure carrying the upgrade command — not a session that half works, and
  * not a throw (D8): activation registers one placeholder model from it.
  */
-export const MIN_VIBE_VERSION = "3.2.2"
+const MIN_VIBE_VERSION = "3.2.2"
 
 /** Reads a runtime's own `--version` output; injectable so tests spawn nothing. */
 export type VersionProbe = (binary: string) => Promise<string | undefined>

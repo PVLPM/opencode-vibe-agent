@@ -21,7 +21,7 @@ export const SKILL_URL = new URL("../skills/vibe-agent-host-tools/SKILL.md", imp
  * The registry id, which is the directory name — the pairing OpenCode's own scanner makes
  * for a skill it finds on disk (`config/plugin/skill-file.ts`).
  */
-export const SKILL_ID = basename(dirname(fileURLToPath(SKILL_URL)))
+const SKILL_ID = basename(dirname(fileURLToPath(SKILL_URL)))
 
 /** One skill as the registry takes it: the frontmatter it indexes, and the body it serves. */
 export interface BundledSkill {

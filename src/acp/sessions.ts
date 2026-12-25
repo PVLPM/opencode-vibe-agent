@@ -195,7 +195,7 @@ export interface ForkBoundary {
  * only; a seed packs several messages into one entry, which is why the count is what
  * is kept, and an entry added since the last replay carries its count alone.
  */
-export interface JournalCover {
+interface JournalCover {
   readonly id?: string
   readonly covers: number
 }
@@ -230,7 +230,7 @@ interface ContextSnapshot {
   readonly places: ReadonlyMap<string, ContextPlace>
 }
 
-export interface Launcher {
+interface Launcher {
   readonly binary: string | undefined
   readonly args?: readonly string[]
   readonly env: NodeJS.ProcessEnv
