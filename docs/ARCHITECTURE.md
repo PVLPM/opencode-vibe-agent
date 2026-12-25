@@ -412,7 +412,9 @@ is recognised and does nothing; a revert staged after it is a new one, even at t
 while others are being applied waits for its own commit or the next prompt. A boundary Vibe's journal cannot name, or
 a rewind that returns early or fails, leaves the mark set and drops the waiting reverts, so the turn seeds the visible
 history instead of cutting a later one by a position the journal no longer shares. A successful rewind forgets the
-tracked system block, because the entry it removed may have carried it (§3.2).
+tracked system block, because the entry it removed may have carried it (§3.2). While an undo is still owed, the Vibe
+session holds what the user took back, so it is neither compacted nor forked: the compaction hook answers with the
+deterministic fallback (§3.3), and a fork is left to the seed with a `session.fork.skipped` line.
 
 Per Vibe entry the row keeps `{ id, covers }`: the id a `session/load` replay named that entry by, and how many
 OpenCode user messages it carries. The count is the part a replay cannot tell back — a seed or a catch-up packs

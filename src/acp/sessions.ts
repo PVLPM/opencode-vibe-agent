@@ -1976,6 +1976,9 @@ export class Sessions {
     // triggered it carries newer messages than the summary covered, and the fallback keeps
     // them while the cached text would drop them.
     if (entry.live !== undefined || this.queues.has(sessionID)) return { reason: "busy" }
+    // An undo still owed means Vibe's session, and any summary held from it, may carry the
+    // undone messages. Nothing is queued here, so a committed undo has been drained (§3.4).
+    if (this.revertPending.has(sessionID)) return { reason: "held" }
     // OpenCode asks again when it replaces or discards a held background summary. While the
     // request is still the checkpoint Vibe compacted, that text serves it; once a turn has
     // delivered newer history, the request is a new checkpoint and Vibe is asked again.
@@ -2529,6 +2532,12 @@ export class Sessions {
           if (timer !== undefined) clearTimeout(timer)
         }
         if (parent.live !== undefined || this.disposed || this.closed.has(input.parentID)) return
+        // Read on the queue, behind any committed undo's own work: one still owed leaves
+        // the journal holding what the user took back (§3.4).
+        if (this.revertPending.has(input.parentID)) {
+          this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "undo not applied" })
+          return
+        }
         await this.restore(parent)
         if (parent.vibeSessionId === undefined) return
         const at = this.branchAt(parent, index, input.boundary.type)

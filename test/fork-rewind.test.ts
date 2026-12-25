@@ -533,6 +533,13 @@ async function stagedAfterOlderCommitApplied(edited: string): Promise<void> {
   await h.dispose()
 }
 
+/** Two delivered turns, and an undo of the second that Vibe refused to apply. */
+async function undoRefused() {
+  const h = await twoTurns(3, { rewindError: { code: -32602, message: "unrelated protocol failure" } })
+  await revertTo(h, "m2")
+  return h
+}
+
 describe("native branch", () => {
   test("fork through a boundary starts from Vibe's own forked session", async () => {
     const h = scripted(3)
@@ -1087,6 +1094,29 @@ describe("native branch", () => {
     expect(text(parts)).toContain("b")
     expect(text(parts)).toContain("was restarted")
     expect(received(h, "session/new")).toHaveLength(2)
+    await h.dispose()
+  })
+
+  test("a compaction is not asked of a session an undo could not be applied to", async () => {
+    const h = await undoRefused()
+
+    const attempt = await h.sessions.compact("session-1", [{ role: "user", content: [{ type: "text", text: "one" }] }])
+
+    expect(attempt).toEqual({ reason: "held" })
+    expect(h.prompts()).not.toContain("/compact")
+    await h.dispose()
+  })
+
+  test("a fork is not cut from a session an undo could not be applied to", async () => {
+    const h = await undoRefused()
+    h.sessions.observeContext("session-1", ctx("one", { id: "m2b", text: "two edited" }))
+
+    await requestFork(h, { type: "through", messageID: "m2b" })
+
+    expect(received(h, "session/fork")).toHaveLength(0)
+    expect(h.events.filter((entry) => entry.event === "session.fork.skipped").map((entry) => entry.data?.reason)).toEqual([
+      "undo not applied",
+    ])
     await h.dispose()
   })
 

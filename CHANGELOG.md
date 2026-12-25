@@ -14,6 +14,9 @@ All notable changes to this project are documented here. The format follows
   messages OpenCode no longer showed. Waiting undos are now applied oldest to newest, each with its own context
   snapshot, and when one cannot be applied the later ones are left uncut and the next request reseeds the visible
   history in a new Vibe session.
+- **Compaction and fork no longer bring back undone messages (#92).** While an undo has not been applied to Vibe's
+  history, a compaction is answered with the deterministic summary of what OpenCode shows, and a fork starts from the
+  visible history as plain text.
 
 ## [0.5.2] — 2026-12-25
 
