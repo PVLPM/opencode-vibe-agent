@@ -26,20 +26,24 @@ import type {
   LanguageModelV3ToolResultOutput,
 } from "@ai-sdk/provider"
 
+import { Effect } from "effect"
+
 import {
   AGENT_HEADER,
   BRIDGE_SERVER,
   DEFAULT_TOOL_MODE,
   decideHostTools,
   KIND_HEADER,
+  PROVIDER_ID,
   ROUTE_HEADER,
   SESSION_HEADER,
   STORAGE_SESSION,
   toolSteer,
+  WAKE_CHANNEL,
   type ToolMode,
 } from "../src/config.ts"
 import { bridgeEndpoint } from "../src/acp/bridge.ts"
-import { bridgeBinaryOption } from "../src/plugin.ts"
+import { bridgeBinaryOption, contextHook, type ContextEvent } from "../src/plugin.ts"
 import { parseSettings, resolveOptions } from "../src/settings.ts"
 
 import { VibeLanguageModel } from "../src/model/language-model.ts"
@@ -158,9 +162,17 @@ function answered(h: Harness, id: string): string | undefined {
   return outcome?.optionId ?? outcome?.outcome
 }
 
+/** The shape of an injected host call's id (ARCHITECTURE §4.6). */
+const HOST_CALL = /^[0-9a-z]{9}-host-\d+$/
+
+/** What OpenCode's openai-chat Mistral-family normalisation does to tool call ids. */
+function normalizedForMistral(id: string): string {
+  return id.replace(/[^a-zA-Z0-9]/g, "").slice(0, 9).padEnd(9, "0")
+}
+
 /** The injected host tool-call of a live turn. */
 function injected(turn: { parts: readonly { type: string; toolCallId?: string }[] }) {
-  return turn.parts.find((part) => part.type === "tool-call" && part.toolCallId?.startsWith("host-"))
+  return turn.parts.find((part) => part.type === "tool-call" && part.toolCallId !== undefined && HOST_CALL.test(part.toolCallId))
 }
 
 /**
@@ -218,7 +230,7 @@ function endedClean(settled: Settled, h: Harness, said: string): void {
 
 /** How many host tool-calls a turn has injected so far. */
 function hostCallCount(turn: { parts: readonly LanguageModelV3StreamPart[] }): number {
-  return turn.parts.filter((part) => part.type === "tool-call" && part.toolCallId.startsWith("host-")).length
+  return turn.parts.filter((part) => part.type === "tool-call" && HOST_CALL.test(part.toolCallId)).length
 }
 
 /** How many parks the plugin has injected, as its own notes recorded them. */
@@ -374,6 +386,21 @@ async function restarted(storage: MemoryStorage): Promise<Harness> {
   const revived = harness({ turns: [[{ text: "resumed" }], [{ text: "next" }]] }, { hostTools: [], storage })
   await revived.ready()
   return revived
+}
+
+/** Storage whose session row holds `msg_late` pending after two delivered messages. */
+async function pendingAcrossReload(storage: MemoryStorage): Promise<void> {
+  const first = harness({ turns: [[{ text: "one" }], [{ text: "two" }]] }, { hostTools: ["subagent"], storage })
+  await first.ready()
+  await first.drive({ prompt: userPrompt("one") })
+  first.sessions.inboxEvent("session.inbox.enqueued", {
+    sessionID: "session-1",
+    inboxID: "msg_late",
+    item: { type: "synthetic", payload: { metadata: { source: "subagent", childID: "ses_child" } } },
+  })
+  // An ordinary turn carries the pending id into the row.
+  await first.drive({ prompt: conversation("one", "two") })
+  await first.dispose()
 }
 
 describe("the hostTools option", () => {
@@ -601,6 +628,50 @@ describe("the bridge attach", () => {
     expect(bridgeToken(loadedServers![0])).not.toBe(token)
     expect((loadedServers![0]!.args ?? []).some((arg) => arg.startsWith("--token="))).toBe(false)
     await revived.dispose()
+  })
+
+  test("a reopen in the same generation misses Vibe's descriptor cache and says hello again", async () => {
+    const h = harness(
+      {
+        mcpDescriptorCache: true,
+        turns: [[{ text: "one" }], [{ text: "two" }]],
+      },
+      { hostTools: [], toolMode: "opencode", idleTimeoutMs: 100 },
+    )
+    await h.ready()
+    const first = await h.settle({ prompt: userPrompt("one") })
+    expect(first.error).toBeUndefined()
+    expect(await waitFor(() => (running() === 0 ? true : undefined), 10_000)).toBe(true)
+    const second = await h.settle({ prompt: conversation("one", "two") })
+    // With the cached descriptor Vibe never starts this generation's bridge for the
+    // reopened session, so the plugin waits out its hello grace and refuses the turn.
+    expect(second.error).toBeUndefined()
+    expect(text(second.parts)).toBe("two")
+    const created = h.entries("recv").find((entry) => entry.method === "session/new")
+    const loaded = h.entries("recv").find((entry) => entry.method === "session/load")
+    // SAFETY: the fake logs the `mcpServers` descriptor list it received on both session opens.
+    const createdServers = created?.mcpServers as ServerEntry[] | undefined
+    // SAFETY: the same logged descriptor list on the `session/load` request.
+    const loadedServers = loaded?.mcpServers as ServerEntry[] | undefined
+    expect(createdServers).toHaveLength(1)
+    expect(loadedServers).toHaveLength(1)
+    expect(loaded?.sessionId).toBe(created?.sessionId)
+    expect(loadedServers![0]!.name).toBe(BRIDGE_SERVER)
+    expect(loadedServers![0]!.args).not.toEqual(createdServers![0]!.args)
+    expect(h.entries("mcp-cache-hit")).toHaveLength(0)
+    for (const entry of [createdServers![0]!, loadedServers![0]!]) {
+      const args = entry.args ?? []
+      expect(args).toContain("--session=session-1")
+      expect(args.some((arg) => arg.startsWith("--socket="))).toBe(true)
+      const token = bridgeToken(entry)
+      expect(token).toMatch(/^[0-9a-f]{64}$/)
+      expect(args.join(" ")).not.toContain(token!)
+    }
+    // The second child spawned and connected its own bridge after the reopen.
+    expect(h.entries("mcp-spawn")).toHaveLength(2)
+    expect(await waitFor(() => (h.entries("mcp-tools").length >= 2 ? true : undefined))).toBe(true)
+    expect(h.entries("mcp-tools")[1]!.tools).toEqual(["subagent"])
+    await h.dispose()
   })
 
   test("a listener that cannot bind is a logged disable, and the turn still runs", async () => {
@@ -905,6 +976,23 @@ describe("a parked bridged call", () => {
     expect(h.events.some((entry) => entry.event === "park.resolved")).toBe(true)
     expect(h.prompts()).toHaveLength(1)
     expect(h.entries("recv").filter((entry) => entry.method === "_rewind/to")).toHaveLength(0)
+    await h.dispose()
+  })
+
+  test("a revert while a fallback-seed turn is parked is still owed after that turn", async () => {
+    const h = harness({ turns: [DELEGATE_TURN, [{ text: "after" }]] }, { hostTools: ["subagent"] })
+    await h.ready()
+    // With no session yet there is nothing to rewind, so the first turn owes the seed.
+    await h.sessions.reverted({ sessionID: "session-1", to: "m1" })
+    const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
+    const toolCallId = await parked(turn1)
+    await h.sessions.reverted({ sessionID: "session-1", to: "m1" })
+    await h.settle({ prompt: continuation("delegate this", toolCallId, { type: "text", value: "child done" }) })
+    await turn1.done
+
+    await h.settle({ prompt: [...userPrompt("delegate this"), ...userPrompt("next")] })
+
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
     await h.dispose()
   })
 
@@ -1740,6 +1828,90 @@ describe("a parked bridged call", () => {
   })
 })
 
+describe("a later undo after a revert fallback", () => {
+  const history = (edited: boolean) => [
+    { id: "m1", role: "user" as const, content: [{ type: "text" as const, text: "one" }] },
+    {
+      id: edited ? "m2b" : "m2",
+      role: "user" as const,
+      content: [{ type: "text" as const, text: edited ? "two edited" : "two" }],
+    },
+  ]
+  const rewindCount = (h: Harness) => h.entries("recv").filter((entry) => entry.method === "_rewind/to").length
+
+  /** Two delivered turns and a revert fallback owed because the undo arrived with a parked call. */
+  async function fromParkedCall(): Promise<Harness> {
+    const h = harness(
+      { turns: [[{ text: "a" }], [{ text: "b" }], DELEGATE_TURN, [{ text: "after" }]] },
+      { hostTools: ["subagent"] },
+    )
+    await h.ready()
+    await h.settle({ prompt: conversation("one") })
+    await h.settle({ prompt: conversation("one", "two") })
+    h.sessions.observeContext("session-1", history(false))
+    const turn = h.driveLive({ prompt: conversation("one", "two", "delegate this") })
+    const toolCallId = await parked(turn)
+    // The live turn still holds the queue, so this undo leaves the seed fallback owed.
+    await h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+    const resumed = await h.settle({
+      prompt: continuation("delegate this", toolCallId, { type: "text", value: "child done" }),
+    })
+    await turn.done
+    expect(text(resumed.parts)).toContain("delegated")
+    expect(rewindCount(h)).toBe(0)
+    h.sessions.observeContext("session-1", history(true))
+    return h
+  }
+
+  /** Two delivered turns and a revert fallback owed because the rewind's row failed to persist. */
+  async function fromFailedPersist(): Promise<Harness> {
+    const storage = new MemoryStorage()
+    const h = harness(
+      { loadLeak: true, turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "after" }]] },
+      { storage },
+    )
+    await h.settle({ prompt: conversation("one") })
+    await h.settle({ prompt: conversation("one", "two") })
+    h.sessions.observeContext("session-1", history(false))
+    storage.failWrites = true
+    await h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+    storage.failWrites = false
+    // The rewind cut `u2`, but its row did not persist, so a seed fallback is owed.
+    expect(rewindCount(h)).toBe(1)
+    expect(h.events.some((entry) => entry.event === "session.rewind.persist-failed")).toBe(true)
+    h.sessions.observeContext("session-1", history(true))
+    return h
+  }
+
+  const FALLBACKS: ReadonlyArray<readonly [what: string, setup: () => Promise<Harness>, rewinds: number]> = [
+    ["a parked bridged call", fromParkedCall, 0],
+    ["a failed persist", fromFailedPersist, 1],
+  ]
+
+  for (const [what, setup, rewinds] of FALLBACKS) {
+    test(`a later undo after ${what} seeds instead of cutting by position`, async () => {
+      const h = await setup()
+      // The later undo's boundary is reachable by position in the shortened journal; the
+      // fallback means this cut must not happen and the next turn must seed the visible history.
+      await h.sessions.reverted({ sessionID: "session-1", to: "m1" })
+      expect(rewindCount(h)).toBe(rewinds)
+
+      const settled = await h.settle({ prompt: conversation("one", "two edited") })
+      expect(settled.error).toBeUndefined()
+      expect(text(settled.parts)).toContain("was restarted")
+      expect(text(settled.parts)).toContain("after")
+      expect(rewindCount(h)).toBe(rewinds)
+      expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
+      const seeded = h.prompts().at(-1)!
+      expect(seeded).toContain("<opencode-transcript>")
+      expect(seeded).toContain("<user>\none\n</user>")
+      expect(seeded).toContain("<user>\ntwo edited\n</user>")
+      expect(seeded).not.toContain("<user>\ntwo\n</user>")
+      await h.dispose()
+    }, 30_000)
+  }
+})
+
 /**
  * `"opencode"` mode (ARCHITECTURE §4.6): the child environment switches Vibe's own tools off, so
  * every host tool is bridged, the note gives the call form for a model that has no other way to write
@@ -2063,7 +2235,12 @@ ${SYSTEM}`)])
     // Vibe whose MCP client cannot start leaves behind.
     const h = harness(
       { turns: [] },
-      { hostTools: [], toolMode: "opencode", bridgeScript: join(tmpdir(), "vibe-agent-no-bridge.mjs") },
+      {
+        hostTools: [],
+        toolMode: "opencode",
+        bridgeScript: join(tmpdir(), "vibe-agent-no-bridge.mjs"),
+        bridgeHelloGraceMs: 100,
+      },
     )
     const result = await h.settle({ prompt: userPrompt("one") })
     // SAFETY: the harness hands back the error the turn threw, so its own message is this one.
@@ -2082,7 +2259,7 @@ ${SYSTEM}`)])
     copyFileSync(BRIDGE_SCRIPT, script)
     const h = harness(
       { turns: [[{ text: "one" }]] },
-      { hostTools: [], toolMode: "opencode", bridgeScript: script, idleTimeoutMs: 100 },
+      { hostTools: [], toolMode: "opencode", bridgeScript: script, idleTimeoutMs: 100, bridgeHelloGraceMs: 1_000 },
     )
     await h.ready()
     const tools = [tool("read")]
@@ -2097,6 +2274,139 @@ ${SYSTEM}`)])
     expect((next.error as Error).message).toContain("the bridge did not say hello after `session/new`")
     await h.dispose()
   })
+
+  test("a hello after the old two-second bound, inside the grace, runs the first turn", async () => {
+    // Vibe can answer `session/new` before its background discovery spawns the bridge. A 2.2 s
+    // spawn is past the old 2 s bound; the production ten-second grace admits it with room to spare.
+    const h = harness({ mcpSpawnDelayMs: 2_200, turns: [[{ text: "slow" }]] }, { hostTools: [], toolMode: "opencode" })
+    await h.ready()
+    const result = await h.settle({ prompt: userPrompt("one") })
+    expect(result.error).toBeUndefined()
+    expect(text(result.parts)).toBe("slow")
+    expect(h.events.some((entry) => entry.event === "bridge.hello-late")).toBe(false)
+    await h.dispose()
+  }, 20_000)
+
+  test("a hello after the grace refuses the turn, notes how late it was, and the next turn runs", async () => {
+    // An idle retirement makes the next turn `session/load`; the bridge then says hello 3 s
+    // after that answer, past the injected 0.5 s grace, and the next turn reuses the session.
+    // The 6 s idle keeps the child alive past the delayed spawn so the late hello can land.
+    const h = harness(
+      { mcpSpawnDelayMs: { load: 3_000 }, turns: [[{ text: "one" }], [{ text: "two" }]] },
+      { hostTools: [], toolMode: "opencode", bridgeHelloGraceMs: 500, idleTimeoutMs: 6_000 },
+    )
+    await h.ready()
+    const tools = [tool("read")]
+    const first = await h.settle({ prompt: systemPrompt(SYSTEM, "one"), tools })
+    expect(first.error).toBeUndefined()
+    expect(text(first.parts)).toBe("one")
+    await waitFor(() => (running() === 0 ? true : undefined), 10_000)
+    const refused = await h.settle({ prompt: conversation("one", "two"), tools })
+    // SAFETY: the harness hands back the error the turn threw, so its own message is this one.
+    expect((refused.error as Error).message).toContain("the bridge did not say hello after `session/new`")
+    const late = await waitFor(
+      () => h.events.find((entry) => entry.event === "bridge.hello-late" && entry.data?.sessionID === "session-1"),
+      10_000,
+    )
+    expect(Number(late.data?.lateMs)).toBeGreaterThan(0)
+    const next = await h.settle({ prompt: conversation("one", "two"), tools })
+    expect(next.error).toBeUndefined()
+    expect(text(next.parts)).toBe("two")
+    expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+    await h.dispose()
+  }, 30_000)
+
+  /** A grace long enough that a wait which ignores its end is unmistakable. */
+  const LONG_GRACE_MS = 20_000
+  /** The turn must settle far inside that grace, with room for a loaded machine's teardown. */
+  const SETTLE_INSIDE_MS = 8_000
+
+  /** Starts one `"opencode"` turn and returns it once it waits for the bridge's hello. */
+  async function waitingTurn(): Promise<{ h: Harness; turn: Promise<Settled> }> {
+    const h = harness(
+      { turns: [] },
+      {
+        hostTools: [],
+        toolMode: "opencode",
+        bridgeScript: join(tmpdir(), "vibe-agent-no-bridge.mjs"),
+        bridgeHelloGraceMs: LONG_GRACE_MS,
+      },
+    )
+    await h.ready()
+    const turn = h.settle({ prompt: userPrompt("one") })
+    await waitFor(() => (h.events.some((entry) => entry.event === "session.created") ? true : undefined))
+    return { h, turn }
+  }
+
+  /** Asserts a fenced turn settled cancelled far inside the grace. */
+  function expectCancelled(result: Settled, started: number): void {
+    expect(Date.now() - started).toBeLessThan(SETTLE_INSIDE_MS)
+    expect(result.error).toBeUndefined()
+    expect(finish(result.parts)?.finishReason.raw).toBe("cancelled")
+  }
+
+  /** Runs the turn after an interrupted one and asserts its bridge was heard in time. */
+  async function recoveredTurn(h: Harness): Promise<void> {
+    const next = await h.settle({ prompt: userPrompt("one") })
+    expect(next.error).toBeUndefined()
+    expect(text(next.parts)).toContain("recovered")
+    expect(h.events.some((entry) => entry.event === "bridge.hello-late")).toBe(false)
+  }
+
+  test("an abort during the hello wait settles at once and the next turn is not refused", async () => {
+    // A long grace makes the timing plain: the aborted turn must not wait it out, and the
+    // child it retired must not leave a miss that refuses the replacement.
+    const h = harness(
+      { mcpSpawnDelayMs: 2_500, turns: [[{ text: "recovered" }]] },
+      { hostTools: [], toolMode: "opencode", bridgeHelloGraceMs: LONG_GRACE_MS },
+    )
+    await h.ready()
+    const abort = new AbortController()
+    const turn = h.settle({ prompt: userPrompt("one"), signal: abort.signal })
+    await waitFor(() => (h.events.some((entry) => entry.event === "session.created") ? true : undefined))
+    const started = Date.now()
+    abort.abort()
+    expectCancelled(await turn, started)
+    // The next turn spawns a fresh child and runs once the delayed bridge says hello.
+    // A miss recorded for the aborted child would refuse it before the hello could.
+    await recoveredTurn(h)
+    await h.dispose()
+  }, 30_000)
+
+  test("a child exit during the hello wait ends the turn and the replacement's hello runs the next", async () => {
+    // The first child dies after `session/new` answers, while the turn waits for its bridge.
+    // The wait must end with the exit, not record a miss for a child that is gone; the next
+    // turn's fresh child hears its bridge on time and runs.
+    const h = harness(
+      { exitAfterOpenMs: { new: 100 }, mcpSpawnDelayMs: 2_000, turns: [[{ text: "recovered" }]] },
+      { hostTools: [], toolMode: "opencode", bridgeHelloGraceMs: LONG_GRACE_MS },
+    )
+    await h.ready()
+    const started = Date.now()
+    const first = await h.settle({ prompt: userPrompt("one") })
+    expect(Date.now() - started).toBeLessThan(SETTLE_INSIDE_MS)
+    expect(first.error).toBeDefined()
+    // SAFETY: the harness hands back the error the turn threw, so its own message is this one.
+    expect((first.error as Error).message).not.toContain("the bridge did not say hello after `session/new`")
+    await waitFor(() => (running() === 0 ? true : undefined), 10_000)
+    await recoveredTurn(h)
+    await h.dispose()
+  }, 30_000)
+
+  test("a session stop during the hello wait ends the turn at once", async () => {
+    const { h, turn } = await waitingTurn()
+    const started = Date.now()
+    await h.sessions.stop("session-1", "session deleted")
+    expectCancelled(await turn, started)
+    await h.dispose()
+  }, 30_000)
+
+  test("dispose during the hello wait resolves promptly", async () => {
+    const { h, turn } = await waitingTurn()
+    const started = Date.now()
+    await h.dispose()
+    expectCancelled(await turn, started)
+  }, 30_000)
 })
 
 // A native Vibe call in `"opencode"` mode is either the model's mistake or a configuration
@@ -2358,6 +2668,40 @@ describe("a native Vibe call in the opencode tool mode", () => {
 })
 
 describe("the wake ledger", () => {
+  /** Runs the plugin's real `context` hook over one request and returns its event (§3.5, §3.9). */
+  async function hookRequest(h: Harness, ids: readonly string[]): Promise<ContextEvent> {
+    const event: ContextEvent = { sessionID: "session-1", messages: ids.map((id) => ({ id })), options: {} }
+    await Effect.runPromise(contextHook(h.sessions, true)(event))
+    return event
+  }
+
+  /** Drives one request through the real model with the hook's provider option (§3.9). */
+  async function modelTurn(
+    h: Harness,
+    prompt: LanguageModelV3Prompt,
+    options: ContextEvent["options"],
+  ): Promise<Settled> {
+    register(h.dir, h.sessions)
+    const stream = (
+      await new VibeLanguageModel("test-model").doStream({
+        prompt,
+        tools: [...PASSED_TOOLS],
+        headers: {
+          [SESSION_HEADER]: "session-1",
+          [KIND_HEADER]: "primary",
+          [AGENT_HEADER]: "build",
+          [ROUTE_HEADER]: h.dir,
+        },
+        // SAFETY: the provider option dictionary the context hook wrote is string arrays, which the
+        // cast widens to the JSON object type the SDK's per-provider option map asks for.
+        providerOptions: { [PROVIDER_ID]: options } as LanguageModelV3CallOptions["providerOptions"],
+      })
+    ).stream
+    const list: LanguageModelV3StreamPart[] = []
+    for await (const part of stream) list.push(part)
+    return { parts: list, error: parts(list, "error")[0]?.error }
+  }
+
   test("two rounds of the same child, distinct notification ids, are both delivered", async () => {
     const h = harness({ turns: [[{ text: "one" }], [{ text: "two" }]] }, { hostTools: ["subagent"] })
     await h.ready()
@@ -2396,7 +2740,33 @@ describe("the wake ledger", () => {
     await h.dispose()
   })
 
-  test("a committed notification id is refused after a reload, and nothing is sent", async () => {
+  test("a duplicate id is dropped while a new message and a genuinely new notification deliver", async () => {
+    const h = harness({ turns: [[{ text: "one" }], [{ text: "two" }], [{ text: "three" }]] }, { hostTools: ["subagent"] })
+    await h.ready()
+    const first = wakeBlock("first")
+    const second = wakeBlock("second")
+    await h.drive({ prompt: userPrompt(first), wakes: ["msg_first"] })
+    // The same id arrives again with a new user message. The id is dropped and only the
+    // new message reaches Vibe: the delivered notification block stays in its prefix.
+    await h.drive({ prompt: conversation(first, "carry on"), wakes: ["msg_first"] })
+    expect(h.prompts()).toHaveLength(2)
+    expect(h.prompts()[1]).toBe("<user>\ncarry on\n</user>")
+    expect(h.events.find((event) => event.event === "wake.dropped")?.data).toEqual({
+      sessionID: "session-1",
+      wakes: ["msg_first"],
+    })
+    // A new notification id and its block still deliver exactly once.
+    await h.drive({ prompt: conversation(first, "carry on", second), wakes: ["msg_second"] })
+    expect(h.prompts()).toHaveLength(3)
+    expect(h.prompts()[2]).toContain("second")
+    expect(h.prompts()[2]).not.toContain("first")
+    const row = h.storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[]; seen?: { count: number } }
+    expect(row.wakes).toEqual(["msg_first", "msg_second"])
+    expect(row.seen?.count).toBe(3)
+    await h.dispose()
+  })
+
+  test("a committed notification id is dropped, and a request with nothing new still refuses", async () => {
     const storage = new MemoryStorage()
     const h = harness({ turns: [[{ text: "wake" }]] }, { hostTools: ["subagent"], storage })
     await h.ready()
@@ -2409,8 +2779,120 @@ describe("the wake ledger", () => {
     const revived = harness({ turns: [[{ text: "never" }]] }, { hostTools: ["subagent"], storage })
     await revived.ready()
     const second = await revived.settle({ prompt: conversation(wakeBlock("done")), wakes: ["msg_r"] })
-    expect(String(second.error)).toContain("already delivered")
+    // The committed id is dropped rather than refused whole, and the request adds no message.
+    expect(String(second.error)).toContain("adds no user message")
     expect(revived.prompts()).toHaveLength(0)
+    expect(revived.events.filter((event) => event.event === "wake.dropped").map((event) => event.data)).toEqual([
+      { sessionID: "session-1", wakes: ["msg_r"] },
+    ])
+    await revived.dispose()
+  })
+
+  test("a restored pending notification whose message is delivered is committed, not published later", async () => {
+    const storage = new MemoryStorage()
+    await pendingAcrossReload(storage)
+    const before = storage.values.get(STORAGE_SESSION + "session-1") as { pending?: string[]; wakes?: string[] }
+    expect(before.pending).toEqual(["msg_late"])
+    expect(before.wakes).toBeUndefined()
+
+    // The reload's first request goes through the real context hook and provider option:
+    // the hook runs before `restore()` read the row, so its request carries no wake
+    // notification — only the request's own message ids.
+    const revived = harness({ turns: [[{ text: "resumed" }], [{ text: "next" }]] }, { hostTools: ["subagent"], storage })
+    await revived.ready()
+    expect(revived.sessions.wakeIdsFor("session-1", ["msg_late"])).toEqual([])
+    const resumedHook = await hookRequest(revived, ["msg_one", "msg_two", "msg_late"])
+    expect(resumedHook.options[WAKE_CHANNEL]).toEqual({ messages: ["msg_one", "msg_two", "msg_late"] })
+    const resumed = await modelTurn(revived, conversation("one", "two", wakeBlock("late")), resumedHook.options)
+    expect(resumed.error).toBeUndefined()
+    expect(revived.prompts()).toHaveLength(1)
+    // The accepted request delivered the message, so its restored id is committed and no
+    // later hook publishes it as a wake.
+    expect(revived.sessions.wakeIdsFor("session-1", ["msg_late"])).toEqual([])
+    // SAFETY: the row is this plugin's own session record, written by the accepted turn above.
+    const row = storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[]; pending?: string[] }
+    expect(row.wakes).toEqual(["msg_late"])
+    expect(row.pending ?? []).toEqual([])
+    // The next request's hook carries its own message ids alone, and its prompt delivers
+    // only the new message.
+    const nextHook = await hookRequest(revived, ["msg_one", "msg_two", "msg_late", "msg_three"])
+    expect(nextHook.options[WAKE_CHANNEL]).toEqual({ messages: ["msg_one", "msg_two", "msg_late", "msg_three"] })
+    const next = await modelTurn(revived, conversation("one", "two", wakeBlock("late"), "again"), nextHook.options)
+    expect(next.error).toBeUndefined()
+    expect(revived.prompts()).toHaveLength(2)
+    expect(revived.prompts()[1]).toBe("<user>\nagain\n</user>")
+    await revived.dispose()
+  })
+
+  test("a request accepted after another request's hook ran does not commit the later request's pending notification", async () => {
+    let release = () => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let waiting = false
+    let gated = true
+    const h = harness(
+      { turns: [[{ text: "a" }], [{ text: "b" }]] },
+      {
+        hostTools: ["subagent"],
+        history: async () => {
+          if (gated) {
+            gated = false
+            waiting = true
+            await held
+          }
+          return []
+        },
+      },
+    )
+    await h.ready()
+    // Request A's real hook publishes A's own message ids in its provider option, and
+    // A's turn parks before reading them.
+    const a = await hookRequest(h, ["msg_a"])
+    const started = modelTurn(h, conversation("a"), a.options)
+    await waitFor(() => (waiting ? true : undefined))
+    // X is enqueued and request B's hook runs with X among its messages only.
+    h.sessions.inboxEvent("session.inbox.enqueued", {
+      sessionID: "session-1",
+      inboxID: "msg_x",
+      item: { type: "synthetic", payload: { metadata: { source: "subagent", childID: "ses_child" } } },
+    })
+    const b = await hookRequest(h, ["msg_a", "msg_x"])
+    expect(b.options[WAKE_CHANNEL]).toEqual({ notifications: ["msg_x"], messages: ["msg_a", "msg_x"] })
+    release()
+    const settled = await started
+    expect(settled.error).toBeUndefined()
+    // A's accepted prompt did not carry X, so X stays pending and B's option still
+    // publishes it.
+    // SAFETY: the row is this plugin's own session record, written by the turn A accepted.
+    const row = h.storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[]; pending?: string[] }
+    expect(row.wakes).toBeUndefined()
+    expect(row.pending).toEqual(["msg_x"])
+    expect(h.sessions.wakeIdsFor("session-1", ["msg_a", "msg_x"])).toEqual(["msg_x"])
+    await h.dispose()
+  })
+
+  test("a pending id is not committed when the stamped prompt no longer renders its message", async () => {
+    const storage = new MemoryStorage()
+    await pendingAcrossReload(storage)
+
+    const revived = harness({ turns: [[{ text: "three" }]] }, { hostTools: ["subagent"], storage })
+    await revived.ready()
+    const request = await hookRequest(revived, ["msg_one", "msg_two", "msg_late"])
+    // The context still lists msg_late, but the stamped prompt renders only three, so
+    // the accepted turn cannot claim the notification was delivered.
+    const stamped = [
+      ...conversation("one", "two").map((message, index) => ({ ...message, id: ["msg_one", "msg_two"][index]! })),
+      { role: "user" as const, id: "msg_three", content: [{ type: "text" as const, text: "three" }] },
+    ]
+    const settled = await modelTurn(revived, stamped, request.options)
+    expect(settled.error).toBeUndefined()
+    expect(revived.prompts()).toHaveLength(1)
+    // SAFETY: the row is this plugin's own session record, written by the turn above.
+    const row = storage.values.get(STORAGE_SESSION + "session-1") as { wakes?: string[]; pending?: string[] }
+    expect(row.wakes).toBeUndefined()
+    expect(row.pending).toEqual(["msg_late"])
+    expect(revived.sessions.wakeIdsFor("session-1", ["msg_late"])).toEqual(["msg_late"])
     await revived.dispose()
   })
 
@@ -2667,7 +3149,7 @@ describe("the provider stream hand-off", () => {
 
   /** The shape every hand-off closes with: the injected call, one `tool-calls` finish. */
   function handOff(h: Harness, delivered: ReadonlyArray<LanguageModelV3StreamPart>) {
-    const call = toolCalls(delivered).find((part) => part.toolCallId.startsWith("host-"))
+    const call = toolCalls(delivered).find((part) => HOST_CALL.test(part.toolCallId))
     expect(call).toBeDefined()
     expect(h.sessions.parkCount).toBe(1)
     expect(finish(delivered)?.finishReason.unified).toBe("tool-calls")
@@ -2686,7 +3168,7 @@ describe("the provider stream hand-off", () => {
       // The stream ended with the injected host call and a `tool-calls` finish
       // while the park is still injected: the turn keeps running, detached.
       handOff(h, firstParts)
-      const call = toolCalls(firstParts).find((part) => part.toolCallId.startsWith("host-"))
+      const call = toolCalls(firstParts).find((part) => HOST_CALL.test(part.toolCallId))
       expect(call?.providerExecuted).toBeUndefined()
       expect(finish(firstParts)?.finishReason.unified).toBe("tool-calls")
       // The rest of the turn is not in the closed stream.
@@ -2956,7 +3438,9 @@ describe("a native call beside a parked bridged call", () => {
       // The first result is in the step, but the second call is still open, so the
       // host call must not have been injected yet.
       await waitFor(() => (at(turn1, "tool-result", "bash-1") >= 0 ? true : undefined))
-      expect(turn1.parts.some((part) => part.type === "tool-call" && part.toolCallId?.startsWith("host-"))).toBe(false)
+      expect(
+        turn1.parts.some((part) => part.type === "tool-call" && part.toolCallId !== undefined && HOST_CALL.test(part.toolCallId)),
+      ).toBe(false)
       h.open("bash-two")
       const toolCallId = await parked(turn1)
       settledBeforeHost(turn1, toolCallId, ["bash-1", "bash-2"])
@@ -3019,7 +3503,9 @@ describe("a native call beside a parked bridged call", () => {
       abort.abort()
       await turn1.done
       // No host call was ever injected, so no native execution outlived the step.
-      expect(turn1.parts.some((part) => part.type === "tool-call" && part.toolCallId?.startsWith("host-"))).toBe(false)
+      expect(
+        turn1.parts.some((part) => part.type === "tool-call" && part.toolCallId !== undefined && HOST_CALL.test(part.toolCallId)),
+      ).toBe(false)
       expect(finish(turn1.parts)?.finishReason.unified).toBe("stop")
       expect(h.sessions.parkCount).toBe(0)
       expect(h.events.some((entry) => entry.event === "park.abandoned")).toBe(true)
@@ -3028,6 +3514,50 @@ describe("a native call beside a parked bridged call", () => {
     }
   }, 30_000)
 })
+
+test("a legacy host result after reload is discarded without sending a new prompt", async () => {
+  const h = harness({ turns: [DELEGATE_TURN] }, { hostTools: ["subagent"] })
+  try {
+    await h.ready()
+    const late = await h.settle({
+      prompt: continuation("delegate this", "host-1", { type: "text", value: "late native result" }),
+    })
+    expect(finish(late.parts)?.finishReason.raw).toBe("abandoned")
+    expect(h.prompts()).toHaveLength(0)
+  } finally {
+    await h.dispose()
+  }
+}, 30_000)
+
+test("a reloaded plugin does not reuse a host call ID in the same conversation", async () => {
+  const storage = new MemoryStorage()
+  const first = harness({ turns: [DELEGATE_TURN] }, { hostTools: ["subagent"], storage })
+  const completed = { type: "text", value: "done" } as const
+  let firstId: string
+  try {
+    await first.ready()
+    const turn = first.driveLive({ prompt: userPrompt("delegate this") })
+    firstId = await parked(turn)
+    await first.settle({ prompt: continuation("delegate this", firstId, completed) })
+    await turn.done
+  } finally {
+    await first.dispose()
+  }
+
+  const second = harness({ turns: [DELEGATE_TURN] }, { hostTools: ["subagent"], storage })
+  try {
+    await second.ready()
+    // OpenCode sends earlier tool calls as part of the resumed conversation.
+    const turn = second.driveLive({
+      prompt: [...continuation("delegate this", firstId, completed), ...userPrompt("again")],
+    })
+    const nextId = await parked(turn)
+    expect(nextId).toMatch(HOST_CALL)
+    expect(normalizedForMistral(nextId)).not.toBe(normalizedForMistral(firstId))
+  } finally {
+    await second.dispose()
+  }
+}, 30_000)
 
 /**
  * The hybrid park (`"opencode"` mode, ARCHITECTURE §4.6): a bridged call gets OpenCode's own
@@ -3132,9 +3662,9 @@ describe("the hybrid park", () => {
   }
 
   /** The continuation that answers the first park: driven, because it ends at the next one. */
-  function answers(h: Harness, value: string): LiveTurn {
+  function answers(h: Harness, toolCallId: string, value: string): LiveTurn {
     return h.driveLive({
-      prompt: continuation("delegate this", "host-1", { type: "text", value }),
+      prompt: continuation("delegate this", toolCallId, { type: "text", value }),
       tools: PASSED,
     })
   }
@@ -3188,16 +3718,15 @@ describe("the hybrid park", () => {
   })
 
   test("no result by the bound: Vibe is told the call is still running, and its later text waits", async () => {
-    const { h, turn1 } = await hybrid({ script: { turns: [SLOW] }, bound: 100 })
+    const { h, turn1, toolCallId } = await hybrid({ script: { turns: [SLOW] }, bound: 100 })
     try {
-      expect(await parked(turn1)).toBe("host-1")
       const answer = await mcpAnswer(h)
       expect(answer.isError).toBeUndefined()
-      expect(answer.content).toEqual([{ type: "text", text: stillRunning("subagent", "host-1") }])
+      expect(answer.content).toEqual([{ type: "text", text: stillRunning("subagent", toolCallId) }])
       // The turn ends normally. Its text after that answer belongs to a stream the host
       // closed at the park, so it is replayed on the next request instead of being dropped.
       await turn1.done
-      const next = await h.settle({ prompt: continuation("delegate this", "host-1", { type: "text", value: "slow" }) })
+      const next = await h.settle({ prompt: continuation("delegate this", toolCallId, { type: "text", value: "slow" }) })
       expect(next.parts[0]?.type).toBe("text-start")
       expect(text(next.parts)).toBe("after")
       expect(finish(next.parts)?.finishReason.unified).toBe("stop")
@@ -3272,40 +3801,45 @@ describe("the hybrid park", () => {
   })
 
   test("three calls, one approved and two declined: only the first ran, and the turn continues", async () => {
-    const { h, synthetic, turn1 } = await hybrid({
+    const { h, synthetic, toolCallId: firstId } = await hybrid({
       script: { turns: [[...CASCADE, { mcpCall: { tool: "todowrite", input: TODO_INPUT } }, { text: "sum" }]] },
       tools: ["subagent", "todowrite"],
       passed: [...PASSED],
     })
     try {
-      expect(await parked(turn1)).toBe("host-1")
       // A is approved: its result arrives in the continuation, which ends at B's park.
-      const second = answers(h, "A")
-      expect(await waitFor(() => toolCalls(second.parts)[0])).toMatchObject({ toolCallId: "host-2" })
+      const second = answers(h, firstId, "A")
+      const secondId = await parked(second)
+      expect(secondId).not.toBe(firstId)
       expect(mcpResult(h).content).toEqual([{ type: "text", text: "A" }])
       expect(finish(second.parts)?.finishReason.unified).toBe("tool-calls")
       // B is declined: that call is answered, and the first carrier wakes the session.
-      await declined(h, "host-2", "todowrite")
+      await declined(h, secondId, "todowrite")
       const first = await mcpAnswer(h, 1)
       expect(first.content).toEqual([{ type: "text", text: "rejected by the user" }])
       // C arrives while the turn is detached, so it waits for the request the carrier opens.
       const waiting = await waitFor(() =>
-        h.events.find((event) => event.event === "park.waiting" && event.data?.toolCallId === "host-3"),
+        h.events.find((event) =>
+          event.event === "park.waiting" && event.data?.toolCallId !== firstId && event.data?.toolCallId !== secondId
+        ),
       )
       expect(waiting.data?.tool).toBe("todowrite")
       // The notice names the call OpenCode declined, not the one the turn began with.
-      const notice = carrier("todowrite", "host-2")
+      const notice = carrier("todowrite", secondId)
       expect(synthetic.calls[0]?.text).toBe(notice)
       const third = h.driveLive({ prompt: conversation("delegate this", notice), tools: [...PASSED] })
-      expect(await waitFor(() => toolCalls(third.parts)[0])).toMatchObject({ toolCallId: "host-3" })
+      const thirdId = await parked(third)
+      expect(waiting.data?.toolCallId).toBe(thirdId)
+      expect(thirdId).not.toBe(firstId)
+      expect(new Set([firstId, secondId, thirdId].map(normalizedForMistral)).size).toBe(3)
       // C is declined too, and Vibe's last text is left for the next request.
-      await declined(h, "host-3", "todowrite")
+      await declined(h, thirdId, "todowrite")
       const secondDecline = await mcpAnswer(h, 2)
       expect(secondDecline.content).toEqual([{ type: "text", text: "rejected by the user" }])
       await waitFor(() => (synthetic.calls.length > 1 ? true : undefined))
       // The last carrier request replays Vibe's answer and sends nothing to Vibe.
       const fourth = h.driveLive({
-        prompt: conversation("delegate this", notice, carrier("todowrite", "host-3")),
+        prompt: conversation("delegate this", notice, carrier("todowrite", thirdId)),
         tools: [...PASSED],
       })
       await waitFor(() => (parts(fourth.parts, "finish").length > 0 ? true : undefined))
@@ -3320,7 +3854,7 @@ describe("the hybrid park", () => {
   }, 30_000)
 
   test("a new bridged call while one is backgrounded is refused, naming the running call", async () => {
-    const { h, turn1 } = await hybrid({
+    const { h, turn1, toolCallId } = await hybrid({
       script: { turns: [STEPS] },
       tools: ["subagent", "todowrite"],
       passed: [...PASSED],
@@ -3328,12 +3862,12 @@ describe("the hybrid park", () => {
     })
     try {
       await waitFor(() => (h.entries("mcp-result").length > 1 ? true : undefined))
-      expect(mcpResult(h, 0).content[0]!.text).toBe(stillRunning("subagent", "host-1"))
+      expect(mcpResult(h, 0).content[0]!.text).toBe(stillRunning("subagent", toolCallId))
       const refused = mcpResult(h, 1)
       expect(refused.isError).toBe(true)
       expect(refused.content[0]!.text).toBe(
-        "vibe-agent: subagent (host-1) is still running in OpenCode, and OpenCode runs one step at a time, so this " +
-          "todowrite call was not started. End your turn; host-1's result will arrive as a message, then call " +
+        `vibe-agent: subagent (${toolCallId}) is still running in OpenCode, and OpenCode runs one step at a time, so this ` +
+          `todowrite call was not started. End your turn; ${toolCallId}'s result will arrive as a message, then call ` +
           "todowrite again.",
       )
       // The refusal is not a park: the call that is running keeps the registry.
@@ -3412,14 +3946,18 @@ describe("the hybrid park", () => {
       // The carrier that would have woken the session could not be posted, so the call Vibe
       // sends next is never injected and its own clock runs out. The bound is said as it is:
       // a second and a half is not two seconds.
-      const unstarted = "vibe-agent: the bridged call todowrite (host-2) was not started within 1.5 s; nothing ran."
+      const waiting = await waitFor(() =>
+        h.events.find((event) => event.event === "park.waiting" && event.data?.tool === "todowrite"),
+      )
+      const unstarted =
+        `vibe-agent: the bridged call todowrite (${waiting.data?.toolCallId}) was not started within 1.5 s; nothing ran.`
       const refused = await mcpAnswer(h, 1)
       expect(refused.isError).toBe(true)
       expect(refused.content[0]!.text).toBe(unstarted)
       expect(h.notified.filter((entry) => entry.level === "warning").map((entry) => entry.message)).toEqual([unstarted])
       const failed = h.notified.filter((entry) => entry.level === "error").map((entry) => entry.message)
       expect(failed).toHaveLength(1)
-      expect(failed[0]).toContain("subagent (host-1) could not be posted to OpenCode")
+      expect(failed[0]).toContain(`subagent (${toolCallId}) could not be posted to OpenCode`)
       expect(failed[0]).toContain("Vibe will not see it")
       await turn1.done
     } finally {
@@ -3428,14 +3966,14 @@ describe("the hybrid park", () => {
   })
 
   test("dispose with a call still running in OpenCode warns once, naming it and what it swallowed", async () => {
-    const { h, turn1 } = await hybrid({ script: { turns: [SLOW] }, bound: 100 })
+    const { h, turn1, toolCallId } = await hybrid({ script: { turns: [SLOW] }, bound: 100 })
     await backgrounded(h, turn1)
     await h.dispose()
     expect(h.notified.filter((entry) => entry.level === "warning")).toEqual([
       {
         level: "warning",
         message:
-          "vibe-agent: the plugin stopped while subagent (host-1) was still running in OpenCode; its result will " +
+          `vibe-agent: the plugin stopped while subagent (${toolCallId}) was still running in OpenCode; its result will ` +
           "not reach Vibe. Vibe's output after that call was not shown.",
       },
     ])
@@ -3474,7 +4012,7 @@ describe("the hybrid park", () => {
       expect(h.sessions.parkCount).toBe(0)
       // Nothing stayed behind to answer the next one with a refusal: it parks instead.
       const turn2 = h.driveLive({ prompt: userPrompt("again"), tools: [...PASSED] })
-      expect(await parked(turn2)).toBe("host-2")
+      expect(await parked(turn2)).not.toBe(toolCallId)
     } finally {
       await h.dispose()
     }
@@ -3504,14 +4042,14 @@ describe("the hybrid park", () => {
   })
 
   test("what the detached turn still used rides the request that replays it", async () => {
-    const { h, turn1 } = await hybrid({
+    const { h, turn1, toolCallId } = await hybrid({
       script: { usages: [{ inputTokens: 3_000, outputTokens: 80 }], turns: [[...USED, { text: "after" }]] },
       bound: 100,
     })
     try {
       await backgrounded(h, turn1)
       const next = await h.settle({
-        prompt: continuation("delegate this", "host-1", { type: "text", value: "slow" }),
+        prompt: continuation("delegate this", toolCallId, { type: "text", value: "slow" }),
       })
       // The request that replays the turn's tail reports what that tail measured.
       expect(finish(next.parts)!.usage.inputTokens.total).toBe(2_000)
@@ -3522,7 +4060,7 @@ describe("the hybrid park", () => {
   })
 
   test("a native call settling after detachment injects nothing into the closed stream", async () => {
-    const { h, synthetic, turn1 } = await hybrid({
+    const { h, synthetic, toolCallId: firstId } = await hybrid({
       script: {
         turns: [
           [
@@ -3544,21 +4082,22 @@ describe("the hybrid park", () => {
     try {
       // A is answered, which injects B and closes this stream again. B is declined, and C
       // arrives with no stream left: it waits for the request that attaches next.
-      await parked(turn1)
-      const second = answers(h, "A")
-      expect(await waitFor(() => toolCalls(second.parts)[0])).toMatchObject({ toolCallId: "host-2" })
-      await declined(h, "host-2", "todowrite")
+      const second = answers(h, firstId, "A")
+      const secondId = await parked(second)
+      await declined(h, secondId, "todowrite")
       await waitFor(() =>
-        h.events.find((event) => event.event === "park.waiting" && event.data?.toolCallId === "host-3"),
+        h.events.find((event) =>
+          event.event === "park.waiting" && event.data?.toolCallId !== firstId && event.data?.toolCallId !== secondId
+        ),
       )
       // The turn runs to its end with the native call settled: nothing may be injected into
       // the closed stream, so C is still waiting when the next request arrives.
       h.open("held")
       await second.done
-      const notice = carrier("todowrite", "host-2")
+      const notice = carrier("todowrite", secondId)
       expect(synthetic.calls[0]?.text).toBe(notice)
       const third = await h.settle({ prompt: conversation("delegate this", notice) })
-      expect(toolCalls(third.parts).filter((part) => part.toolCallId.startsWith("host-"))).toEqual([])
+      expect(toolCalls(third.parts).filter((part) => HOST_CALL.test(part.toolCallId))).toEqual([])
       expect(finish(third.parts)?.finishReason.unified).toBe("stop")
       expect(h.sessions.parkCount).toBe(0)
     } finally {
@@ -3567,12 +4106,12 @@ describe("the hybrid park", () => {
   }, 30_000)
 
   test("a deleted session loses its background call with one warning naming it", async () => {
-    const { h, turn1 } = await hybrid({ script: { turns: [SLOW] }, bound: 100 })
+    const { h, turn1, toolCallId } = await hybrid({ script: { turns: [SLOW] }, bound: 100 })
     try {
       await backgrounded(h, turn1)
       await h.sessions.stop(SESSION, "deleted")
       expect(h.notified.filter((entry) => entry.level === "warning").map((entry) => entry.message)).toEqual([
-        "vibe-agent: the session stopped while subagent (host-1) was still running in OpenCode; its result will " +
+        `vibe-agent: the session stopped while subagent (${toolCallId}) was still running in OpenCode; its result will ` +
           "not reach Vibe.",
       ])
       expect(h.sessions.parkCount).toBe(0)
@@ -3614,7 +4153,7 @@ describe("the hybrid park", () => {
       expect(error).toEqual({
         level: "error",
         message:
-          "vibe-agent: the result of the bridged call subagent (host-1) could not be posted to OpenCode (the " +
+          `vibe-agent: the result of the bridged call subagent (${toolCallId}) could not be posted to OpenCode (the ` +
           "plugin was given no synthetic surface), so Vibe will not see it. OpenCode's own tool call still shows it.",
       })
       expect(h.sessions.parkCount).toBe(0)

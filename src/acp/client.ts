@@ -52,7 +52,7 @@ function capabilitiesOf(answer: unknown): RuntimeCapabilities {
   }
 }
 
-export interface SessionUpdateNotification {
+interface SessionUpdateNotification {
   readonly sessionId: string
   readonly update: Record<string, unknown> & { sessionUpdate?: string }
 }
@@ -120,13 +120,13 @@ export interface PermissionRequest {
  * on `allow_always`, `allow_always_permanent` and the path-scope options), which
  * is where an `outside_directory` scope is found (ARCHITECTURE §4.2).
  */
-export interface PermissionOption {
+interface PermissionOption {
   readonly optionId?: string
   readonly _meta?: { readonly required_permissions?: ReadonlyArray<RequiredPermission> } & Record<string, unknown>
 }
 
 /** A required permission as Vibe serialises it: snake_case, no alias (`utils.py:44-47`). */
-export interface RequiredPermission {
+interface RequiredPermission {
   readonly scope?: string
   readonly invocation_pattern?: string
   readonly session_pattern?: string
@@ -719,12 +719,24 @@ export function levelId(options: ReadonlyArray<ConfigOption>): string {
 }
 
 /**
+ * Vibe's raw RPC error message, kept beside the translated Error so `loadFailure` can
+ * classify the rejection before sanitising and truncation (§3.1). Never logged or shown.
+ */
+const RAW_MESSAGES = new WeakMap<Error, string>()
+
+/** The raw message Vibe's RPC error carried, before wrapping and truncation, if any. */
+export function rawFailureMessage(error: unknown): string | undefined {
+  return error instanceof Error ? RAW_MESSAGES.get(error) : undefined
+}
+
+/**
  * Every failure that reaches the user carries the method, a sanitised message and
  * (for setup problems) the one action that fixes it. Raw child output stays in the
  * bounded tail and never becomes the message itself.
  */
 function translate(method: string, error: unknown, stderr = ""): Error {
   const value = error as { code?: number; message?: string; data?: unknown }
+  const raw = typeof value?.message === "string" ? value.message : typeof error === "string" ? error : undefined
   const text = sanitize(value?.message ?? error, 600)
   if (/missing api key|not signed in|unauthorized|credential/i.test(text)) {
     return new AuthError(
@@ -739,5 +751,6 @@ function translate(method: string, error: unknown, stderr = ""): Error {
   // turn ran. `error.data` is read by nothing, and the ACP SDK notes it can carry MCP
   // environment and header values, so it is never copied into an Error the host keeps.
   if (value?.code !== undefined) Object.assign(wrapped, { code: value.code })
+  if (raw !== undefined) RAW_MESSAGES.set(wrapped, raw)
   return wrapped
 }

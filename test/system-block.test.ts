@@ -5,12 +5,14 @@
 // compaction restarts the session, and a turn that changes nothing carries no block at all.
 
 import { describe, expect, test } from "bun:test"
+import { writeFileSync } from "node:fs"
+import { join } from "node:path"
 import { Effect } from "effect"
 import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt } from "@ai-sdk/provider"
-import { STORAGE_SESSION } from "../src/config.ts"
+import { STORAGE_SESSION, VIBE_IDENTITY } from "../src/config.ts"
 import { SYSTEM_REPLACES } from "../src/model/prompt.ts"
 import { compactionAnswer } from "../src/plugin.ts"
-import { conversation, harness, toolCalls, toolResults, userPrompt, type Harness } from "./lib/harness.ts"
+import { conversation, harness, text, toolCalls, toolResults, userPrompt, waitFor, type Harness } from "./lib/harness.ts"
 
 const SYSTEM = "You are OpenCode."
 
@@ -20,6 +22,66 @@ const REOPENED = `<opencode-system>\n${SYSTEM_REPLACES}\n`
 /** A request as OpenCode sends it: the system content, then the visible conversation. */
 function request(system: string, ...texts: string[]): LanguageModelV3Prompt {
   return [{ role: "system", content: system }, ...conversation(...texts)]
+}
+
+/** The visible context hook's user messages, with the ids a revert boundary names. */
+function context(...texts: string[]) {
+  return texts.map((text, index) => ({
+    id: `m${index + 1}`,
+    role: "user" as const,
+    content: [{ type: "text" as const, text }],
+  }))
+}
+
+/** The options that put a case in one tool mode, with the bridge "opencode" mode needs. */
+function modeOptions(toolMode: "vibe" | "opencode"): Parameters<typeof harness>[1] {
+  return toolMode === "vibe" ? {} : { hostTools: [], toolMode: "opencode" }
+}
+
+/** The latest prompt carried the block, and "opencode" mode's note that names its tools. */
+function expectBlock(h: Harness, system: string, toolMode: "vibe" | "opencode"): void {
+  const sent = h.prompts().at(-1) ?? ""
+  expect(sent).toContain("<opencode-system>")
+  expect(sent).toContain(system)
+  if (toolMode === "opencode") expect(sent).toContain("Your tool list is Vibe's own")
+}
+
+/** The edited first message was delivered with its block, and no other reply was expected. */
+async function expectEditedReply(
+  h: Harness,
+  parts: Awaited<ReturnType<Harness["drive"]>>,
+  toolMode: "vibe" | "opencode",
+): Promise<void> {
+  expectBlock(h, SYSTEM, toolMode)
+  expect(h.prompts().at(-1)!.endsWith("<user>\none edited\n</user>")).toBe(true)
+  expect(text(parts)).toBe("b")
+  await h.dispose()
+}
+
+/** Two delivered turns, the second under `secondSystem`, for the later-message undo cases. */
+async function twoSystemTurns(toolMode: "vibe" | "opencode", secondSystem = SYSTEM): Promise<Harness> {
+  const h = harness(
+    { turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }], [{ text: "d" }]] },
+    modeOptions(toolMode),
+  )
+  await h.ready()
+  h.sessions.observeContext("session-1", context("one"))
+  await h.drive({ prompt: request(SYSTEM, "one") })
+  h.sessions.observeContext("session-1", context("one", "two"))
+  await h.drive({ prompt: request(secondSystem, "one", "two") })
+  return h
+}
+
+/**
+ * A request whose system message carries OpenCode's text parts, a shape the provider's prompt
+ * type does not model for the system role but `RequestContent` accepts.
+ */
+function partsRequest(parts: readonly string[], ...texts: string[]): LanguageModelV3Prompt {
+  const content: unknown = parts.map((text) => ({ type: "text", text }))
+  // SAFETY: OpenCode may send system content as text parts; `RequestContent` reads both shapes,
+  // so the provider type's string-only system role is narrower than the request this sends.
+  const system = { role: "system", content } as LanguageModelV3Prompt[number]
+  return [system, ...conversation(...texts)]
 }
 
 /** A request carrying two system messages, as a host with two instruction layers sends one. */
@@ -43,6 +105,44 @@ async function driveTurns(h: Harness, count: number, system = SYSTEM, from = 1):
 function expectNoResend(h: Harness): void {
   expect(h.prompts()[2]).toBe("<user>\nthree\n</user>")
   expect(h.events.some((entry) => entry.event === "system.resent")).toBe(false)
+}
+
+/** The prompts after a completed compaction: the block returns once, then only the user message. */
+function expectCompactedResend(h: Harness, blockText: string): void {
+  const sent = h.prompts()
+  expect(sent[2]!.startsWith(REOPENED)).toBe(true)
+  expect(sent[2]).toContain(blockText)
+  expect(sent[2]!.endsWith("<user>\nthree\n</user>")).toBe(true)
+  expect(sent[3]).toBe("<user>\nfour\n</user>")
+  // Once: the completion is the count, and the start beside it is not a second one.
+  expect(h.events.filter((entry) => entry.event === "system.resent")).toMatchObject([
+    { data: { reason: "compacted", replaces: true } },
+  ])
+}
+
+/** The changed tool list sends one replacing note block, then an unchanged turn sends none. */
+function expectToolNoteChange(h: Harness): void {
+  const sent = h.prompts()
+  expect(sent[1]!.startsWith(REOPENED)).toBe(true)
+  expect(sent[1]).toContain("`tools.mcp_opencode_host.shell`")
+  expect(sent[1]).not.toContain("`tools.mcp_opencode_host.read`")
+  expect(sent[1]!.endsWith("<user>\ntwo\n</user>")).toBe(true)
+  expect(sent[2]).toBe("<user>\nthree\n</user>")
+}
+
+/** A four-turn session whose second response carries one completed compaction checkpoint. */
+function compacting(toolMode: "opencode" | "vibe" = "opencode"): Harness {
+  return checkpointed(
+    { status: "completed", rawOutput: { summaryLength: 40 } },
+    { hostTools: [], toolMode },
+  )
+}
+
+/** A full seed, a bare follow-up, and then the full block again. */
+async function driveFullBareFull(h: Harness): Promise<void> {
+  await h.drive({ prompt: request(SYSTEM, "one") })
+  await h.drive({ prompt: conversation("one", "two") })
+  await h.drive({ prompt: request(SYSTEM, "one", "two", "three") })
 }
 
 /** What each `system.resent` note said, in order: the reason and whether a block was replaced. */
@@ -292,15 +392,7 @@ describe("the system block after a Vibe compaction", () => {
       expect(toolCalls(parts)).toEqual([])
       expect(toolResults(parts)).toEqual([])
       await driveTurns(h, 4, SYSTEM, 3)
-      const sent = h.prompts()
-      expect(sent[2]!.startsWith(REOPENED)).toBe(true)
-      expect(sent[2]).toContain(SYSTEM)
-      expect(sent[2]!.endsWith("<user>\nthree\n</user>")).toBe(true)
-      expect(sent[3]).toBe("<user>\nfour\n</user>")
-      // Once: the completion is the count, and the start beside it is not a second one.
-      expect(h.events.filter((entry) => entry.event === "system.resent")).toMatchObject([
-        { data: { reason: "compacted", replaces: true } },
-      ])
+      expectCompactedResend(h, SYSTEM)
       await h.dispose()
     },
   )
@@ -402,10 +494,312 @@ describe("the system block after a Vibe compaction", () => {
   })
 })
 
-test("a first prompt with no system message still carries none", async () => {
+test("in vibe mode a first prompt with no system message still carries none", async () => {
   const h = scripted()
   await h.drive({ prompt: userPrompt("one") })
   await h.drive({ prompt: conversation("one", "two") })
   expect(h.prompts()[1]).toBe("<user>\ntwo\n</user>")
   await h.dispose()
+})
+
+describe("a session whose requests carry no system message", () => {
+  /** Four scripted turns for a session that never sends a system message. */
+  function bare(): Harness {
+    return harness(
+      { turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }], [{ text: "d" }]] },
+      { hostTools: [], toolMode: "opencode" },
+    )
+  }
+
+  test("in opencode mode the seed carries the note, and an ordinary later turn repeats nothing", async () => {
+    const h = bare()
+    await h.ready()
+    await h.drive({ prompt: userPrompt("one") })
+    await h.drive({ prompt: conversation("one", "two") })
+    const sent = h.prompts()
+    // The seed's leading block is the note, since the request carried no system message.
+    expect(sent[0]!.startsWith(`<opencode-transcript>\n<opencode-system>\n${VIBE_IDENTITY}\n`)).toBe(true)
+    // The seed recorded that block, so the next ordinary turn carries only its user message.
+    expect(sent[1]).toBe("<user>\ntwo\n</user>")
+    expect(h.events.some((entry) => entry.event === "system.resent")).toBe(false)
+    await h.dispose()
+  })
+
+  test("in vibe mode the seed still carries no system block", async () => {
+    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [], toolMode: "vibe" })
+    await h.ready()
+    await h.drive({ prompt: userPrompt("one") })
+    const seed = h.prompts()[0]!
+    expect(seed).not.toContain("<opencode-system>")
+    expect(seed).not.toContain(VIBE_IDENTITY)
+    await h.dispose()
+  })
+
+  test("in vibe mode a note-only request after a bare seed sends the note", async () => {
+    const h = harness(
+      { turns: [[{ text: "a" }], [{ text: "b" }]] },
+      { hostTools: [], toolMode: "vibe" },
+    )
+    await h.ready()
+    await h.drive({ prompt: userPrompt("one") })
+    await h.drive({ prompt: request("", "one", "two") })
+    const sent = h.prompts()
+    expect(sent[0]).not.toContain("<opencode-system>")
+    // A bare seed tracked nothing, so the empty system message is sent plain, not as a replacing
+    // block.
+    expect(sent[1]!.startsWith("<opencode-system>\n")).toBe(true)
+    expect(sent[1]).not.toContain(SYSTEM_REPLACES)
+    expect(sent[1]).toContain(VIBE_IDENTITY)
+    expect(resent(h)).toEqual([{ reason: "changed", replaces: false }])
+    await h.dispose()
+  })
+
+  test("a completed compaction re-sends the note once", async () => {
+    const h = compacting()
+    await h.ready()
+    await h.drive({ prompt: userPrompt("one") })
+    await h.drive({ prompt: conversation("one", "two") })
+    await h.drive({ prompt: conversation("one", "two", "three") })
+    await h.drive({ prompt: conversation("one", "two", "three", "four") })
+    expectCompactedResend(h, VIBE_IDENTITY)
+    await h.dispose()
+  })
+
+  test("a changed tool list sends the changed note once", async () => {
+    const h = bare()
+    await h.ready()
+    await h.drive({ prompt: userPrompt("one"), tools: [tool("read")] })
+    await h.drive({ prompt: conversation("one", "two"), tools: [tool("shell")] })
+    await h.drive({ prompt: conversation("one", "two", "three"), tools: [tool("shell")] })
+    expectToolNoteChange(h)
+    await h.dispose()
+  })
+})
+
+describe("a system message that renders only the note", () => {
+  test.each(["vibe", "opencode"] as const)(
+    "an empty message seeds and tracks the note in %s mode",
+    async (mode) => {
+      const h = compacting(mode)
+      await h.ready()
+      await h.drive({ prompt: request("", "one") })
+      await h.drive({ prompt: request("", "one", "two") })
+      await h.drive({ prompt: request("", "one", "two", "three") })
+      await h.drive({ prompt: request("", "one", "two", "three", "four") })
+      expect(h.prompts()[0]!.startsWith(`<opencode-transcript>\n<opencode-system>\n${VIBE_IDENTITY}\n`)).toBe(true)
+      expectCompactedResend(h, VIBE_IDENTITY)
+      await h.dispose()
+    },
+  )
+
+  test("a message stripped to nothing tracks the note when the tool list changes", async () => {
+    const h = harness(
+      { trust: "trusted", turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]] },
+      { hostTools: [], toolMode: "opencode" },
+    )
+    await h.ready()
+    const agents = join(h.cwd, "AGENTS.md")
+    writeFileSync(agents, "UNIQUE-PROJECT-MARKER", "utf8")
+    const project = `Instructions from: ${agents}\nUNIQUE-PROJECT-MARKER`
+    await h.drive({ prompt: request(project, "one"), tools: [tool("read")] })
+    await h.drive({ prompt: request(project, "one", "two"), tools: [tool("shell")] })
+    await h.drive({ prompt: request(project, "one", "two", "three"), tools: [tool("shell")] })
+    const sent = h.prompts()
+    expect(sent[0]!.startsWith(`<opencode-transcript>\n<opencode-system>\n${VIBE_IDENTITY}\n`)).toBe(true)
+    expect(sent[0]).not.toContain("UNIQUE-PROJECT-MARKER")
+    expectToolNoteChange(h)
+    await h.dispose()
+  })
+
+  test("a bare request after a compaction leaves the full block to the next request", async () => {
+    const h = compacting()
+    await h.ready()
+    await driveFullBareFull(h)
+    await h.drive({ prompt: request(SYSTEM, "one", "two", "three", "four") })
+    expect(h.prompts()[1]).toBe("<user>\ntwo\n</user>")
+    expectCompactedResend(h, SYSTEM)
+    await h.dispose()
+  })
+
+  /** A three-turn opencode session whose bridge listener is bound. */
+  async function threeTurns(): Promise<Harness> {
+    const h = harness(
+      { turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]] },
+      { hostTools: [], toolMode: "opencode" },
+    )
+    await h.ready()
+    return h
+  }
+
+  /** Neither of the two later turns carried a block, and no re-send was logged. */
+  function expectUntouched(h: Harness): void {
+    const sent = h.prompts()
+    expect(sent[1]).toBe("<user>\ntwo\n</user>")
+    expect(sent[2]).toBe("<user>\nthree\n</user>")
+    expect(h.events.some((entry) => entry.event === "system.resent")).toBe(false)
+  }
+
+  test("a bare request never replaces a tracked full block", async () => {
+    const h = await threeTurns()
+    await driveFullBareFull(h)
+    expect(h.prompts()[0]).toContain(VIBE_IDENTITY)
+    expect(h.prompts()[0]).toContain(SYSTEM)
+    // The bare request carries no replacing block, and leaves the tracked block unchanged.
+    expectUntouched(h)
+    await h.dispose()
+  })
+
+  const emptyBodyCases: ReadonlyArray<readonly [string, (...texts: string[]) => LanguageModelV3Prompt]> = [
+    [
+      "two empty system messages",
+      (...texts: string[]): LanguageModelV3Prompt => [
+        { role: "system", content: "" },
+        { role: "system", content: "" },
+        ...conversation(...texts),
+      ],
+    ],
+    [
+      "one system message with two empty text parts",
+      (...texts: string[]): LanguageModelV3Prompt => partsRequest(["", ""], ...texts),
+    ],
+  ]
+
+  test.each(emptyBodyCases)("%s send no block while a full block is tracked", async (_name, build) => {
+    const h = await threeTurns()
+    await h.drive({ prompt: request(SYSTEM, "one") })
+    await h.drive({ prompt: build("one", "two") })
+    // The full block is still tracked, so the next matching request sends none either.
+    await h.drive({ prompt: request(SYSTEM, "one", "two", "three") })
+    expect(h.prompts()[0]).toContain(SYSTEM)
+    expectUntouched(h)
+    await h.dispose()
+  })
+
+  test("a plugin restart sends a note-only block without claiming to replace the earlier one", async () => {
+    const first = harness({ turns: [[{ text: "a" }]] }, { hostTools: [], toolMode: "opencode" })
+    await first.ready()
+    await first.drive({ prompt: request(SYSTEM, "one") })
+    await first.dispose()
+
+    const restarted = harness(
+      { turns: [[{ text: "b" }]] },
+      { hostTools: [], toolMode: "opencode", storage: first.storage },
+    )
+    await restarted.ready()
+    await restarted.drive({ prompt: conversation("one", "two") })
+    const sent = restarted.prompts()
+    expect(sent).toHaveLength(1)
+    // Nothing is tracked in memory, and the Vibe session may still hold the full block.
+    expect(sent[0]!.startsWith("<opencode-system>\n")).toBe(true)
+    expect(sent[0]).toContain(VIBE_IDENTITY)
+    expect(sent[0]).not.toContain(SYSTEM_REPLACES)
+    expect(sent[0]!.endsWith("<user>\ntwo\n</user>")).toBe(true)
+    await restarted.dispose()
+  })
+})
+
+describe("the system block after an undo", () => {
+  test.each(["vibe", "opencode"] as const)(
+    "a cancelled first turn and undo while it settles re-send the block on the edit in %s mode",
+    async (toolMode) => {
+      const h = harness(
+        {
+          loadLeak: true,
+          turns: [[{ text: "a" }, { afterMs: 60_000 }], [{ text: "b" }]],
+        },
+        { cancelSettleMs: 200, ...modeOptions(toolMode) },
+      )
+      await h.ready()
+      h.sessions.observeContext("session-1", context("one"))
+      const abort = new AbortController()
+      const live = h.driveLive({ prompt: request(SYSTEM, "one"), sessionID: "session-1", signal: abort.signal })
+      await waitFor(() => (text(live.parts) === "a" ? true : undefined))
+      h.sessions.revertStaged({ sessionID: "session-1", to: "m1" })
+      const committed = h.sessions.reverted({ sessionID: "session-1", to: "m1" })
+      abort.abort()
+      await live.done
+      await committed
+
+      const parts = await h.drive({ prompt: request(SYSTEM, "one edited"), sessionID: "session-1" })
+      await expectEditedReply(h, parts, toolMode)
+    },
+    20_000,
+  )
+
+  test.each(["vibe", "opencode"] as const)(
+    "undoing the first message of an idle session re-sends the block in %s mode",
+    async (toolMode) => {
+      const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, modeOptions(toolMode))
+      await h.ready()
+      h.sessions.observeContext("session-1", context("one"))
+      await h.drive({ prompt: request(SYSTEM, "one") })
+
+      h.sessions.revertStaged({ sessionID: "session-1", to: "m1" })
+      await h.sessions.reverted({ sessionID: "session-1", to: "m1" })
+      const parts = await h.drive({ prompt: request(SYSTEM, "one edited") })
+      await expectEditedReply(h, parts, toolMode)
+    },
+  )
+
+  test.each(["vibe", "opencode"] as const)(
+    "undoing a later prompt that carried a changed block re-sends that block in %s mode",
+    async (toolMode) => {
+      const changed = "You are the research subagent."
+      const h = await twoSystemTurns(toolMode, changed)
+      expect(h.prompts()[1]).toContain(changed)
+
+      h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+      await h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+      await h.drive({ prompt: request(changed, "one", "two edited") })
+
+      const sent = h.prompts().at(-1)!
+      expectBlock(h, changed, toolMode)
+      expect(sent.endsWith("<user>\ntwo edited\n</user>")).toBe(true)
+      await h.dispose()
+    },
+  )
+
+  test.each(["vibe", "opencode"] as const)(
+    "undoing a later prompt that carried no block re-sends the block once in %s mode",
+    async (toolMode) => {
+      const h = await twoSystemTurns(toolMode)
+      expect(h.prompts()[1]).toBe("<user>\ntwo\n</user>")
+
+      h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+      await h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+      await h.drive({ prompt: request(SYSTEM, "one", "two edited") })
+      const resent = h.prompts().at(-1)!
+      expect(resent.startsWith("<opencode-system>\n")).toBe(true)
+      expect(resent.split("<opencode-system>")).toHaveLength(2)
+      expect(resent.endsWith("<user>\ntwo edited\n</user>")).toBe(true)
+
+      await h.drive({ prompt: request(SYSTEM, "one", "two edited", "three") })
+      expect(h.prompts().at(-1)).toBe("<user>\nthree\n</user>")
+      expect(h.events.filter((entry) => entry.event === "system.resent")).toHaveLength(1)
+      await h.dispose()
+    },
+  )
+
+  test("in vibe mode a restart seed with no block leaves the next matching block to be sent", async () => {
+    const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }], [{ text: "d" }]] })
+    await h.ready()
+    await h.drive({ prompt: request(SYSTEM, "one") })
+
+    // Editing the first message restarts the lineage; its seed carries no block in this mode.
+    await h.drive({ prompt: conversation("one edited") })
+    const seeded = h.prompts()[1]!
+    expect(seeded).toContain("<opencode-transcript>")
+    expect(seeded).not.toContain("<opencode-system>")
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
+
+    await h.drive({ prompt: request(SYSTEM, "one edited", "two") })
+    const resent = h.prompts()[2]!
+    expect(resent.startsWith("<opencode-system>\n")).toBe(true)
+    expect(resent).toContain(SYSTEM)
+    expect(resent.endsWith("<user>\ntwo\n</user>")).toBe(true)
+    // The accepted prompt recorded the block, so the following turn carries none.
+    await h.drive({ prompt: request(SYSTEM, "one edited", "two", "three") })
+    expect(h.prompts()[3]).toBe("<user>\nthree\n</user>")
+    await h.dispose()
+  })
 })

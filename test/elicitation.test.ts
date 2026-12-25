@@ -44,6 +44,9 @@ class MemoryForms implements FormBridge {
   /** False once this surface has failed, as a bridge whose service went away is. */
   private alive = true
 
+  /** A gate a test holds to keep `create` pending, as a slow form service does. */
+  holdCreate?: () => Promise<void>
+
   usable(): boolean {
     return this.alive
   }
@@ -55,6 +58,7 @@ class MemoryForms implements FormBridge {
 
   async create(input: FormCreateInput): Promise<{ readonly id: string }> {
     if (!this.alive) throw new Error("the form service is gone")
+    if (this.holdCreate) await this.holdCreate()
     const id = `form-${this.next++}`
     this.created.push({ id, input })
     return { id }
@@ -675,6 +679,36 @@ describe("elicitation cancellation", () => {
     expect(h.events.some((event) => event.event === "elicitation.ended" && event.data?.reason === "aborted")).toBe(
       true,
     )
+    await h.dispose()
+  })
+
+  test("a request that aborts while its form is being created cancels the form at once", async () => {
+    // A child exit while `create` is pending aborts the ACP request before the plugin can
+    // register its listener. Releasing the create must still abort the wait and cancel the
+    // form, not hold it open until the timeout.
+    const forms = new MemoryForms()
+    let release!: () => void
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let creating = false
+    forms.holdCreate = async () => {
+      creating = true
+      await held
+    }
+    const h = harness({ turns: [[{ elicitation: {} }, { text: "late" }]] }, { forms })
+    const turn = settleTurn(h.sessions, { prompt: userPrompt("ask me") })
+    await waitFor(() => (creating ? true : undefined))
+    const child = await waitFor(() => h.entries("start")[0])
+
+    process.kill(Number(child.pid))
+    await turn
+    release()
+    const created = await waitFor(() => forms.created[0])
+    expect(await waitFor(() => (forms.cancelled.includes(created.id) ? true : undefined), 1_000)).toBe(true)
+    expect(
+      h.events.some((event) => event.event === "elicitation.ended" && event.data?.reason === "aborted"),
+    ).toBe(true)
     await h.dispose()
   })
 })

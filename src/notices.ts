@@ -66,7 +66,6 @@ export const COST_EVENT = "cost"
 
 /** The bus name that event is published under, which is what a surface subscribes to. */
 export const COST_EVENT_TYPE = `rpc.${PLUGIN_ID}.${COST_EVENT}` as const
-export const NOTICE_METHOD = "pending"
 
 /** The event's full type: `rpc.<plugin id>.<event>`, the name the TUI's bus reports. */
 export const NOTICE_EVENT_TYPE = `rpc.${PLUGIN_ID}.${NOTICE_EVENT}` as const
@@ -271,7 +270,7 @@ export class NoticeChannel {
  * The sentence every resolution failure ends with, so the notice names the way out instead of
  * only what is wrong.
  */
-export const PLACEHOLDER_HINT =
+const PLACEHOLDER_HINT =
   "The Vibe provider stays registered with one placeholder model; select it in a session for the full steps."
 
 /**

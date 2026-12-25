@@ -142,7 +142,6 @@ export function asking(seen: Assertion[] = []): Assert {
 
 export const denying: Assert = () => Effect.fail(new Error("denied by a rule"))
 export const rejecting: Assert = () => Effect.die(new Error("the user rejected the request"))
-export const hanging: Assert = () => Effect.never
 
 /**
  * The harnesses this file created and that nobody has disposed yet.
@@ -215,6 +214,11 @@ export interface HarnessOptions {
   readonly bridgeScript?: string
   /** A fixed endpoint name, so a test can occupy the path first. Absent means random. */
   readonly bridgeName?: string
+  /**
+   * How long `"opencode"` mode waits for the bridge hello (ARCHITECTURE §4.6): a short value
+   * keeps the cases that never hear one fast instead of paying the default ten seconds.
+   */
+  readonly bridgeHelloGraceMs?: number
   /** The host's pending-permission surface, for the unattended-ask path. */
   readonly permissionWatch?: PermissionWatch
   /** The host's synthetic inbox surface, for the hybrid park's late results (§4.6). */
@@ -255,14 +259,14 @@ export interface HarnessOptions {
 }
 
 /** One refusal a session reported: the level, the sentence, and what it said besides them. */
-export interface Notified {
+interface Notified {
   readonly level: NoticeLevel
   readonly message: string
   readonly options?: NoticeOptions
 }
 
 /** The `notify` a session is handed: the plugin wires the notifier here (§3.11). */
-export type NotifySink = (level: NoticeLevel, message: string, options?: NoticeOptions) => void
+type NotifySink = (level: NoticeLevel, message: string, options?: NoticeOptions) => void
 
 export interface Harness {
   readonly dir: string
@@ -392,6 +396,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     ...(options.permissionWatch === undefined ? undefined : { permissionWatch: options.permissionWatch }),
     ...(options.synthetic === undefined ? undefined : { synthetic: options.synthetic }),
     ...(options.backgroundAfterMs === undefined ? undefined : { backgroundAfterMs: options.backgroundAfterMs }),
+    ...(options.bridgeHelloGraceMs === undefined ? undefined : { bridgeHelloGraceMs: options.bridgeHelloGraceMs }),
     ...(options.forms === undefined ? undefined : { forms: formSourceOf(options.forms) }),
     ...(options.elicitationTimeoutMs === undefined ? undefined : { elicitationTimeoutMs: options.elicitationTimeoutMs }),
     ...(options.allowPayg === undefined ? undefined : { allowPayg: options.allowPayg }),
@@ -544,10 +549,6 @@ export function toolResults(list: readonly LanguageModelV3StreamPart[]) {
 
 export function finish(list: readonly LanguageModelV3StreamPart[]) {
   return parts(list, "finish")[0]
-}
-
-export function errors(list: readonly LanguageModelV3StreamPart[]) {
-  return parts(list, "error")
 }
 
 /** Waits for a condition the fake's file log can prove, or fails the test. */

@@ -27,6 +27,12 @@
 //                                     // `"hang"` child only ends by being killed, which
 //                                     // is what an unprovable teardown needs
 //     "stallInitializeMs": 50,        // delay the handshake (fence during startup)
+//     "mcpSpawnDelayMs": 50,         // spawn declared MCP servers this long after the
+//                                     // session/new or session/load reply (a number for
+//                                     // both, or { new, load })
+//     "exitAfterOpenMs": 100,        // exit once, this long after the matching
+//                                     // session/new or session/load reply (a number for
+//                                     // both, or { new, load })
 //     "modeSelectsModel": "m2",       // a mode write also selects this model
 //     "inheritForeign": { "model": "m2", "thinking": "high" },
 //                                     // what another process saved in the shared
@@ -65,6 +71,9 @@
 //                                     // model, in order: a command takes none
 //     "lateUsage": [ { ... } ]        // one usage_update per prompt, after its reply,
 //                                     // as Vibe's fire-and-forget send can arrive
+//     "mcpDescriptorCache": true      // remember MCP descriptor fingerprints across fake
+//                                     // children in the state directory; a hit starts no
+//                                     // server and logs `mcp-cache-hit`
 //   }
 //
 // The history is the fixture's own: a prompt it accepts is journalled, and
@@ -176,16 +185,64 @@ function mcpNotify(mcp: McpChild, method: string, params: unknown): void {
   mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n")
 }
 
+/** One environment variable of an MCP server descriptor, as the fixture carries it. */
+interface McpEnvEntry {
+  readonly name?: unknown
+  readonly value?: unknown
+}
+
+/** The MCP server descriptor fields the descriptor cache fingerprints. */
+interface McpServerConfig {
+  readonly command?: unknown
+  readonly args?: unknown
+  readonly env?: ReadonlyArray<McpEnvEntry>
+}
+
+/**
+ * Vibe's descriptor cache fingerprint for one MCP server entry: command, argv and the
+ * environment variable names, never their values (`_mcp_auth.py` `_server_fingerprint`).
+ */
+function mcpDescriptorKey(server: McpServerConfig): string {
+  const command = String(server.command ?? "")
+  const args = Array.isArray(server.args) ? server.args.map(String) : []
+  const env = server.env ?? []
+  return JSON.stringify([command, args, env.map((entry) => String(entry.name)).sort()])
+}
+
+/** The cached descriptor fingerprints, persisted across fake children in the state directory. */
+function readMcpDescriptorCache(): Set<string> {
+  const path = join(stateDir, "mcp-descriptor-cache.jsonl")
+  let raw: string
+  try {
+    raw = readFileSync(path, "utf8")
+  } catch {
+    return new Set()
+  }
+  return new Set(raw.split("\n").filter((line) => line.length > 0))
+}
+
+function rememberMcpDescriptor(key: string): void {
+  appendFileSync(join(stateDir, "mcp-descriptor-cache.jsonl"), `${key}\n`, "utf8")
+}
+
 /**
  * Spawns every server a `session/new` / `session/load` declares and runs the
  * MCP handshake Vibe runs: `initialize`, `notifications/initialized`,
  * `tools/list`. The tools the bridge advertises are logged, so a test can
- * prove what Vibe was offered.
+ * prove what Vibe was offered. With `mcpDescriptorCache`, a fingerprint seen by an
+ * earlier child is a cache hit and starts no process, exactly as Vibe serves its
+ * cached tool descriptors without spawning the server.
  */
 function mcpSpawnAll(servers: unknown): void {
   if (!Array.isArray(servers)) return
+  const cache = script.mcpDescriptorCache === true ? readMcpDescriptorCache() : undefined
   for (const server of servers as ReadonlyArray<Record<string, unknown>>) {
     const name = String(server.name ?? "mcp")
+    const cacheKey = cache === undefined ? undefined : mcpDescriptorKey(server)
+    if (cache !== undefined && cacheKey !== undefined && cache.has(cacheKey)) {
+      log({ ev: "mcp-cache-hit", name })
+      continue
+    }
     if (mcps.has(name)) continue
     const command = String(server.command ?? "")
     const args = Array.isArray(server.args) ? server.args.map(String) : []
@@ -203,6 +260,10 @@ function mcpSpawnAll(servers: unknown): void {
     }
     const mcp: McpChild = { name, child, stdin, waiting: new Map(), nextId: 1, buffer: "" }
     mcps.set(name, mcp)
+    if (cache !== undefined && cacheKey !== undefined) {
+      cache.add(cacheKey)
+      rememberMcpDescriptor(cacheKey)
+    }
     log({ ev: "mcp-spawn", name, command, args, pid: child.pid })
     void (async () => {
       try {
@@ -275,6 +336,30 @@ function mcpSpawnAll(servers: unknown): void {
       }
     })()
   }
+}
+
+/** How long after the reply this session open delays spawning its declared MCP servers. */
+function mcpSpawnDelay(method: "new" | "load"): number | undefined {
+  const delay = script.mcpSpawnDelayMs
+  return typeof delay === "number" ? delay : delay?.[method]
+}
+
+/** How long after the reply this session open exits the child, when the script asks. */
+function exitAfterOpen(method: "new" | "load"): number | undefined {
+  const delay = script.exitAfterOpenMs
+  return typeof delay === "number" ? delay : delay?.[method]
+}
+
+/** Schedules the one exit a script asks for after a matching session open answered. */
+function exitAfterOpenReply(method: "new" | "load"): void {
+  const delay = exitAfterOpen(method)
+  if (delay === undefined) return
+  // One shot across respawned children, so the replacement after the crash keeps running.
+  if (counter("exit-after-open") !== 0) return
+  setTimeout(() => {
+    log({ ev: "exit", code: 1 })
+    process.exit(1)
+  }, delay)
 }
 
 /** The one MCP server to call, by name or the only one spawned. */
@@ -532,7 +617,26 @@ interface Script {
    * the stream. Used to prove the plugin retires the child before reloading.
    */
   readonly loadLeak?: boolean
+  /**
+   * Model Vibe's MCP descriptor cache: the descriptor fingerprint (command, args and env
+   * variable names, never env values) persists across fake children in the state directory.
+   * A cache hit answers without spawning the stdio server, as Vibe does.
+   */
+  readonly mcpDescriptorCache?: boolean
   readonly stallInitializeMs?: number
+  /**
+   * Delay spawning the MCP servers a `session/new` or `session/load` declares until this
+   * many ms after that reply, as Vibe's background discovery can run after the session
+   * opens. A number applies to both; an object names them separately (`new`, `load`).
+   * A server the session already carries in `mcps` is never spawned a second time.
+   */
+  readonly mcpSpawnDelayMs?: number | { readonly new?: number; readonly load?: number }
+  /**
+   * Exit the first child whose matching `session/new` or `session/load` answers, this many
+   * ms after that reply, as a runtime that crashes before its bridge says hello. A number
+   * applies to both; an object names them separately (`new`, `load`).
+   */
+  readonly exitAfterOpenMs?: number | { readonly new?: number; readonly load?: number }
   /**
    * `_meta.workspace_trust.status` on `session/new`, and on `session/load` unless that
    * names its own: what Vibe says about the session directory's trust, which decides
@@ -1359,12 +1463,17 @@ async function handle(line: string): Promise<void> {
       const sessionId = nextSessionId()
       loads.set(sessionId, 1)
       log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId, model: currentModel })
-      // Vibe spawns every declared MCP server when the session opens.
-      mcpSpawnAll(params.mcpServers)
+      // Vibe spawns every declared MCP server when the session opens, or its background
+      // discovery can do so after `session/new` has answered.
+      const mcpServers = params.mcpServers
+      const mcpDelay = mcpSpawnDelay("new")
+      if (mcpDelay === undefined) mcpSpawnAll(mcpServers)
       // A new session starts on Vibe's own default mode, not on this provider's.
       currentMode = "accept-edits"
       update({ sessionUpdate: "usage_update", used: 0, size: 200_000, _meta: { promptTokens: 0, completionTokens: 0 } }, sessionId)
       send({ id, result: { sessionId, configOptions: configOptions(), ...trustMeta(script.trust) } })
+      if (mcpDelay !== undefined) setTimeout(() => mcpSpawnAll(mcpServers), mcpDelay)
+      exitAfterOpenReply("new")
       return
     }
     case "session/load": {
@@ -1383,13 +1492,16 @@ async function handle(line: string): Promise<void> {
           refused: 0,
         }
       }
-      mcpSpawnAll(params.mcpServers)
+      const mcpServers = params.mcpServers
+      const mcpDelay = mcpSpawnDelay("load")
+      if (mcpDelay === undefined) mcpSpawnAll(mcpServers)
       if (script.load?.error) {
         // `errorOnce` is durable: the state directory remembers the attempt, so a
         // replacement child starts with the retry rather than the same failure.
         const attempt = counter(`load-attempt-${sessionId.replaceAll(/[^A-Za-z0-9_-]/g, "_")}`)
         if (script.load.errorOnce !== true || attempt === 0) {
           send({ id, error: { code: -32000, message: script.load.error } })
+          if (mcpDelay !== undefined) setTimeout(() => mcpSpawnAll(mcpServers), mcpDelay)
           return
         }
       }
@@ -1426,7 +1538,9 @@ async function handle(line: string): Promise<void> {
         }
       }
       send({ id, result: { configOptions: configOptions(), ...trustMeta(script.load?.trust ?? script.trust) } })
+      if (mcpDelay !== undefined) setTimeout(() => mcpSpawnAll(mcpServers), mcpDelay)
       if (script.load?.usageAfterReply === true && script.load?.omitCounters !== true) usage()
+      exitAfterOpenReply("load")
       return
     }
     case "session/fork": {

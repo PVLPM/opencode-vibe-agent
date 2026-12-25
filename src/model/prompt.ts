@@ -85,10 +85,10 @@ export type ImageBlock = {
 } & Record<string, unknown>
 
 /** Why one attachment was not sent as an image, in the words the user reads. */
-export type ImageDropReason = "unsupported type" | "invalid payload" | "over the size limit"
+type ImageDropReason = "unsupported type" | "invalid payload" | "over the size limit"
 
 /** One attachment the request carried but this prompt could not send as an image. */
-export interface ImageDrop {
+interface ImageDrop {
   /** The attachment's filename, or its media type when the host named none. */
   readonly name: string
   readonly reason: ImageDropReason
@@ -142,11 +142,17 @@ function block(role: string, lines: ReadonlyArray<string>): string {
   return [`<${role}>`, ...lines, `</${role}>`].join("\n")
 }
 
+/** True when a body holds nothing but the newlines that join empty text parts. */
+function blank(text: string): boolean {
+  return /^[\r\n]*$/.test(text)
+}
+
 /**
  * The body of one system message's block: the plugin's note, then what OpenCode forwarded
  * minus the instruction files Vibe reads itself, with the skill catalogue pointed at the loader
  * this session can call (`skillTool`). Absent when the strip left nothing, which is what tells a
- * seed that Vibe already holds everything the message said (§3.2).
+ * seed that Vibe already holds everything the message said (§3.2). A body that is empty or only
+ * the newlines joining empty text parts forwards nothing, so a note alone is the block.
  */
 function systemBody(
   content: RequestContent,
@@ -155,7 +161,8 @@ function systemBody(
   skillTool: string | undefined,
 ): string | undefined {
   const text = typeof content === "string" ? content : textOf(content).join("\n")
-  const forwarded = sources === undefined ? text : stripLoadedInstructions(text, sources)
+  const stripped = sources === undefined ? text : stripLoadedInstructions(text, sources)
+  const forwarded = blank(stripped) ? "" : stripped
   const body = note === undefined ? forwarded : forwarded.length === 0 ? note : `${note}\n${forwarded}`
   const named = skillTool === undefined ? body : skillCatalogue(body, skillTool)
   // Everything Vibe already holds: there is nothing left to say. A system message that was
@@ -171,30 +178,48 @@ function systemBlockText(body: string): string {
 }
 
 /**
+ * The note-only `<opencode-system>` block a seed or send renders when its request has no
+ * system content of its own to forward (§3.2, §4.6). `skillTool` names the bridged loader
+ * the note's own wording points at.
+ */
+export function noteBlock(note: string, skillTool: string | undefined): string {
+  return systemBlockText(skillTool === undefined ? note : skillCatalogue(note, skillTool))
+}
+
+/**
  * The `<opencode-system>` block of one request, rendered the way a re-send carries it: OpenCode
  * applies the agent role and instructions on every request, so a session whose system content
  * changed receives the new block (§3.2), and one Vibe compacted receives the block its first
  * prompt carried once more (§3.3). Every system message the request carries becomes one block,
  * so one sentence can announce it and the note opens it once. `skillTool` names the loader the
  * way a seed's block does, so a re-sent catalogue cannot point at a tool this mode denies.
- * Absent when the request carries no system message, or when Vibe already holds everything they
- * said.
+ * `noteWithoutSystem` lets a request carrying no system message still render its note-only
+ * block, which is how `"opencode"` mode tracks the block its bare seed opened with. A request
+ * whose system messages all forward nothing renders that same note-only block when a note is
+ * given, as the seed does. Absent when the request carries no system message and does not owe
+ * that block, or when system messages forwarded nothing and there is no note to render.
  */
 export function systemBlock(
   prompt: LanguageModelV3Prompt,
   sources?: InstructionSources,
   note?: string,
   skillTool?: string,
+  noteWithoutSystem?: boolean,
 ): string | undefined {
   const forwarded: string[] = []
+  let systems = 0
   for (const message of prompt) {
     if (message.role !== "system") continue
+    systems += 1
     const body = systemBody(message.content, sources, undefined, undefined)
-    if (body !== undefined) forwarded.push(body)
+    if (body !== undefined && !blank(body)) forwarded.push(body)
   }
-  if (forwarded.length === 0) return undefined
+  if (systems === 0) {
+    return noteWithoutSystem === true && note !== undefined ? noteBlock(note, skillTool) : undefined
+  }
+  if (forwarded.length === 0) return note === undefined ? undefined : noteBlock(note, skillTool)
   const text = forwarded.join("\n")
-  const body = note === undefined || text.length === 0 ? text : `${note}\n${text}`
+  const body = note === undefined ? text : `${note}\n${text}`
   return systemBlockText(skillTool === undefined ? body : skillCatalogue(body, skillTool))
 }
 
@@ -360,6 +385,10 @@ interface SeedBlock {
  * catalogue, and absent wherever Vibe's `skill` tool is the loader, so its wording is
  * forwarded as the host wrote it.
  *
+ * `noteWithoutSystem` lets a mode that owes the note open a request carrying no system message
+ * with it as the seed's leading block (§3.2). The seed and `systemBlock` render that block
+ * identically, so the session records it and a later turn compares against the same hash.
+ *
  * The seed is built the first time it is read, and the users, images and keys are built
  * once. A turn that only extends the delivered messages reads those three and never
  * renders the system, assistant and tool blocks — the majority of a long history — while
@@ -370,12 +399,18 @@ export function transcript(
   sources?: InstructionSources,
   note?: string,
   skillTool?: string,
+  noteWithoutSystem?: boolean,
 ): Rendered {
   const blocks: SeedBlock[] = []
   const users: string[] = []
   const userImages: Array<ReadonlyArray<ImageBlock>> = []
   const userDropped: Array<ReadonlyArray<ImageDrop>> = []
   const keys: string[] = []
+  // A seed whose request carries no system message still needs the note when its mode owes
+  // it; the block leads the seed when it is the only one.
+  if (noteWithoutSystem === true && note !== undefined && !prompt.some((message) => message.role === "system")) {
+    blocks.push({ text: noteBlock(note, skillTool) })
+  }
   for (const message of prompt) {
     if (message.role === "system") {
       const content = message.content

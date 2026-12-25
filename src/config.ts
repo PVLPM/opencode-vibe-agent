@@ -97,7 +97,7 @@ export const UTILITY_SETTING: Readonly<Record<Exclude<SessionKind, "primary">, s
  * exposed as the per-model `mode` option (ARCHITECTURE §4.4). `ask` is this plugin's
  * default, not Vibe's.
  */
-export const APPROVAL_MODES = ["ask", "accept-edits", "smart-approve", "auto-approve"] as const
+const APPROVAL_MODES = ["ask", "accept-edits", "smart-approve", "auto-approve"] as const
 export type ApprovalMode = (typeof APPROVAL_MODES)[number]
 export const DEFAULT_APPROVAL_MODE: ApprovalMode = "ask"
 
@@ -219,7 +219,7 @@ export const BRIDGE_PREFIX = `mcp_${BRIDGE_NAME}`
  * tools stay registered and in the model's own tool list, denied per call (Q1, Q8) — which is why
  * the note names them as the list a call must not come from.
  */
-export const OPENCODE_TOOL_ENV = {
+const OPENCODE_TOOL_ENV = {
   VIBE_ENABLED_TOOLS: JSON.stringify([`${BRIDGE_NAME}_*`]),
   VIBE_DISABLED_TOOLS: JSON.stringify([
     "bash",
@@ -313,7 +313,7 @@ export const NATIVE_TOOL_NAMES: ReadonlySet<string> = new Set([
  *
  * Closed on purpose — a name absent here is advertised with the host's description untouched.
  */
-export const TOOL_STEERS: Readonly<Record<string, string>> = {
+const TOOL_STEERS: Readonly<Record<string, string>> = {
   todowrite: "Use this instead of your built-in `todo` tool: it is shown in the user's OpenCode interface.",
   question:
     "Use this instead of your built-in `ask_user_question` tool: it is shown in the user's OpenCode interface.",
@@ -581,10 +581,12 @@ function callExample(prefix: string, tools: readonly string[]): string {
 }
 
 /**
- * The provider-option key the `context` hook uses to carry the background
- * notification ids of one request to `doStream` (ARCHITECTURE §3.9). Core wraps
- * every non-generation option key under the provider id, so the model reads it
- * back as `providerOptions["vibe-agent"][WAKE_CHANNEL]`.
+ * The provider-option key the `context` hook uses to carry one request's message
+ * ids and its background notification ids to `doStream` (ARCHITECTURE §3.9). Core
+ * wraps every non-generation option key under the provider id, so the model reads
+ * it back as `providerOptions["vibe-agent"][WAKE_CHANNEL]`. The message ids are
+ * the request's own and keep it bound to its turn; `notifications` is absent when
+ * no pending wake id was in the request.
  */
 export const WAKE_CHANNEL = "wakes"
 

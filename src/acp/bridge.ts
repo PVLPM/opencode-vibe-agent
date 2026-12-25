@@ -3,13 +3,13 @@
 // One listener per plugin generation, on a local pipe whose name is random and
 // carries no secret: a pipe name is listable, so anything it held would be
 // public. Vibe spawns `bridge.mjs` for every session it opens with the
-// descriptor `servers(sessionID)` builds, which passes the pipe path and the
-// OpenCode session id in argv and the session's token in the environment of the
-// entry. The token is an HMAC of that session id under this generation's own
-// secret, so a connection can only speak for the session it was issued to; a
-// connection that presents anything else is closed before it is bound. Every
-// park remembers the transport it arrived on, so a closed transport fails
-// exactly its own parks and nobody else's.
+// descriptor `servers(sessionID)` builds, which passes the pipe path, the
+// OpenCode session id and a fresh nonce in argv and the session's token in the
+// environment of the entry. The token is an HMAC of that session id under this
+// generation's own secret, so a connection can only speak for the session it
+// was issued to; a connection that presents anything else is closed before it
+// is bound. Every park remembers the transport it arrived on, so a closed
+// transport fails exactly its own parks and nobody else's.
 //
 // The wire protocol is newline-delimited JSON (see `bridge.mjs`); this module
 // owns only the transport and the descriptor, all decisions belong to
@@ -31,7 +31,7 @@ import { SWEEP_LIMIT } from "../temp.ts"
  * `mcpServers` entry. Not argv: a process listing is public, and a local
  * process could read a token that identifies a session it does not own.
  */
-export const BRIDGE_TOKEN_ENV = "VIBE_AGENT_BRIDGE_TOKEN"
+const BRIDGE_TOKEN_ENV = "VIBE_AGENT_BRIDGE_TOKEN"
 
 /** How the bridge is run: a real JS runtime plus the shipped script. */
 export interface BridgeOptions {
@@ -206,7 +206,7 @@ export type BridgeContent = ReadonlyArray<BridgeBlock>
  * error. `ok: false` must carry `isError: true` — the union makes a refusal that
  * omits it a compile error, so no reply site can write one as a success.
  */
-export type BridgeResult =
+type BridgeResult =
   | { readonly ok: true; readonly content: BridgeContent }
   | { readonly ok: false; readonly isError: true; readonly content: BridgeContent }
 
@@ -298,13 +298,26 @@ export class Bridge {
    * random per generation and in argv as well, so a reloaded plugin always gets
    * a fresh spawn instead of a cached descriptor; the token is not in argv but
    * in the entry's environment, where a process listing cannot read it.
+   *
+   * Vibe keys its descriptor cache on the command and args (environment names
+   * only, never the token value), and a cache hit answers the tools without
+   * spawning the stdio server (ARCHITECTURE §4.6). A `session/load` or idle
+   * reopen in this same generation would otherwise reuse the descriptor from
+   * the first open, never start `bridge.mjs`, and leave the plugin waiting for
+   * a `hello` that cannot arrive. Every call therefore adds a fresh public
+   * nonce to argv; `bridge.mjs` ignores it, and the token stays in the env.
    */
   servers(sessionID: string): McpServerEntry[] {
     return [
       {
         name: BRIDGE_SERVER,
         command: this.options.binary,
-        args: [this.options.script, `--socket=${this.path}`, `--session=${sessionID}`],
+        args: [
+          this.options.script,
+          `--socket=${this.path}`,
+          `--session=${sessionID}`,
+          `--open=${randomBytes(8).toString("hex")}`,
+        ],
         env: [{ name: BRIDGE_TOKEN_ENV, value: this.tokenFor(sessionID) }],
       },
     ]
