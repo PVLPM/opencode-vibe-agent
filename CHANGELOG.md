@@ -21,6 +21,8 @@ All notable changes to this project are documented here. The format follows
   a request with no system message could send a note saying it replaced the earlier block, which the model could read
   as withdrawing OpenCode's instructions. The `system.resent` log line names an undo as `rewound` and reports whether
   the block claimed to replace one.
+- **A cancelled turn no longer says the history was re-sent (#89).** The restart notice appears only when the prompt
+  is sent to Vibe.
 
 ## [0.5.2] — 2026-12-25
 

@@ -261,6 +261,35 @@ describe("A10 cancellation", () => {
 // steer to the same child. Everything else the inbox publishes leaves the turn alone:
 // a queued delivery, a synthetic item, the turn's own message, and a session whose
 // turn has already ended.
+describe("a turn cancelled before its prompt left", () => {
+  test("does not say the history was re-sent", async () => {
+    const storage = new MemoryStorage()
+    const h = harness({ turns: [[{ text: "a" }]] }, { storage })
+    await h.drive({ prompt: userPrompt("one") })
+    let reached = false
+    let release = () => {}
+    const held = new Promise<void>((resolve) => (release = resolve))
+    // The edited message restarts the session, and the in-flight marker is the first write of it.
+    storage.holdSet = async () => {
+      reached = true
+      await held
+    }
+    const abort = new AbortController()
+
+    const turn = h.settle({ prompt: userPrompt("one edited"), signal: abort.signal })
+    await waitFor(() => (reached ? true : undefined))
+    storage.holdSet = undefined
+    abort.abort()
+    release()
+    const result = await turn
+
+    expect(h.prompts()).toHaveLength(1)
+    expect(finish(result.parts)?.finishReason.raw).toBe("cancelled")
+    expect(text(result.parts)).toBe("")
+    await h.dispose()
+  })
+})
+
 describe("A10 steering", () => {
   /** A turn held at its gate, and the turn that answers the steer's own message. */
   const STEERED = {

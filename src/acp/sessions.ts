@@ -3875,7 +3875,6 @@ export class Sessions {
       // one rebuilding its context from the host's summary.
       if (plan.mirror) await this.mirror(client, entry, opened.sessionId, plan.all[0])
       this.attested(entry, options, input)
-      if (plan.restart) live.emit({ type: "text", text: NOTICE })
       // What is still undelivered is derived here, not in `turn`: `confirm` can move
       // the delivered count after that plan was made. A checkpoint stands for every message
       // before it, so what a continuation delivers starts right after it instead.
@@ -3988,6 +3987,8 @@ export class Sessions {
       // The child this turn's prompt goes to, so the settle block can tell a kept child
       // from a retired one: `retire` clears the entry's child (§3.6).
       child = client
+      // Said only now that the prompt leaves: a turn stopped before this re-sent nothing (§3.4).
+      if (plan.restart) live.emit({ type: "text", text: NOTICE })
       const pending = this.dispatch(client, entry, opened.sessionId, content(text, images), live)
       // Dispatched from here on: the prompt is out, but only Vibe's evidence — or its
       // answer — establishes that it was taken, which is what the record follows. A steer
