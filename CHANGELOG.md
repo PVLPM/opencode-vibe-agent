@@ -18,7 +18,8 @@ All notable changes to this project are documented here. The format follows
 - **A second OpenCode process no longer reverts a session (#76).** With the desktop app and the background service on
   one database, a process kept using the Vibe session it remembered, could miss the other's answers and wrote its own
   stale row back. Each turn, compaction, fork and undo now re-reads the row and follows it when another process changed
-  it. Turns running at the same moment in both processes are still not coordinated. Thanks to @chromaticsequence for
+  it. If Vibe will not reopen that session, because the other process still has it open, the conversation continues in a
+  new one with its visible history, and a warning says so. Turns running at the same moment in both processes are still not coordinated. Thanks to @chromaticsequence for
   the report.
 - **Cancelling a session's first prompt no longer produces a restart notice.** When the prompt was stopped before it
   was sent, the next turn said the visible history had been re-sent although Vibe never had one.

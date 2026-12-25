@@ -366,7 +366,7 @@ describe("the turn after a retirement", () => {
     seeded(
       h,
       second,
-      "The Vibe session sess-1 could not be reopened after its child was retired for being idle " +
+      "The Vibe session sess-1 could not be reopened after the plugin closed its child " +
         "(vibe-acp session/load failed: session not found), so this conversation continues in a new Vibe " +
         "session seeded with the history OpenCode still shows. The messages are intact; Vibe's own tool, " +
         "approval and cache state starts over.",

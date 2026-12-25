@@ -176,7 +176,8 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   only get, set and remove, so a row cannot be swapped conditionally. A turn, a compaction, a fork and an undo read the
   row again before they use the Vibe session, and compare it with the row this process last read or wrote. A row
   another process wrote or removed replaces what this process holds: the child with the stale session is retired (§3.5)
-  and the stored session is reopened, or a new one is seeded from the visible history when the row is gone. Pending
+  and the stored session is reopened, or a new one is seeded from the visible history when the row is gone or Vibe will
+  not reopen that session, as while the other process still holds it open. The other process then follows it here. Pending
   notifications, committed notification ids, undo marks and the counted spend are kept. A read that fails keeps what
   this process holds. A row carrying another process's marker is settled like any marker; a refusal it causes lasts
   until that row changes. A compaction of a moved session restarts the Vibe session on the next turn, from the summary.

@@ -128,6 +128,19 @@ describe("a row another process moved", () => {
     await h.dispose()
   })
 
+  test("a session the other process still holds open is continued on a seed, not refused", async () => {
+    // Vibe leases an open session to one process, so A's reload of the one B holds is refused.
+    const { a, b, storage, done } = twoProcesses({ ...TURNS, load: { error: "session is already open" } }, {}, TURNS)
+    await driveTurn(a.sessions, { prompt: userPrompt("one") })
+    await driveTurn(b.sessions, { prompt: conversation("one", "two") })
+
+    await driveTurn(a.sessions, { prompt: conversation("one", "two", "three") })
+
+    for (const message of ["one", "two", "three"]) expect(a.prompts().at(-1)).toContain(message)
+    expect(row(storage)).toMatchObject({ vibeSessionId: "sess-2", seen: { count: 3 } })
+    await done()
+  })
+
   test("another process mid-turn refuses nothing for good", async () => {
     const script = { turns: [[{ text: "a" }], [{ gate: "b-may-end" }, { text: "b" }], [{ text: "c" }]] }
     // B's Vibe has said nothing yet, so B's row still carries its in-flight marker.

@@ -732,8 +732,8 @@ interface Entry {
    */
   idle?: ReturnType<typeof setTimeout>
   /**
-   * Whether the last child this entry owned was ended for being idle (§3.1). A
-   * `session/load` that fails afterwards is the plugin's own doing rather than the user's,
+   * Whether the last child this entry owned was ended for being idle, or to follow a row another
+   * process moved (§3.1). A `session/load` that fails afterwards is the plugin's own doing rather than the user's,
    * so that turn recovers on a seeded session instead of refusing; every other end of a
    * child clears it, and a load that fails after one of those keeps its refusal.
    */
@@ -3337,7 +3337,9 @@ export class Sessions {
       if (before === undefined || before.has(stored) || entry.known?.has(stored) === true) return
       this.note("session.row.moved", { sessionID: entry.sessionID })
       this.dropSession(entry)
-      await this.retire(entry, "graceful")
+      // This process ends the child itself, as the idle clock does: the other process may still
+      // hold the session's lease, and a reload it blocks recovers on a seed, not a refusal.
+      await this.retire(entry, "graceful", true)
     }
     entry.known = new Set([stored])
     if (!value || typeof value !== "object") return
@@ -6956,7 +6958,7 @@ export class Sessions {
    * next turn `session/load`s it. `immediate` skips the stdin grace and kills the
    * tree now. Single-flight: every caller for the same child joins one teardown,
    * and the next spawn awaits it before it starts. `idle` records that this end was
-   * the idle clock's, which is what lets the load that follows recover with a seed
+   * the idle clock's, or one that follows another process's row, which is what lets the load that follows recover with a seed
    * instead of refusing (§3.1).
    */
   private retire(entry: Entry, mode: Mode, idle = false): Promise<void> {
@@ -7243,13 +7245,13 @@ function loadFailure(sessionId: string, error: unknown): ReopenRefused {
  * What a reopen that failed costs, said where the user reads it (§3.1, §3.11). The turn
  * itself recovers, so this is a warning and not an error: what starts over is Vibe's own
  * state, never the conversation, which OpenCode still holds. `cause` names what failed:
- * an idle retirement, or a journal Vibe can no longer replay.
+ * a child this plugin ended itself, or a journal Vibe can no longer replay.
  */
 function replacedNotice(sessionId: string, reason: string, cause: "idle" | "poison"): string {
   const why =
     cause === "poison"
       ? "because its saved journal can no longer be replayed"
-      : "after its child was retired for being idle"
+      : "after the plugin closed its child"
   return (
     `The Vibe session ${sessionId} could not be reopened ${why} (${reason}), ` +
     "so this conversation continues in a new Vibe session seeded with the history OpenCode still shows. The " +
