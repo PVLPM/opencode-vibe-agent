@@ -23,6 +23,7 @@ import {
   VIBE_NOT_INSTALLED,
   VIBE_OUTDATED,
   DEFAULT_TOOL_MODE,
+  WAKE_CHANNEL,
   commandText,
 } from "../src/config.ts"
 import {
@@ -36,6 +37,7 @@ import {
   missingModel,
   catalogueRefresh,
   commandRaise,
+  contextHook,
   discoveryFailureLine,
   discoveryFailureLog,
   discoveryInput,
@@ -152,6 +154,40 @@ describe("the retry veto", () => {
     const event: { decision: { retry: boolean; delay?: number } } = { decision: { retry: true, delay: 250 } }
     await Effect.runPromise(vetRetry()(event))
     expect(event.decision).toEqual({ retry: false })
+  })
+})
+
+describe("the wake channel hook", () => {
+  /** Runs the real `context` hook over a request with two message ids and one without. */
+  async function runContextHook(hostBridge: boolean, pending: readonly string[]) {
+    const requested: string[][] = []
+    const event = { sessionID: "session-1", messages: [{ id: "msg_a" }, {}, { id: "msg_b" }], options: {} }
+    await Effect.runPromise(
+      contextHook(
+        {
+          observeContext: () => {},
+          requestIds: (_sessionID: string, ids: readonly string[]) => void requested.push([...ids]),
+          wakeIdsFor: () => [...pending],
+        },
+        hostBridge,
+      )(event),
+    )
+    return { event, requested }
+  }
+
+  test("with the bridge off it records the request's ids and writes no option", async () => {
+    const { event, requested } = await runContextHook(false, ["msg_b"])
+    expect(requested).toEqual([["msg_a", "msg_b"]])
+    expect(event.options).toEqual({})
+  })
+
+  test("with the bridge on it publishes the request's ids with or without notifications", async () => {
+    const none = await runContextHook(true, [])
+    expect(none.event.options).toEqual({ [WAKE_CHANNEL]: { messages: ["msg_a", "msg_b"] } })
+    const pending = await runContextHook(true, ["msg_b"])
+    expect(pending.event.options).toEqual({
+      [WAKE_CHANNEL]: { notifications: ["msg_b"], messages: ["msg_a", "msg_b"] },
+    })
   })
 })
 
@@ -412,7 +448,7 @@ describe("the published provider", () => {
 })
 
 describe("the model options", () => {
-  test("only non-empty strings are read, and only these two", () => {
+  test("only non-empty strings are read, and only the known keys", () => {
     expect(providerOptions({ thinking: "high", mode: "auto-approve" })).toEqual({
       thinking: "high",
       mode: "auto-approve",
@@ -420,6 +456,22 @@ describe("the model options", () => {
     expect(providerOptions({ thinking: "", mode: 3 })).toEqual({})
     expect(providerOptions(undefined)).toEqual({})
     expect(providerOptions({ unrelated: "x" })).toEqual({})
+  })
+
+  test("the wake channel carries the request's message ids beside its notifications", () => {
+    // A channel entry without notifications yields no wakes, as an absent one does.
+    expect(providerOptions({ [WAKE_CHANNEL]: { messages: ["msg_a", "msg_b"] } })).toEqual({
+      messages: ["msg_a", "msg_b"],
+    })
+    expect(providerOptions({ [WAKE_CHANNEL]: { notifications: [] } })).toEqual({})
+    expect(providerOptions({ [WAKE_CHANNEL]: { notifications: ["msg_b"], messages: ["msg_a", "msg_b"] } })).toEqual({
+      wakes: ["msg_b"],
+      messages: ["msg_a", "msg_b"],
+    })
+    expect(providerOptions({ [WAKE_CHANNEL]: { notifications: ["msg_b", "", 3], messages: ["", "msg_a"] } })).toEqual({
+      wakes: ["msg_b"],
+      messages: ["msg_a"],
+    })
   })
 })
 

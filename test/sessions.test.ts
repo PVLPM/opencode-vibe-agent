@@ -57,6 +57,23 @@ class Writing extends MemoryStorage {
   }
 }
 
+/** Storage that holds a removal until the test releases it, as a slow domain does. */
+class HoldingRemove extends MemoryStorage {
+  private release?: () => void
+  private readonly held = new Promise<void>((resolve) => {
+    this.release = resolve
+  })
+  holding = false
+  override async remove(key: string): Promise<void> {
+    this.holding = true
+    await this.held
+    return super.remove(key)
+  }
+  releaseRemove(): void {
+    this.release?.()
+  }
+}
+
 /** The session id the fake hands out first. */
 const FIRST = "sess-1"
 
@@ -1781,6 +1798,34 @@ describe("A7 lineage", () => {
     }
     expect(stored.vibeSessionId).not.toBe(before.vibeSessionId)
     expect(stored.seen.count).toBe(1)
+    await h.dispose()
+  })
+
+  test("an abort while a lineage restart is removing the mapping still seeds the next prompt", async () => {
+    // The restart drops the entry's mapping before it awaits the storage invalidation. An
+    // abort that lands there fences the turn before the seeded session opens, and the next
+    // prompt with the same visible history seeds from a fresh session rather than reopening
+    // the lineage the restart already dropped.
+    const storage = new HoldingRemove()
+    const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { storage })
+    await driveTurn(h.sessions, { prompt: conversation("one", "two") })
+    const abort = new AbortController()
+    const turn = h.settle({ prompt: conversation("one", "two edited"), signal: abort.signal })
+    await waitFor(() => (storage.holding ? true : undefined))
+    abort.abort()
+    storage.releaseRemove()
+    const result = await turn
+    expect(result.error).toBeUndefined()
+    expect(finish(result.parts)?.finishReason.raw).toBe("cancelled")
+    expect(h.prompts()).toHaveLength(1)
+    expect(h.events.filter((entry) => entry.event === "session.restarted")).toHaveLength(1)
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toBeUndefined()
+
+    const parts = await driveTurn(h.sessions, { prompt: conversation("one", "two edited") })
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
+    expect(h.prompts().at(-1)).toContain("one")
+    expect(h.prompts().at(-1)).toContain("two edited")
+    expect(text(parts)).toBe("b")
     await h.dispose()
   })
 
@@ -3974,10 +4019,32 @@ describe("reconciling a stranded marker", () => {
       messages: 3,
       wakes: ["msg_p"],
     })
-    // Committed for good: the same id offered again is refused, not delivered twice.
+    // Committed for good: the same id offered again is dropped, and the new message runs.
     const again = await h.settle({ prompt: conversation("one", "two", "three", "again"), wakes: ["msg_p"] })
-    expect(String(again.error)).toContain("already delivered")
-    expect(h.prompts()).toHaveLength(1)
+    expect(again.error).toBeUndefined()
+    expect(h.prompts()).toHaveLength(2)
+    expect(h.prompts()[1]).toBe("<user>\nagain\n</user>")
+    await h.dispose()
+  })
+
+  test("a poisoned journal on a row whose last request is unproven keeps the refusal and opens no new session", async () => {
+    const storage = new MemoryStorage()
+    stranded(storage, 1, 2, 1)
+    const h = harness(
+      {
+        load: { error: "settings.tools.subagents cannot be reconfigured after session creation" },
+        turns: [[{ text: "never" }]],
+      },
+      { storage },
+    )
+    const result = await h.settle({ prompt: conversation("one", "two", "three") })
+    const message = String((result.error as Error).message)
+    expect(message).toContain("could not be reopened")
+    expect(message).toContain("cannot be reconfigured")
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(0)
+    expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+    expect(h.prompts()).toEqual([])
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ inflight: { count: 2 } })
     await h.dispose()
   })
 })

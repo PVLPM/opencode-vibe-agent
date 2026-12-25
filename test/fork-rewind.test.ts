@@ -5,8 +5,9 @@
 
 import { describe, expect, test } from "bun:test"
 import { Schema } from "effect"
+import { applyBranchEvent } from "../src/plugin.ts"
 import { running } from "../src/runtime/process.ts"
-import { conversation, harness, MemoryStorage, text, waitFor, type HarnessOptions } from "./lib/harness.ts"
+import { conversation, finish, harness, MemoryStorage, text, waitFor, type HarnessOptions } from "./lib/harness.ts"
 
 type UserItem = string | { readonly id: string; readonly text: string }
 
@@ -114,6 +115,7 @@ interface ScriptExtra {
 
 /** A row this plugin wrote for a session, as the suite reads it back. */
 interface StoredRow {
+  readonly vibeSessionId?: string
   readonly seen?: { readonly count?: number }
   readonly messages?: number
   readonly foreign?: readonly string[]
@@ -287,6 +289,201 @@ function editedInPlace(h: ReturnType<typeof harness>, parts: Awaited<ReturnType<
   expect(text(parts)).toBe("c")
 }
 
+/** A rewind that kept the session: the removed Vibe entry and the edited replacement. */
+function rewoundInPlace(h: ReturnType<typeof harness>, parts: Awaited<ReturnType<typeof send>>, messageId: string) {
+  expect(received(h, "_rewind/to")[0]?.messageId).toBe(messageId)
+  editedInPlace(h, parts)
+}
+
+/** The journal entry each `_rewind/to` named, in the order they were sent. */
+function rewinds(h: ReturnType<typeof harness>) {
+  return received(h, "_rewind/to").map((entry) => entry.messageId)
+}
+
+/** The two events OpenCode sends for one revert: staged, then committed. */
+function revertTo(h: ReturnType<typeof harness>, to: string) {
+  h.sessions.revertStaged({ sessionID: "session-1", to })
+  return h.sessions.reverted({ sessionID: "session-1", to })
+}
+
+/** Two delivered turns, and storage that then holds any rewind until `release`. */
+async function twoDeliveredThenHeld() {
+  const storage = new MemoryStorage()
+  const h = harness({ loadLeak: true, turns: ["a", "b", "c"].map((said) => [{ text: said }]) }, { storage })
+  await say(h, "session-1", "one")
+  await say(h, "session-1", "one", "two")
+  return { h, release: holdWrites(storage) }
+}
+
+/** Two delivered turns, and a revert to `m2` whose rewind is sent but held before it finishes. */
+async function rewindInFlight() {
+  const { h, release } = await twoDeliveredThenHeld()
+  const first = revertTo(h, "m2")
+  await waitFor(() => received(h, "_rewind/to")[0])
+  return { h, first, release }
+}
+
+/** Holds the next storage writes, which keeps a rewind running after Vibe has answered it. */
+function holdWrites(storage: MemoryStorage) {
+  let release = () => {}
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  storage.holdSet = () => held
+  return () => release()
+}
+
+/**
+ * One settled turn and a second turn live, staged for a revert to `m2` while that
+ * turn is still settling. The caller commits the revert and aborts the live turn.
+ */
+async function revertingLiveTurn(turns = 3, storage = new MemoryStorage()) {
+  const h = harness(
+    {
+      loadLeak: true,
+      turns: Array.from({ length: turns }, (_, index) =>
+        index === 1 ? [{ text: "b" }, { afterMs: 60_000 }] : [{ text: String.fromCharCode(97 + index) }],
+      ),
+    },
+    { cancelSettleMs: 200, storage },
+  )
+  await say(h, "session-1", "one")
+  h.sessions.observeContext("session-1", ctx("one", "two"))
+  const abort = new AbortController()
+  const live = h.driveLive({ prompt: journal("one", "two"), signal: abort.signal })
+  await waitFor(() => (text(live.parts) === "b" ? true : undefined))
+  h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+  return { h, abort, live }
+}
+
+/** Storage whose first removal fails once, as a domain that refuses the invalidation does. */
+class RemoveOnceFails extends MemoryStorage {
+  removals = 0
+  override async remove(key: string): Promise<void> {
+    this.removals += 1
+    if (this.removals === 1) throw new Error("the storage domain is unavailable")
+    return super.remove(key)
+  }
+}
+
+/**
+ * One staged-revert turn aborted while its work is held: the hold is released after the
+ * abort, and the turn settles cancelled without sending a prompt.
+ */
+async function abortHeldStagedRevert(
+  h: ReturnType<typeof harness>,
+  prompt: ReturnType<typeof journal>,
+  holding: () => boolean,
+  release: () => void,
+) {
+  const abort = new AbortController()
+  const turn = h.settle({ prompt, sessionID: "session-1", signal: abort.signal })
+  await waitFor(() => (holding() ? true : undefined))
+  const prompts = h.prompts().length
+  abort.abort()
+  release()
+  const result = await turn
+  expect(h.prompts()).toHaveLength(prompts)
+  expect(result.error).toBeUndefined()
+  expect(finish(result.parts)?.finishReason.raw).toBe("cancelled")
+  return result
+}
+
+/**
+ * A staged revert whose `_rewind/to` fails, with the turn aborted while the rewind
+ * work is held: the restart the failed rewind owes runs under the fence before the
+ * turn settles. Callers assert what that restart left behind and what follows.
+ */
+async function abortedFailedRewind(storage = new MemoryStorage()) {
+  let release!: () => void
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let spawns = 0
+  let holding = false
+  const h = scripted(
+    3,
+    { rewindError: { code: -32602, message: "unrelated protocol failure" } },
+    {
+      storage,
+      forms: async () => {
+        spawns += 1
+        if (spawns === 2) {
+          holding = true
+          await held
+        }
+        return { disabled: "no form service" }
+      },
+    },
+  )
+  await say(h, "session-1", "one")
+  await say(h, "session-1", "one", "two")
+  h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+  await abortHeldStagedRevert(h, journal("one", { id: "m2b", text: "two" }), () => holding, release)
+  return h
+}
+
+/**
+ * A queued replacement prompt behind a cancelling turn, with a committed revert to `m3`
+ * arriving before that prompt plans and `stagedTo` staged as the newer revert. The turn is
+ * still settling when the revert events and the prompt arrive.
+ */
+async function queuedReplacementBehindCancel(edited: string, stagedTo: string) {
+  const h = harness(
+    {
+      loadLeak: true,
+      turns: [
+        [{ text: "a" }],
+        [{ text: "b" }],
+        [{ text: "c" }, { afterMs: 60_000 }],
+        [{ text: "d" }, { afterMs: 400 }],
+        [{ text: "e" }],
+      ],
+    },
+    { cancelSettleMs: 200 },
+  )
+  await say(h, "session-1", "one")
+  await say(h, "session-1", "one", "two")
+  h.sessions.observeContext("session-1", ctx("one", "two", "three"))
+  const abort = new AbortController()
+  const live = h.driveLive({ prompt: journal("one", "two", "three"), signal: abort.signal })
+  await waitFor(() => (text(live.parts) === "c" ? true : undefined))
+
+  const next = h.settle({ prompt: journal("one", edited), sessionID: "session-1" })
+  h.sessions.revertStaged({ sessionID: "session-1", to: "m3" })
+  const committed = h.sessions.reverted({ sessionID: "session-1", to: "m3" })
+  h.sessions.revertStaged({ sessionID: "session-1", to: stagedTo })
+  abort.abort()
+  return { h, live, next, committed }
+}
+
+/**
+ * The staged revert to `m2` must win: the queued prompt delivers, and the later `m2`
+ * commit neither refuses it nor cuts away the answer that followed.
+ */
+async function stagedAfterOlderCommitWins(edited: string): Promise<void> {
+  const { h, live, next, committed } = await queuedReplacementBehindCancel(edited, "m2")
+
+  // The queued turn has started once its rewind reaches Vibe; the newer commit then lands
+  // after the staged revert was already there for that turn.
+  await waitFor(() => received(h, "_rewind/to")[0])
+  const late = h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+  const settled = await next
+  await Promise.all([live.done, committed, late])
+
+  expect(settled.error).toBeUndefined()
+  expect(text(settled.parts)).toBe("d")
+  // The following turn continues the same Vibe session: only the staged rewind to m2 ran
+  // and the replacement's answer is still the history it extends.
+  const later = await h.settle({ prompt: journal("one", edited, "after"), sessionID: "session-1" })
+  expect(later.error).toBeUndefined()
+  expect(text(later.parts)).toBe("e")
+  expect(h.prompts().at(-1)).toBe("<user>\nafter\n</user>")
+  expect(rewinds(h)).toEqual(["u2"])
+  noFreshSession(h)
+  await h.dispose()
+}
+
 describe("native branch", () => {
   test("fork through a boundary starts from Vibe's own forked session", async () => {
     const h = scripted(3)
@@ -404,8 +601,300 @@ describe("native branch", () => {
     h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
     const parts = await say(h, "session-1", "one", { id: "m2b", text: "two edited" })
 
+    rewoundInPlace(h, parts, "u2")
+    await h.dispose()
+  })
+
+  test("a revert committed while a cancelling turn is live still rewinds when it settles", async () => {
+    // OpenChamber's take-prompt-back interrupts the running turn, then stages and
+    // commits the revert while the plugin is still settling that cancellation.
+    const { h, abort, live } = await revertingLiveTurn()
+    const committed = h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+    abort.abort()
+    await live.done
+    await committed
+
+    const parts = await say(h, "session-1", "one", { id: "m2b", text: "two edited" })
+    rewoundInPlace(h, parts, "u2")
+    await h.dispose()
+  })
+
+  test("a revert committed while the next prompt is already queued rewinds before that prompt plans", async () => {
+    const { h, abort, live } = await revertingLiveTurn(4)
+    // The next prompts reach the plugin before the committed event, so they queue behind
+    // the settling turn. The revert must run before any of them plans its lineage.
+    h.sessions.observeContext("session-1", ctx("one", { id: "m2b", text: "two edited" }))
+    const next = h.driveLive({ prompt: journal("one", { id: "m2b", text: "two edited" }) })
+    const after = h.driveLive({ prompt: journal("one", { id: "m2b", text: "two edited" }, "three") })
+    const committed = h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+    abort.abort()
+    await live.done
+    await committed
+    const settled = await next.done
+    expect(settled.error).toBeUndefined()
     expect(received(h, "_rewind/to")[0]?.messageId).toBe("u2")
-    editedInPlace(h, parts)
+    expect(text(next.parts)).toBe("c")
+    expect(h.prompts().some((prompt) => prompt.includes("two edited") && !prompt.includes("one"))).toBe(true)
+    const later = await after.done
+    expect(later.error).toBeUndefined()
+    expect(text(after.parts)).toBe("d")
+    noFreshSession(h)
+    await h.dispose()
+  })
+
+  test.each([
+    ["no prompt", false],
+    ["a prompt", true],
+  ])("the later of two reverts committed while a turn settles wins, with %s queued ahead", async (_, queued) => {
+    const { h, abort, live } = await revertingLiveTurn()
+    const edited = journal({ id: "m1b", text: "one edited" })
+    const next = queued ? h.driveLive({ prompt: edited }) : undefined
+    const first = h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+    const second = revertTo(h, "m1")
+    abort.abort()
+    await Promise.all([live.done, first, second])
+    const parts = next === undefined ? await send(h, "session-1", { id: "m1b", text: "one edited" }) : next.parts
+    await next?.done
+
+    expect(text(parts)).toBe("c")
+    expect(rewinds(h)).toEqual(["u1"])
+    noFreshSession(h)
+    await h.dispose()
+  })
+
+  test("a revert committed while a rewind is running is applied after it", async () => {
+    const { h, first, release } = await rewindInFlight()
+    const second = revertTo(h, "m1")
+    release()
+    await Promise.all([first, second])
+
+    const parts = await say(h, "session-1", { id: "m1b", text: "one edited" })
+
+    expect(text(parts)).toBe("c")
+    expect(rewinds(h)).toEqual(["u2", "u1"])
+    noFreshSession(h)
+    await h.dispose()
+  })
+
+  test("a revert committed while a queued prompt applies an earlier one is applied before it plans", async () => {
+    const storage = new MemoryStorage()
+    const { h, abort, live } = await revertingLiveTurn(3, storage)
+    const next = h.driveLive({ prompt: journal({ id: "m1b", text: "one edited" }) })
+    const first = h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+    // The live turn's own row is written before the hold, so only the rewind is held.
+    abort.abort()
+    await live.done
+    const release = holdWrites(storage)
+    await waitFor(() => received(h, "_rewind/to")[0])
+    const second = revertTo(h, "m1")
+    release()
+    await Promise.all([first, second, next.done])
+
+    expect(text(next.parts)).toBe("c")
+    expect(rewinds(h)).toEqual(["u2", "u1"])
+    noFreshSession(h)
+    await h.dispose()
+  })
+
+  test("the commit of a staged revert arriving while a prompt applies it changes nothing", async () => {
+    const { h, release } = await twoDeliveredThenHeld()
+    h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+    h.sessions.observeContext("session-1", ctx("one", { id: "m2b", text: "two edited" }))
+    const next = h.driveLive({ prompt: journal("one", { id: "m2b", text: "two edited" }) })
+    await waitFor(() => received(h, "_rewind/to")[0])
+    const commit = h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+    release()
+    await Promise.all([commit, next.done])
+
+    expect(rewinds(h)).toEqual(["u2"])
+    editedInPlace(h, next.parts)
+    await h.dispose()
+  })
+
+  test("a new revert to the same message is not taken for the late commit of the one applied", async () => {
+    const { h, release } = await twoDeliveredThenHeld()
+    h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+    // The user resends the text of the message the revert removes.
+    const next = h.driveLive({ prompt: journal("one", { id: "m2b", text: "two" }) })
+    await waitFor(() => received(h, "_rewind/to")[0])
+    const late = h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+    const again = revertTo(h, "m2")
+    release()
+    await Promise.all([late, again, next.done])
+
+    // The shortened journal cannot name the second revert, so its mark forces the seed.
+    const settled = await next.done
+    expect(settled.error).toBeUndefined()
+    seededInstead(h, settled.parts)
+    expect(received(h, "session/new")).toHaveLength(2)
+    expect(h.prompts().at(-1)).toContain("<user>\ntwo\n</user>")
+    await h.dispose()
+  })
+
+  test("a staged revert waiting behind an older commit wins when a queued prompt sends the same text", async () => {
+    await stagedAfterOlderCommitWins("two")
+  }, 30_000)
+
+  test("a staged revert waiting behind an older commit wins when a queued prompt sends edited text", async () => {
+    await stagedAfterOlderCommitWins("two edited")
+  }, 30_000)
+
+  test("a staged revert the journal cannot name seeds instead of applying the older committed target", async () => {
+    const { h, live, next, committed } = await queuedReplacementBehindCancel("two edited", "m9")
+    const settled = await next
+    await Promise.all([live.done, committed])
+
+    expect(settled.error).toBeUndefined()
+    expect(text(settled.parts)).toContain("was restarted")
+    // The staged boundary names no journal entry, so its mark forces the seed and the
+    // older committed target is dropped rather than rewound in its place.
+    expect(rewinds(h)).toEqual([])
+    expect(received(h, "session/new")).toHaveLength(2)
+    const seeded = h.prompts().at(-1)!
+    expect(seeded).toContain("<opencode-transcript>")
+    expect(seeded).toContain("<user>\none\n</user>")
+    expect(seeded).toContain("<user>\ntwo edited\n</user>")
+    await h.dispose()
+  }, 30_000)
+
+  test("the commit of a staged revert arriving after a prompt applied it changes nothing", async () => {
+    const h = scripted(4)
+    await say(h, "session-1", "one")
+    await say(h, "session-1", "one", "two")
+    const edited = { id: "m2b", text: "two edited" }
+    h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+    await say(h, "session-1", "one", edited)
+    await h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+
+    const parts = await say(h, "session-1", "one", edited, "three")
+
+    expect(text(parts)).toBe("d")
+    expect(rewinds(h)).toEqual(["u2"])
+    expect(h.prompts().at(-1)).toBe("<user>\nthree\n</user>")
+    noFreshSession(h)
+    await h.dispose()
+  })
+
+  test("a running rewind does not settle a later revert the journal cannot name", async () => {
+    const { h, first, release } = await rewindInFlight()
+    const second = h.sessions.reverted({ sessionID: "session-1", to: "m9" })
+    release()
+    await Promise.all([first, second])
+
+    await say(h, "session-1", "one", { id: "m2b", text: "two edited" })
+
+    expect(received(h, "session/new")).toHaveLength(2)
+    await h.dispose()
+  })
+
+  test("a revert queued behind a live turn does not hold another session's branch events", async () => {
+    const { h, abort, live } = await revertingLiveTurn()
+    h.sessions.observeContext("session-2", ctx("one"))
+    await send(h, "session-2", "one")
+
+    // The subscription hands events over one at a time, so the second waits for the first.
+    const events = (async () => {
+      await applyBranchEvent(h.sessions, {
+        type: "session.revert.committed",
+        data: { sessionID: "session-1", to: "m2" },
+      })
+      await applyBranchEvent(h.sessions, {
+        type: "session.forked",
+        data: { sessionID: "session-3", parentID: "session-2", boundary: { type: "through", messageID: "m1" } },
+      })
+    })()
+    await waitFor(() => received(h, "session/fork")[0])
+    await events
+    expect(rewinds(h)).toEqual([])
+
+    abort.abort()
+    await live.done
+    await waitFor(() => rewinds(h)[0])
+    expect(rewinds(h)).toEqual(["u2"])
+    await h.dispose()
+  })
+
+  test("an abort while the staged rewind is held fences the turn and sends no prompt", async () => {
+    // The abort lands after `turn`'s early aborted check, while the staged revert is awaiting
+    // the history read that follows `_rewind/to`, before `start` registers its listener. The
+    // rewind has already shortened the mapping, and the abort must still fence the turn
+    // before the replacement prompt reaches Vibe.
+    let release!: () => void
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let holding = false
+    let h: ReturnType<typeof harness> | undefined
+    h = harness(
+      { loadLeak: true, turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]] },
+      {
+        history: async () => {
+          if (!holding && h !== undefined && h.entries("recv").some((entry) => entry.method === "_rewind/to")) {
+            holding = true
+            await held
+          }
+          return []
+        },
+      },
+    )
+    await say(h, "session-1", "one")
+    await say(h, "session-1", "one", "two")
+    // SAFETY: the row the two delivered turns persisted, read back by shape (§3.1).
+    const before = h.storage.values.get("session/session-1") as StoredRow
+    expect(before.seen?.count).toBe(2)
+    h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+    await abortHeldStagedRevert(
+      h,
+      journal("one", { id: "m2b", text: "two edited" }),
+      () => holding,
+      release,
+    )
+    expect(h.events.filter((entry) => entry.event === "session.rewound")).toHaveLength(1)
+    // SAFETY: the row the rewind persisted, read back by shape (§3.1).
+    const rewound = h.storage.values.get("session/session-1") as StoredRow
+    expect(rewound.vibeSessionId).toBe(before.vibeSessionId)
+    expect(rewound.seen?.count).toBe(1)
+    expect(rewound.journal).toEqual([{ id: "u1", covers: 1 }])
+    noFreshSession(h)
+    await h.dispose()
+  })
+
+  test("an aborted staged revert whose rewind fails restarts before the next prompt", async () => {
+    // A staged revert whose `_rewind/to` fails keeps its mark so the next plan restarts the
+    // lineage. An abort while that revert work is running must still perform the owed
+    // restart before the turn settles the mark: the next prompt resending the reverted
+    // message's own text seeds a fresh session instead of being refused as already
+    // delivered by the old one.
+    const h = await abortedFailedRewind()
+    expect(received(h, "_rewind/to")).toHaveLength(1)
+    expect(h.events.filter((entry) => entry.event === "session.rewind.failed")).toHaveLength(1)
+    expect(h.events.filter((entry) => entry.event === "session.restarted")).toHaveLength(1)
+    expect(h.events.filter((entry) => entry.event === "teardown.unconfirmed")).toHaveLength(0)
+    expect(h.storage.values.get("session/session-1")).toBeUndefined()
+
+    const parts = await say(h, "session-1", "one", { id: "m2c", text: "two" })
+    expect(text(parts)).toBe("c")
+    expect(received(h, "session/new")).toHaveLength(2)
+    expect(h.prompts().at(-1)).toContain("<user>\none\n</user>")
+    expect(h.prompts().at(-1)).toContain("<user>\ntwo\n</user>")
+    await h.dispose()
+  })
+
+  test("a failed restart under an abort keeps the revert mark so the next prompt seeds", async () => {
+    // A staged revert whose rewind fails owes a restart. If that restart clears the
+    // in-memory mapping and its storage removal fails while the turn is aborted, the
+    // stored row survives; keeping the revert mark makes the next extending prompt
+    // seed the whole history instead of resuming the old Vibe session with only the
+    // new message.
+    const storage = new RemoveOnceFails()
+    const h = await abortedFailedRewind(storage)
+    expect(storage.removals).toBe(1)
+    expect(h.storage.values.get("session/session-1")).toBeDefined()
+
+    const parts = await say(h, "session-1", "one", "two", "three")
+    expect(received(h, "session/new")).toHaveLength(2)
+    seededInstead(h, parts)
+    expect(h.prompts().at(-1)).toContain("three")
     await h.dispose()
   })
 

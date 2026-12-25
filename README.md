@@ -56,7 +56,7 @@ opencode plugin add opencode-vibe-agent
 ```
 
 The command installs the package from npm and adds it to your global OpenCode configuration. To pin a release, name it:
-`opencode plugin add opencode-vibe-agent@0.5.1`.
+`opencode plugin add opencode-vibe-agent@0.5.2`.
 
 To edit the configuration by hand instead, add the package to OpenCode's plugin list. Put it in
 `~/.config/opencode/opencode.json` for every project, or in `opencode.json` at the root of one project:
@@ -82,7 +82,7 @@ To stay on one release, pin the version in the specifier — OpenCode installs e
 
 ```json
 {
-  "plugins": ["opencode-vibe-agent@0.5.1"]
+  "plugins": ["opencode-vibe-agent@0.5.2"]
 }
 ```
 
@@ -187,7 +187,8 @@ replaces each Vibe builtin — and points the catalogue's `<available_skills>` a
 is named inside that block, so a reworded catalogue and an MCP server's own `<server>:<skill>` entry are pointed at it
 too. The block is carried again when it changed, with one sentence saying it replaces the earlier one, and after a
 compaction — Vibe's own included, reported as its compaction checkpoint. The record is memory only, so a plugin
-restart re-sends it once
+restart re-sends it once. In `"opencode"` mode a first request that carries no system message still seeds the block
+holding the note alone; `"vibe"` mode seeds no block for it
 ([ARCHITECTURE §3.2](docs/ARCHITECTURE.md#32-turns), [§4.6](docs/ARCHITECTURE.md#46-host-tool-bridge-on-by-default)).
 A request that passes no `subagent` leaves the session with no delegation tool at all, which is said once as
 `tools.no-delegation`.
@@ -266,8 +267,8 @@ Vibe abandons a bridged MCP call 60.08 s after it starts: the call fails with `c
 `cancelled`. So a call that has no result 45 s in is answered instead of left to that bound, and Vibe's turn ends
 normally:
 
-> OpenCode is still running `<tool>` as call `host-N`: it is waiting for the user's approval or for the tool to finish.
-> Its result will arrive later as a message `<background-result kind="tool" id="host-N" …>`. Do not call `<tool>` again
+> OpenCode is still running `<tool>` as call `NONCE-host-N`: it is waiting for the user's approval or for the tool to finish.
+> Its result will arrive later as a message `<background-result kind="tool" id="NONCE-host-N" …>`. Do not call `<tool>` again
 > for it; end your turn unless your remaining work does not depend on it.
 
 That answer is timed per call. The `run_typescript` program the call is awaited in has a 60 s budget of its own,
@@ -278,7 +279,7 @@ again, counted from that call's start, so it still reaches its 45 s answer. A sh
 belongs in a program of its own, which is what the note tells the model.
 
 The real result then arrives as a new turn carrying
-`<background-result kind="tool" id="host-N" state="completed" tool="<tool>">…</background-result>`, or one of the other
+`<background-result kind="tool" id="NONCE-host-N" state="completed" tool="<tool>">…</background-result>`, or one of the other
 states a call can end in: `error`, `rejected` for a decline, and `cancelled` for a call the user stopped.
 OpenCode runs one step at a time, so a second bridged call while one is still running there is refused with a sentence
 naming the call that holds the step; the model is told to end its turn and call again once that result arrives.
@@ -287,7 +288,7 @@ OpenCode's own permission rules and dock are the only approval layer. A policy `
 the user while the call waits, and per call. A declined ask returns `rejected by the user` to Vibe, and its turn
 continues. A call the user stops is reported with `state="cancelled"` and left for the next prompt instead of waking
 the session. A plugin reload, or a session that ends, loses a call OpenCode is still running, and one warning says so:
-`vibe-agent: the plugin stopped while <tool> (host-N) was still running in OpenCode; its result will not reach Vibe.`
+`vibe-agent: the plugin stopped while <tool> (NONCE-host-N) was still running in OpenCode; its result will not reach Vibe.`
 
 With the bridge on, both modes deliver every synthetic background result OpenCode publishes — a shell command it moved
 to the background, a `subagent`, a code-mode job, a generated image or video — as one `<background-result …>` message
@@ -1022,9 +1023,11 @@ session the host's history stands for.
   [opencode#67116](https://github.com/anomalyco/opencode/issues/67116).
 - **A background result survives a plugin reload.** A bridged `subagent` notification enqueued between two requests no
   longer disappears when the plugin reloads: its id is stored in the session row beside the committed ones. The reload's
-  first request is sent without it, because the row is read while that request is being built and the wake ids are
-  published before then, so the notification is delivered with the second request. An id leaves the pending set only
-  where an accepted prompt commits it, or where you cancel that message.
+  first request is sent without the row's wake ids, because the wake ids are published while that request is being built
+  and the row is read later; a pending id that request's own message ids carry is committed when the prompt is accepted,
+  and one it does not carry is published as a wake on the later request that carries it. An id leaves the pending set
+  only where an accepted prompt commits it, or where you cancel that message. A notification id the ledger already
+  commits is dropped from a request rather than refusing the whole turn, and only the request's new message runs.
 - **A backgrounded bridged call does not survive one.** Its result would have to be posted back as a wake, and the
   object that owned the park is gone with the reload, so one warning names the call and says its result will not reach
   Vibe ([Tool modes](#tool-modes)).
@@ -1186,7 +1189,7 @@ naming the file. Set `VIBE_AGENT_DEBUG=1` in the OpenCode process environment to
 one line per lifecycle event as well (`child.started`, `session.created|loaded|reused`, `config.selected`,
 `permission.answered`, `turn.fenced`, `turn.orphaned`, `turn.orphan_retry`, `turn.orphan_update`, `session.retired`,
 `tools.received`,
-`tools.advertised`, `tools.skipped`, `tools.no-delegation`, `wake.enqueued`,
+`tools.advertised`, `tools.skipped`, `tools.no-delegation`, `wake.enqueued`, `wake.dropped`,
 `park.injected|background|resolved|refused|abandoned|lost`, ...). The lines carry session ids, tool names, outcomes and reasons, never
 prompt, file or credential content, each payload is capped at 400 characters after the same redaction every message
 crosses, and one activation writes at most 200 of them — then one `debug.suppressed <n>` line says how many it dropped.

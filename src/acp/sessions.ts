@@ -13,7 +13,7 @@
 // retirement keeps the Vibe session id, so that turn reopens it with `session/load`. A
 // process this plugin did not start is never signalled.
 
-import { createHash, randomBytes } from "node:crypto"
+import { createHash, randomBytes, randomInt } from "node:crypto"
 import { statSync } from "node:fs"
 import { isAbsolute, resolve } from "node:path"
 import type { LanguageModelV3Prompt, LanguageModelV3Usage } from "@ai-sdk/provider"
@@ -46,6 +46,7 @@ import { settles, stopAll, type SpawnSeam, type Teardown } from "../runtime/proc
 import {
   AcpClient,
   levelId,
+  rawFailureMessage,
   type ConfigOption,
   type PermissionAnswer,
   type PermissionRequest,
@@ -79,6 +80,7 @@ import {
   decodedBytes,
   followUp,
   isCheckpoint,
+  noteBlock,
   renderBranchHistory,
   renderRequestUser,
   renderUser,
@@ -133,6 +135,12 @@ export interface RunInput {
    * when `hostTools` is on; ignored otherwise.
    */
   readonly wakes?: readonly string[]
+  /**
+   * The message ids of this very request, read from the same provider-option
+   * channel (ARCHITECTURE §3.9): the ids the `context` hook showed for the
+   * request it built, bound to this `RunInput` rather than a per-session slot.
+   */
+  readonly messageIds?: readonly string[]
 }
 
 /** Public plugin storage, as the host exposes it. */
@@ -352,6 +360,11 @@ export interface SessionOptions {
    */
   readonly backgroundAfterMs?: number
   /**
+   * How long `"opencode"` mode waits for the bridge's hello once a session opens (§4.6);
+   * absent uses `BRIDGE_HELLO_GRACE_MS`. A test seam in the same way as `cancelSettleMs`.
+   */
+  readonly bridgeHelloGraceMs?: number
+  /**
    * The host's `ctx.session.synthetic`: the one channel a backgrounded call's result reaches
    * Vibe through, as an inbox item that wakes the session (§3.9, §4.6).
    */
@@ -391,14 +404,14 @@ const BACKGROUND_AFTER_MS = 45_000
 const REJECTED = "rejected by the user"
 
 /**
- * How long `"opencode"` mode waits for the bridge's hello once a session is open (§4.6). The
- * hello is not ordered against `session/new`'s answer: the spike's runs show it before that
- * answer in every run but one, and after it in that one, so the check cannot sit in `open`.
- * Two seconds is the bridge's own budget on the same pipe — `HOLD_MS` in `src/bridge.mjs` holds
- * `tools/list` that long for the plugin's list — so a hello this pipe has not carried by then is
- * one it will not carry.
+ * How long `"opencode"` mode waits for the bridge's hello once a session is open (§4.6).
+ * The hello is not ordered against `session/new`'s answer: Vibe can answer that request
+ * before its background MCP discovery spawns the bridge, so the wait covers the loaded
+ * host's process spawn and pipe connect. The bridge's own `HOLD_MS` in `src/bridge.mjs`
+ * bounds only `tools/list`, never when the hello is sent. A hello that arrives after the
+ * grace clears the refusal and, with `VIBE_AGENT_DEBUG=1`, is noted as `bridge.hello-late`.
  */
-const BRIDGE_HELLO_GRACE_MS = 2_000
+const BRIDGE_HELLO_GRACE_MS = 10_000
 
 /**
  * How long a `/compact` that already answered waits for the completed update carrying its
@@ -632,6 +645,13 @@ interface Live {
    * ended stays silent, and a turn this plugin stopped still says why.
    */
   violation?: Refused
+  /**
+   * Set when a restart this turn owed threw: the in-memory mapping was already
+   * cleared, but the stored row could not be removed. A fenced turn returns quietly,
+   * so `turn` reads this to keep the revert mark rather than settle it without a
+   * completed restart.
+   */
+  restartFailed?: true
   /** The last cumulative counters seen while this turn's prompt was in flight. */
   usage?: Counts
   /**
@@ -644,6 +664,7 @@ interface Live {
   system?: {
     readonly hash: string
     readonly at: number
+    readonly noteOnly: boolean
     readonly resent?: { readonly reason: "changed" | "compacted"; readonly replaces: boolean }
   }
   /** The snapshot immediately before `usage`, so the final call's prompt is a delta. */
@@ -841,6 +862,12 @@ interface Entry {
    * nothing about replacing what it cannot prove the session holds.
    */
   system?: string
+  /**
+   * Whether `system` is the note-only block a seed or a re-send carried. A note-only block
+   * never replaces one that carried OpenCode's instructions, so a bare request leaves this,
+   * `system` and `systemSentAt` alone (§3.2).
+   */
+  systemNoteOnly?: boolean
   /**
    * How many times Vibe was seen to compact this session (§3.3): the hook's `/compact`, the
    * mirror's, and Vibe's own checkpoint each count. A block sent before one may be gone with
@@ -1419,6 +1446,17 @@ export class Refused extends Error {
   }
 }
 
+/** A `session/load` refusal: Vibe's sanitised reason, and whether its journal can never replay (§3.1). */
+class ReopenRefused extends Refused {
+  readonly reason: string
+  readonly poisoned: boolean
+  constructor(message: string, reason: string, poisoned: boolean) {
+    super(message)
+    this.reason = reason
+    this.poisoned = poisoned
+  }
+}
+
 /** The one refusal of a turn the fence already stopped. */
 function cancelled(): Refused {
   return new Refused("vibe-agent: the request was cancelled")
@@ -1671,8 +1709,11 @@ export class Sessions {
   private readonly hellos = new Set<string>()
   /** The one turn of a session waiting on that hello, so it stops waiting when it arrives. */
   private readonly helloWaiters = new Map<string, () => void>()
-  /** Sessions whose bridge missed the grace, so a dead one does not pay it on every turn. */
-  private readonly unheard = new Set<string>()
+  /**
+   * Sessions whose bridge missed the grace, mapped to when that grace was due, so a dead one
+   * does not pay it on every turn and a late hello can say how late it arrived.
+   */
+  private readonly unheard = new Map<string, number>()
   /** Parked bridged calls, keyed `sessionID|rpcId`. */
   private readonly parks = new Map<string, Park>()
   private parkSeq = 0
@@ -1744,8 +1785,10 @@ export class Sessions {
    * an extension of what Vibe already holds. The event is recorded here before
    * any journal read, so a prompt that arrives while the native attempt is
    * running still sees it; the flag is cleared only when the rewrite succeeded.
+   * Each committed revert leaves its own mark, so work that started before a
+   * later one cannot clear it.
    */
-  private readonly revertPending = new Set<string>()
+  private readonly revertPending = new Map<string, symbol>()
   /**
    * The revert the host staged but has not committed, with the context that was
    * visible when it staged. The desktop stages a rewind and commits it in the
@@ -1757,8 +1800,20 @@ export class Sessions {
     string,
     { readonly to: string; readonly context?: ContextSnapshot }
   >()
-  /** A rewind attempt still resolving when the next request arrives. */
-  private readonly rewinding = new Map<string, Promise<void>>()
+  /**
+   * The boundary of the staged revert a prompt consumed, so that revert's own commit
+   * is recognised when it arrives. A newly staged or cleared revert forgets it.
+   */
+  private readonly consumedReverts = new Map<string, string>()
+  /**
+   * The latest committed revert nothing has applied yet, which a later one
+   * replaces. Whoever reaches the session queue first takes it: the work the
+   * revert queued, or a prompt queued ahead of that work, before it plans.
+   */
+  private readonly rewindTargets = new Map<
+    string,
+    { readonly to: string; readonly context?: ContextSnapshot }
+  >()
   /** Sessions whose passed tools already carried no `subagent`, so it is said once. */
   private readonly noDelegation = new Set<string>()
   /** Host tools already reported as not advertisable, keyed `sessionID|name`. */
@@ -2179,9 +2234,11 @@ export class Sessions {
    * role and instructions on every request, so a block that changed since the last one was sent
    * goes out now (§3.2), and one a compaction may have dropped goes out once more (§3.3). Only
    * a change re-sends, and the sentence that says the new block replaces the earlier one is
-   * written only when the session did receive one. A seed carries its own block; a command
-   * prompt cannot, because it has to open with its command; and a prompt that delivers no user
-   * message is refused below — those leave the re-send to the next prompt that can carry it.
+   * written only when the session did receive one; a note-only block with nothing tracked in
+   * memory goes out plain, because the session may still hold a full block. A seed carries its
+   * own block; a command prompt cannot, because it has to open with its command; and a prompt
+   * that delivers no user message is refused below — those leave the re-send to the next prompt
+   * that can carry it.
    * No lineage key moves for any of it: a key is the user render alone (§3.4). The block and the
    * note it owes are recorded on the turn, never here, so a prompt Vibe does not take sends both
    * again.
@@ -2197,22 +2254,47 @@ export class Sessions {
     const sent = promptText(plan, carried)
     const note = this.seedNote(entry.sessionID)
     const sources = instructionSources(this.options.launcher.env, entry.cwd, entry.trust)
+    const skillTool = this.skillTool(entry.sessionID)
     // The same loader the seed's block names, so a re-sent catalogue points at the tool the
-    // session can call (§4.6).
-    const block = systemBlock(prompt, sources, note, this.skillTool(entry.sessionID))
+    // session can call (§4.6). A bare opencode-mode request's note is the one block it renders,
+    // so the seed records it and a later turn re-sends it when it changed or was compacted away.
+    const block = systemBlock(prompt, sources, note, skillTool, this.mode === "opencode")
     if (block === undefined) return sent
     const hash = textHash(block)
+    const noteOnly = block === noteBlock(note, skillTool)
     const at = entry.compactions ?? 0
     const stale = at > (entry.systemSentAt ?? 0)
     if (plan.seedSession) {
       // The seed carried the block itself, so the session holds this one from now on.
-      live.system = { hash, at }
+      live.system = { hash, at, noteOnly }
       return sent
     }
     if (command !== undefined || sent.length === 0) return sent
+    // A note-only block never replaces one that carried OpenCode's instructions: a bare request
+    // while a full block is tracked sends none and leaves the tracked hash and count alone.
+    if (noteOnly && entry.system !== undefined && entry.systemNoteOnly !== true) return sent
     if (!stale && entry.system === hash) return sent
-    live.system = { hash, at, resent: { reason: stale ? "compacted" : "changed", replaces: entry.system !== undefined } }
-    return `${replacingBlock(block)}\n\n${sent}`
+    const known = entry.system !== undefined
+    live.system = {
+      hash,
+      at,
+      noteOnly,
+      resent: { reason: stale ? "compacted" : "changed", replaces: known },
+    }
+    // A note-only block with nothing tracked (a restart or fork child) goes out plain: the
+    // Vibe session may still hold a full block, so the note must not claim to replace it.
+    return `${noteOnly && !known ? block : replacingBlock(block)}\n\n${sent}`
+  }
+
+  /**
+   * Forgets the block this Vibe session was tracked as holding, so the next prompt carries it
+   * again: a native rewind may remove the entry that held it, and a restart starts a session
+   * that never received it (§3.2).
+   */
+  private forgetSystem(entry: Entry): void {
+    entry.system = undefined
+    entry.systemSentAt = undefined
+    entry.systemNoteOnly = undefined
   }
 
   /**
@@ -2365,8 +2447,8 @@ export class Sessions {
     this.abandonParks(sessionID, `session stopped: ${reason}`)
     this.pendingWakes.delete(sessionID)
     this.hellos.delete(sessionID)
-    this.helloWaiters.delete(sessionID)
     this.unheard.delete(sessionID)
+    this.wakeHello(sessionID)
     this.serving.delete(sessionID)
     this.tools.delete(sessionID)
     this.contexts.delete(sessionID)
@@ -2374,7 +2456,8 @@ export class Sessions {
     this.forking.delete(sessionID)
     this.revertPending.delete(sessionID)
     this.stagedReverts.delete(sessionID)
-    this.rewinding.delete(sessionID)
+    this.consumedReverts.delete(sessionID)
+    this.rewindTargets.delete(sessionID)
     const entry = this.entries.get(sessionID)
     if (!entry) return
     if (entry.live) await this.fence(entry.live, reason)
@@ -2524,6 +2607,7 @@ export class Sessions {
    */
   revertStaged(input: { readonly sessionID: string; readonly to: string }): void {
     const context = this.contexts.get(input.sessionID)
+    this.consumedReverts.delete(input.sessionID)
     this.stagedReverts.set(input.sessionID, {
       to: input.to,
       ...(context === undefined ? {} : { context }),
@@ -2533,6 +2617,7 @@ export class Sessions {
   /** The host cleared a staged revert, so no prompt may treat it as committed. */
   revertCleared(sessionID: string): void {
     this.stagedReverts.delete(sessionID)
+    this.consumedReverts.delete(sessionID)
   }
 
   /**
@@ -2545,24 +2630,46 @@ export class Sessions {
    * next prompt (§3.4).
    */
   async reverted(input: { readonly sessionID: string; readonly to: string }): Promise<void> {
+    // The commit of a staged revert a prompt already dealt with owes nothing: the
+    // journal was cut, or the flag that prompt set is still there and seeds.
+    const consumed = this.consumedReverts.get(input.sessionID)
+    this.consumedReverts.delete(input.sessionID)
+    if (consumed === input.to) return
     // Recorded before any await: a prompt that arrives while the journal is
     // being read must not be judged against the old delivered count.
-    this.revertPending.add(input.sessionID)
+    this.revertPending.set(input.sessionID, Symbol())
     // The staged snapshot is the one that still holds the boundary after the
     // host has replaced its context with the shorter, post-revert one.
     const staged = this.stagedReverts.get(input.sessionID)
     this.stagedReverts.delete(input.sessionID)
-    const existing = this.rewinding.get(input.sessionID)
-    if (existing !== undefined) return existing
+    this.rewindTargets.delete(input.sessionID)
     const entry = this.entries.get(input.sessionID)
-    if (entry === undefined || entry.live !== undefined) return
-    const work = this.serialised(input.sessionID, () => this.applyRevert(entry, input.to, staged?.context))
-    this.rewinding.set(input.sessionID, work)
-    try {
-      await work
-    } finally {
-      if (this.rewinding.get(input.sessionID) === work) this.rewinding.delete(input.sessionID)
-    }
+    if (entry === undefined) return
+    // A parked bridged call holds the session queue until OpenCode returns its result.
+    // Waiting here could deadlock that call, so it keeps the fallback path (§4.6).
+    if (entry.live !== undefined && [...this.parks.values()].some((park) => park.sessionID === input.sessionID)) return
+    const context = staged?.context
+    this.rewindTargets.set(input.sessionID, { to: input.to, ...(context === undefined ? {} : { context }) })
+    // Host events arrive one at a time for every session, so only an idle session's
+    // rewind is awaited: behind a turn it would hold all of them until that turn ends.
+    const busy = this.queues.has(input.sessionID)
+    const work = this.serialised(input.sessionID, async () => {
+      const target = this.rewindTargets.get(input.sessionID)
+      if (target === undefined) return
+      this.rewindTargets.delete(input.sessionID)
+      await this.applyRevert(entry, target.to, target.context)
+    }).catch((error: unknown) => {
+      this.note("session.rewind.failed", { sessionID: input.sessionID, reason: sanitize(error, 300) })
+    })
+    if (!busy) await work
+  }
+
+  /**
+   * Drops the revert flag once the history it guards has been dealt with: `mark` is
+   * what the work saw when it started, and a revert committed since keeps it (§3.4).
+   */
+  private settleRevert(sessionID: string, mark: symbol | undefined): void {
+    if (this.revertPending.get(sessionID) === mark) this.revertPending.delete(sessionID)
   }
 
   /**
@@ -2576,6 +2683,7 @@ export class Sessions {
     contextSnapshot?: ContextSnapshot,
   ): Promise<void> {
     const sessionID = entry.sessionID
+    const mark = this.revertPending.get(sessionID)
     try {
       if (entry.live !== undefined || this.disposed || this.closed.has(sessionID)) return
       // The boundary is read before the child is retired or the journal replayed: an
@@ -2596,6 +2704,9 @@ export class Sessions {
       const messageId = ids[at]
       if (messageId === undefined) return
       await reopened.rewindTo(entry.vibeSessionId, messageId, false)
+      // The rewind may have removed the entry that carried the block, so the next prompt
+      // sends it again; this happens before the bookkeeping below can fail or return.
+      this.forgetSystem(entry)
       // The entries before the removed one stay: they are the OpenCode messages before the
       // entry that contains `to`. A packed entry — the notice a host stores in front of each
       // user message, a catch-up carrying several turns — goes as a whole, so its messages
@@ -2641,7 +2752,7 @@ export class Sessions {
       }
       // The journal is now genuinely shorter, so the next request is a new
       // prompt even when its text is identical to the one OpenCode restored.
-      this.revertPending.delete(sessionID)
+      this.settleRevert(sessionID, mark)
       this.note("session.rewound", {
         sessionID,
         vibeSessionId: entry.vibeSessionId,
@@ -2710,7 +2821,8 @@ export class Sessions {
     this.forking.clear()
     this.revertPending.clear()
     this.stagedReverts.clear()
-    this.rewinding.clear()
+    this.consumedReverts.clear()
+    this.rewindTargets.clear()
     this.titles.clear()
     this.claimed.clear()
     this.adopted.clear()
@@ -2828,18 +2940,48 @@ export class Sessions {
     // the turn still runs; only a credential or containment failure is fatal.
     const history = await this.visibleHistory(entry)
     const foreign = foreignOf(history)
+    // Only the turns the prompt actually carries may be recorded as delivered: a seed
+    // renders what the request holds, a catch-up renders the segment it measured. The
+    // provider prompt type carries no id, so this reads a field a host may stamp and a
+    // host that does not leaves absent — the filters below fall back to the other
+    // evidence when nothing is stamped.
+    const promptIds = new Set<string>()
+    for (const message of input.prompt) {
+      // SAFETY: the provider prompt type carries no id, so this reads a field a host may
+      // stamp and a host that does not leaves absent.
+      const id = (message as IdentifiedMessage).id
+      if (id !== undefined) promptIds.add(id)
+    }
     // A background notification already delivered to Vibe is never delivered
     // again: the ledger is keyed on the notification id alone, never on child
     // session, state or text, so a second round of the same child is a new id
-    // and still delivers (§3.9).
-    if (this.bridge !== undefined && input.wakes !== undefined && input.wakes.length > 0) {
+    // and still delivers (§3.9). An id the ledger already commits is dropped from
+    // the request rather than refusing the whole turn; a request that adds no
+    // user message still refuses in `start`.
+    let wakes = input.wakes
+    if (this.bridge !== undefined) {
       const committed = new Set(entry.wakes ?? [])
-      const duplicate = input.wakes.find((id) => committed.has(id))
-      if (duplicate !== undefined) {
-        throw new Refused(
-          `vibe-agent: the background notification ${duplicate} was already delivered to Vibe, so this request ` +
-            "is refused rather than replayed. Nothing was sent to Vibe.",
-        )
+      const dropped = (input.wakes ?? []).filter((id) => committed.has(id))
+      if (dropped.length > 0) this.note("wake.dropped", { sessionID, wakes: dropped })
+      // A pending id this request's own message ids carry — restored after the hook
+      // published wakes, or published with them — is committed when Vibe accepts
+      // the prompt, so an accepted delivery cannot be published as a wake later.
+      // The ids come from this request's provider option, never a shared slot, so
+      // another request's hook cannot make this turn commit an id it did not carry.
+      // Where the host stamps the prompt's messages with ids, the id must also be
+      // among those the request still renders (§3.9).
+      const pending = this.pendingWakes.get(sessionID)
+      const carried = (input.messageIds ?? []).filter(
+        (id) =>
+          pending !== undefined &&
+          pending.has(id) &&
+          !committed.has(id) &&
+          (promptIds.size === 0 || promptIds.has(id)),
+      )
+      if (dropped.length > 0 || carried.length > 0) {
+        const kept = (input.wakes ?? []).filter((id) => !committed.has(id))
+        const next = [...new Set([...kept, ...carried])]
+        wakes = next.length === 0 ? undefined : next
       }
     }
     // Checked after the restore, so a request aborted while the mapping was being
@@ -2853,26 +2995,34 @@ export class Sessions {
     // unverified is never reseeded: a seeded copy would run messages the reopened
     // session may already hold, so that row keeps its own session and `confirm`
     // decides, after the replay, what was delivered.
-    // A rewind still resolving when this request arrived is joined before the
-    // plan reads `seen`: the native path may leave the mapping empty, and the
-    // fallback flag must be visible even when it could not. A staged revert
-    // whose commit event has not run yet is applied here, with the context
-    // snapshot from when it was staged; the desktop commits it in the same send
-    // that builds this request. This turn already holds the session queue, so
-    // it calls the rewind body directly instead of re-entering that queue.
-    const rewinding = this.rewinding.get(sessionID)
-    if (rewinding !== undefined) {
-      await rewinding
-    } else {
-      const staged = this.stagedReverts.get(sessionID)
-      if (staged !== undefined) {
+    // A committed revert still waiting for its queued work is applied here, before
+    // the plan reads `seen`: this turn was queued ahead of that work, so waiting for
+    // it would deadlock. A rewind already running finished before this turn started.
+    // A staged revert whose commit event has not run yet is applied here too, with
+    // the context snapshot from when it was staged; the desktop commits it in the
+    // same send that builds this request. It is newer than any committed target still
+    // waiting for this turn, so it wins and the loop below drops the older one. This
+    // turn already holds the session queue, so it calls the rewind body directly
+    // instead of re-entering that queue.
+    let target = this.stagedReverts.has(sessionID) ? undefined : this.rewindTargets.get(sessionID)
+    if (target === undefined) {
+      target = this.stagedReverts.get(sessionID)
+      if (target !== undefined) {
         this.stagedReverts.delete(sessionID)
-        this.revertPending.add(sessionID)
-        await this.applyRevert(entry, staged.to, staged.context)
+        // Recorded before the apply: this revert's commit can arrive while it runs.
+        this.consumedReverts.set(sessionID, target.to)
+        this.revertPending.set(sessionID, Symbol())
       }
     }
+    // A revert committed while one is being applied is applied too before the plan.
+    while (target !== undefined) {
+      this.rewindTargets.delete(sessionID)
+      await this.applyRevert(entry, target.to, target.context)
+      target = this.rewindTargets.get(sessionID)
+    }
     const unverified = entry.unverified !== undefined
-    const reverted = this.revertPending.has(sessionID)
+    const mark = this.revertPending.get(sessionID)
+    const reverted = mark !== undefined
     const fresh = !seededForeign(entry.foreign, foreign)
     if (fresh) this.note("lineage.foreign", { sessionID, assistants: foreign.length })
     // A host compaction this process witnessed is the one request that may open with a
@@ -2949,16 +3099,6 @@ export class Sessions {
     if (unplaced !== undefined && restart) {
       this.note("compaction.unplaced", { sessionID, delivered: entry.seen?.count ?? 0, reason: unplaced })
     }
-    // Only the turns the prompt actually carries may be recorded as delivered: a seed
-    // renders what the request holds, a catch-up renders the segment it measured.
-    const promptIds = new Set<string>()
-    for (const message of input.prompt) {
-      // SAFETY: the provider prompt type carries no id, so this reads a field a host may
-      // stamp and a host that does not leaves absent — the read is optional, and the
-      // filter below falls back to the history's own boundary when nothing is stamped.
-      const id = (message as IdentifiedMessage).id
-      if (id !== undefined) promptIds.add(id)
-    }
     // The foreign answers a seed of this request would carry, read whether or not this
     // turn seeds: a reopen that fails after an idle retirement falls back to that seed
     // later, inside `start`, and would otherwise record no foreign history at all and
@@ -2974,6 +3114,9 @@ export class Sessions {
           sources(entry.trust),
           this.seedNote(sessionID),
           this.skillTool(sessionID),
+          // Only this mode denies the session its own tools, so only it owes a bare request the
+          // note that says how a call reaches one (§4.6).
+          this.mode === "opencode",
         ).seed,
       catchUp,
       foreign: carried,
@@ -3013,13 +3156,15 @@ export class Sessions {
       detached: false,
     }
     // A turn that carries no notification ids has no `wakes` at all, rather than an empty one.
-    if (input.wakes !== undefined && input.wakes.length > 0) live.wakes = input.wakes
+    if (wakes !== undefined && wakes.length > 0) live.wakes = wakes
     entry.live = live
     try {
       await this.start(entry, live, input, plan)
       // The fallback consumed the revert; a failure above keeps the flag so the
-      // next request still refuses to read the shorter history as delivered.
-      if (reverted && !unverified) this.revertPending.delete(sessionID)
+      // next request still refuses to read the shorter history as delivered. A
+      // restart that threw under a fence keeps it too: its stored row survived the
+      // in-memory clear, so the next turn would restore the old Vibe session.
+      if (reverted && !unverified && live.restartFailed !== true) this.settleRevert(sessionID, mark)
     } finally {
       if (entry.live === live) entry.live = undefined
       // A turn that ends with a park still live never answers it: the park
@@ -3584,14 +3729,18 @@ export class Sessions {
       void this.fence(live, "aborted")
     }
     input.signal.addEventListener("abort", onAbort, { once: true })
+    if (input.signal.aborted) onAbort()
     let failure: unknown
     let response: PromptResponse | undefined
     /** The child this turn's prompt went to, so a retirement is visible at settle time. */
     let child: AcpClient | undefined
     try {
       // A lineage restart begins on a child of its own: the old Vibe session's
-      // child is retired before the seeded session opens (§3.4).
-      if (plan.restart) await this.restart(entry)
+      // child is retired before the seeded session opens (§3.4). It runs even when
+      // the signal was already aborted: `turn` settles the revert mark that forced
+      // it only once `start` returns, so an aborted turn that owed a restart must
+      // perform it before the fence check below stops the turn without a spawn.
+      if (plan.restart) await this.restartForTurn(live, entry)
       // The abort may have arrived while that lineage teardown held the turn: an
       // aborted turn never spawns, so the wait is followed by a fresh check.
       if (live.fenced.value) throw cancelled()
@@ -3600,19 +3749,23 @@ export class Sessions {
       try {
         opened = await this.open(client, entry, live)
       } catch (error) {
-        // A session Vibe will not reopen after this plugin ended its child for being idle
-        // is the plugin's own doing, so it is never the user's refusal (§3.1, §2.4): the
-        // turn restarts the lineage and sends the seed a first turn would have sent, which
-        // is the visible history and nothing else, and says what that cost. A row whose
-        // in-flight marker is still unproven keeps its refusal, because a seeded copy would
-        // run messages the reopened session may already hold.
+        // A saved session Vibe will not reopen — after this plugin ended its child for
+        // being idle, or with the journal-poison rejection ("cannot be reconfigured after
+        // session creation") whose replay fails identically on every retry — never
+        // recovers by retrying. The turn restarts the lineage and sends the seed a first
+        // turn would have sent, the visible history and nothing else, and says what that
+        // cost (§3.1, §2.4). A row whose in-flight marker is still unproven keeps its
+        // refusal, because a seeded copy would run messages the reopened session may
+        // already hold.
         const reopening = entry.vibeSessionId
-        const ours = reopening !== undefined && entry.idleRetired === true && entry.unverified === undefined
+        const reopen = error instanceof ReopenRefused ? error : undefined
+        const poison = reopen?.poisoned === true
+        const ours = reopening !== undefined && entry.unverified === undefined && (entry.idleRetired === true || poison)
         if (!ours || live.fenced.value) throw error
-        const reason = sanitize(error, 300)
+        const reason = reopen?.reason ?? sanitize(error, 300)
         this.note("session.reopen.failed", { sessionID: entry.sessionID, reason })
-        this.options.notify?.("warning", replacedNotice(reopening, reason))
-        await this.restart(entry, "reopen")
+        this.options.notify?.("warning", replacedNotice(reopening, reason, poison ? "poison" : "idle"))
+        await this.restartForTurn(live, entry, "reopen")
         // The seed is the whole visible history, checkpoint included: it is Vibe's context
         // now, so nothing of the old lineage — nor its mirror — survives (§3.3, §3.4).
         plan = {
@@ -3630,7 +3783,7 @@ export class Sessions {
       }
       // The session is open; `"opencode"` mode needs its bridge to have said hello before a
       // prompt can be sent, because that hello is what the tools arrived on (§4.6).
-      await this.requireBridge(entry)
+      await this.requireBridge(entry, client, live)
       // A row storage still marks in flight is reconciled against the replay this
       // very load carried, before any setting is written and before anything is sent.
       if (entry.unverified !== undefined) await this.confirm(entry, plan.all)
@@ -3835,6 +3988,7 @@ export class Sessions {
       if (taken && live.system !== undefined) {
         entry.system = live.system.hash
         entry.systemSentAt = live.system.at
+        entry.systemNoteOnly = live.system.noteOnly
         if (live.system.resent !== undefined) {
           this.note("system.resent", { sessionID: entry.sessionID, ...live.system.resent })
         }
@@ -4435,27 +4589,44 @@ export class Sessions {
   /**
    * `"opencode"` mode's one fence over the bridge (§4.6): every tool the model has is an
    * `mcp_opencode_host.*` tool, so a bridge that never said hello leaves the session with none.
-   * The wait is bounded and paid once per session — a hello is a local pipe connect, and the
-   * spike's runs show it around `session/new`'s answer rather than ordered against it.
+   * The wait is bounded at the grace and paid once per session — Vibe can answer before its
+   * background MCP discovery spawns the bridge, so the hello is not ordered against that answer
+   * — and a session that missed it refuses later turns until a late hello clears that or its
+   * child is replaced. A fence ends the wait as the cancellation it is, and a retirement wakes
+   * it so only the child that is still current can record a miss.
    */
-  private async requireBridge(entry: Entry): Promise<void> {
+  private async requireBridge(entry: Entry, client: AcpClient, live: Live): Promise<void> {
     if (this.mode !== "opencode" || this.hellos.has(entry.sessionID)) return
     if (this.unheard.has(entry.sessionID)) {
       throw this.refuseBridge("the bridge did not say hello after `session/new`")
     }
+    const grace = this.options.bridgeHelloGraceMs ?? BRIDGE_HELLO_GRACE_MS
+    const deadline = Date.now() + grace
     await new Promise<void>((resolve) => {
       const waiter = () => {
         clearTimeout(timer)
         if (this.helloWaiters.get(entry.sessionID) === waiter) this.helloWaiters.delete(entry.sessionID)
         resolve()
       }
-      const timer = setTimeout(waiter, BRIDGE_HELLO_GRACE_MS)
+      const timer = setTimeout(waiter, grace)
       timer.unref?.()
       this.helloWaiters.set(entry.sessionID, waiter)
     })
+    if (live.fenced.value) throw cancelled()
+    // A child that exited or was replaced while the wait ran leaves this turn to fail on the
+    // dead pipe, never as a bridge refusal, and the replacement waits for a hello of its own.
+    if (entry.child !== client) return
     if (this.hellos.has(entry.sessionID)) return
-    this.unheard.add(entry.sessionID)
+    this.unheard.set(entry.sessionID, deadline)
     throw this.refuseBridge("the bridge did not say hello after `session/new`")
+  }
+
+  /** Wakes the one turn of this session waiting for the bridge's hello, if one is. */
+  private wakeHello(sessionID: string): void {
+    const waiter = this.helloWaiters.get(sessionID)
+    if (waiter === undefined) return
+    this.helloWaiters.delete(sessionID)
+    waiter()
   }
 
   /**
@@ -4543,6 +4714,7 @@ export class Sessions {
     entry.messages = undefined
     entry.covers = undefined
     entry.foreign = undefined
+    this.forgetSystem(entry)
     // A checkpoint is a fact about the session this restart ends: the seeded session carries
     // the host's text as a prompt instead, and is compacted for none of it (§3.4).
     entry.checkpoint = undefined
@@ -4559,6 +4731,20 @@ export class Sessions {
       )
     }
     await this.retire(entry, "graceful")
+  }
+
+  /**
+   * Runs one restart for this turn. A throw leaves the stored row behind after the
+   * mapping was cleared; a fenced turn swallows it, so the failure stays on `live`
+   * for `turn` to keep the revert mark until a later turn restarts.
+   */
+  private async restartForTurn(live: Live, entry: Entry, reason: "lineage" | "reopen" = "lineage"): Promise<void> {
+    try {
+      await this.restart(entry, reason)
+    } catch (error) {
+      live.restartFailed = true
+      throw error
+    }
   }
 
   // ------------------------------------------------------------------ controls
@@ -5181,8 +5367,10 @@ export class Sessions {
     transport.tools(tools)
     // `"opencode"` mode's fence reads this (§4.6): until a hello, the session has no tools.
     this.hellos.add(sessionID)
+    const due = this.unheard.get(sessionID)
+    if (due !== undefined) this.note("bridge.hello-late", { sessionID, lateMs: Math.max(0, Date.now() - due) })
     this.unheard.delete(sessionID)
-    this.helloWaiters.get(sessionID)?.()
+    this.wakeHello(sessionID)
   }
 
   /**
@@ -5398,6 +5586,7 @@ export class Sessions {
     const controller = new AbortController()
     const forward = () => controller.abort()
     signal.addEventListener("abort", forward, { once: true })
+    if (signal.aborted) forward()
     const timer = setTimeout(
       () => controller.abort(),
       this.options.elicitationTimeoutMs ?? DEFAULT_ELICITATION_TIMEOUT_MS,
@@ -5600,7 +5789,7 @@ export class Sessions {
       key: `${sessionID}|${call.rpcId}`,
       sessionID,
       rpcId: call.rpcId,
-      toolCallId: `host-${++this.parkSeq}`,
+      toolCallId: hostCallId(++this.parkSeq),
       tool: call.tool,
       // OpenCode's own action for a tool call is the tool's name; `subagent` is no
       // exception, and the resource is what it was asked to run when that is knowable.
@@ -6604,9 +6793,11 @@ export class Sessions {
     // session whose child is already gone, and dispose must leave nothing scheduled.
     this.stopIdle(entry)
     // The pipe is that child's, so its hello and its silence say nothing about the one that
-    // replaces it: the next turn waits for a hello of its own (§4.6).
+    // replaces it: the next turn waits for a hello of its own (§4.6). Waking the waiter stops
+    // a wait that outlived its child and keeps it from recording a miss for the replacement.
     this.hellos.delete(entry.sessionID)
     this.unheard.delete(entry.sessionID)
+    this.wakeHello(entry.sessionID)
     entry.idleRetired = idle ? true : undefined
     const client = entry.child
     if (!client) return entry.closing ?? Promise.resolve()
@@ -6855,28 +7046,41 @@ function after(ms: number): Promise<void> {
 }
 
 /** A `session/load` failure, named as what the user has to do about it (§3.1). */
-function loadFailure(sessionId: string, error: unknown): Refused {
+function loadFailure(sessionId: string, error: unknown): ReopenRefused {
   const text = sanitize(error, 400)
+  const message =
+    `vibe-agent: the saved Vibe session ${sessionId} could not be reopened (${text}). Its log may have been ` +
+    "removed or its Vibe home changed. Start a new OpenCode session to begin a fresh Vibe session."
+  // Vibe's raw message decides poison, before truncation and ahead of the busy regex: the
+  // rejection can sit behind a long prefix, and that prefix can match `/locked/` ("blocked").
+  const raw = rawFailureMessage(error)
+  if (raw !== undefined && raw.includes("cannot be reconfigured after session creation")) {
+    return new ReopenRefused(message, text, true)
+  }
   if (/busy|lease|in use|locked|already open/i.test(text)) {
-    return new Refused(
+    return new ReopenRefused(
       `vibe-agent: the Vibe session ${sessionId} is owned by another live process (${text}). Close the other ` +
         "Vibe client using this account and session, then retry; a session has one owner at a time.",
+      text,
+      false,
     )
   }
-  return new Refused(
-    `vibe-agent: the saved Vibe session ${sessionId} could not be reopened (${text}). Its log may have been ` +
-      "removed or its Vibe home changed. Start a new OpenCode session to begin a fresh Vibe session.",
-  )
+  return new ReopenRefused(message, text, false)
 }
 
 /**
- * What a reopen that failed after an idle retirement costs, said where the user reads it
- * (§3.1, §3.11). The turn itself recovers, so this is a warning and not an error: what
- * starts over is Vibe's own state, never the conversation, which OpenCode still holds.
+ * What a reopen that failed costs, said where the user reads it (§3.1, §3.11). The turn
+ * itself recovers, so this is a warning and not an error: what starts over is Vibe's own
+ * state, never the conversation, which OpenCode still holds. `cause` names what failed:
+ * an idle retirement, or a journal Vibe can no longer replay.
  */
-function replacedNotice(sessionId: string, reason: string): string {
+function replacedNotice(sessionId: string, reason: string, cause: "idle" | "poison"): string {
+  const why =
+    cause === "poison"
+      ? "because its saved journal can no longer be replayed"
+      : "after its child was retired for being idle"
   return (
-    `The Vibe session ${sessionId} could not be reopened after its child was retired for being idle (${reason}), ` +
+    `The Vibe session ${sessionId} could not be reopened ${why} (${reason}), ` +
     "so this conversation continues in a new Vibe session seeded with the history OpenCode still shows. The " +
     "messages are intact; Vibe's own tool, approval and cache state starts over."
   )
@@ -6961,13 +7165,36 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((entry) => typeof entry === "string")
 }
 
+/** The alphabet, width and marker of an injected host-call id (ARCHITECTURE §4.6). */
+const HOST_NONCE_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
+const HOST_NONCE_LENGTH = 9
+const HOST_MARK = "host-"
+/** Matches the generated id and the legacy `host-N` id, never anything else. */
+const HOST_RESULT = new RegExp(
+  `^(?:[${HOST_NONCE_ALPHABET}]{${HOST_NONCE_LENGTH}}-${HOST_MARK}\\d+|${HOST_MARK}\\d+)$`,
+)
+
+/**
+ * One injected host-call id: nine random lowercase base-36 characters from
+ * node:crypto, then `-host-<seq>`. OpenCode's Mistral-family normalisation keeps
+ * only the first nine alphanumerics, so the per-call random part comes first and
+ * stays distinct across calls and reloads; the suffix keeps it recognisable.
+ */
+function hostCallId(seq: number): string {
+  let nonce = ""
+  for (let index = 0; index < HOST_NONCE_LENGTH; index += 1) {
+    nonce += HOST_NONCE_ALPHABET.charAt(randomInt(HOST_NONCE_ALPHABET.length))
+  }
+  return `${nonce}-${HOST_MARK}${seq}`
+}
+
 /**
  * The injected host-call ids a request's last message answers, parked or not.
  * Only the last message counts here: a request that ends with a tool message
  * answering a host call that is no longer parked is a late result, while a result
  * followed by a later message (a replayed history entry, a steer) leaves the
  * request an ordinary follow-up — see `parksToResolve`, which reads the last tool
- * message wherever it sits. The `host-` prefix is the id the injected host-call
+ * message wherever it sits. The `-host-` suffix is the marker the injected host-call
  * part carries, so a tool result for one is a bridged round's own message even
  * after its park has left the registry.
  */
@@ -6976,7 +7203,8 @@ function hostResultIds(prompt: LanguageModelV3Prompt): string[] {
   if (last === undefined || last.role !== "tool") return []
   const ids: string[] = []
   for (const part of last.content) {
-    if (part.type === "tool-result" && /^host-\d+$/.test(part.toolCallId)) ids.push(part.toolCallId)
+    // Old sessions can still send results with the original counter-only ID.
+    if (part.type === "tool-result" && HOST_RESULT.test(part.toolCallId)) ids.push(part.toolCallId)
   }
   return ids
 }
