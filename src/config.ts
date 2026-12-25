@@ -252,7 +252,23 @@ const OPENCODE_TOOL_ENV = {
  * environment untouched: their own `VIBE_*` levers are theirs, and 0.4.6 never overrode one.
  */
 export function toolModeEnv(mode: ToolMode, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return mode === "vibe" ? env : { ...env, ...OPENCODE_TOOL_ENV }
+  return mode === "vibe" ? env : layerEnv(env, OPENCODE_TOOL_ENV, true)
+}
+
+/**
+ * `vars` over `base`. With `fold`, names are compared without case and written in capitals, so
+ * one variable spelled two ways is one entry and the later spelling's value wins. Windows
+ * compares names that way, and so does Vibe when it reads its own `VIBE_*` variables.
+ */
+export function layerEnv(
+  base: NodeJS.ProcessEnv,
+  vars: Readonly<Record<string, string>>,
+  fold: boolean = process.platform === "win32",
+): NodeJS.ProcessEnv {
+  if (Object.keys(vars).length === 0) return base
+  const layer = Object.fromEntries(Object.entries(vars).map(([name, value]) => [fold ? name.toUpperCase() : name, value]))
+  const kept = Object.entries(base).filter(([name]) => !(fold && name.toUpperCase() in layer))
+  return { ...Object.fromEntries(kept), ...layer }
 }
 
 /**

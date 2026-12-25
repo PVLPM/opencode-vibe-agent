@@ -45,6 +45,7 @@ import {
   CONTAINMENT_REFUSAL,
   isContainment,
   isPrestart,
+  layerEnv,
   toolModeEnv,
   type HostToolsDecision,
   type ToolMode,
@@ -254,7 +255,8 @@ export default Plugin.define({
       // What `"opencode"` mode changes about the child (spike Q1/Q2), merged on the one
       // environment every child of this activation is spawned with: a session, the spare and a
       // discovery child all carry it. `"vibe"` mode gets the user's own environment untouched.
-      const env = toolModeEnv(toolMode, baseEnv)
+      // The settings file's `env` goes under those levers, so it cannot undo the mode (§3.12).
+      const env = toolModeEnv(toolMode, layerEnv(baseEnv, merged.settings.env ?? {}))
 
       // The host's storage domain is Effect-based; the session registry is plain
       // promises, so this is the one adapter between them.

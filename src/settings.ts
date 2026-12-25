@@ -1,12 +1,12 @@
 // The plugin's own configuration file, `vibe-agent.json` in OpenCode's global config
 // directory (ARCHITECTURE §3.12).
 //
-// Two kinds of setting do not belong in OpenCode's plugin options. `containment` relaxes
+// Some settings do not belong in OpenCode's plugin options. `containment` relaxes
 // how a child is owned (§3.5) and `allowPayg` is the billing switch (§5), and a
 // cloned project's `opencode.json` can set plugin options — so a value that gives up
-// kill-on-close, or spends money, must not be reachable from a repository. Those two are
-// read from this file alone, and the same key in the plugin options is ignored with one
-// warning that names the file.
+// kill-on-close, or spends money, must not be reachable from a repository. Those two, and
+// the others `FILE_ONLY` lists, are read from this file alone, and the same key in the
+// plugin options is ignored with one warning that names the file.
 //
 // Everything else works from either place, and the file wins. The file is also what the
 // TUI entrypoint reads: OpenCode hands a server-reported TUI plugin no options at all, so
@@ -50,6 +50,7 @@ const SETTINGS_KEYS: ReadonlySet<string> = new Set([
   "idleTimeout",
   "thinking",
   "thinkingByModel",
+  "env",
 ])
 
 /**
@@ -76,6 +77,12 @@ interface Draft {
   thinking?: string | null
   /** Per-model overrides of `thinking`, keyed by the model id Vibe publishes. */
   thinkingByModel?: Readonly<Record<string, string | null>>
+  /**
+   * Environment variables set on `vibe-acp` over the ones OpenCode was started with
+   * (ARCHITECTURE §3.12), for a host that did not inherit them: a desktop app, or a
+   * background service started before they were set.
+   */
+  env?: Readonly<Record<string, string>>
 }
 
 export type PluginSettings = Readonly<Draft>
@@ -251,6 +258,15 @@ export function parseSettings(text: string): ParsedSettings {
         draft.thinkingByModel = value
         break
       }
+      case "env": {
+        const value = envVars(raw)
+        if (value === undefined) {
+          warnings.push('"env" must be an object of variable names to string values, so it is ignored')
+          break
+        }
+        draft.env = value
+        break
+      }
     }
   }
   return { settings: draft, warnings }
@@ -296,6 +312,26 @@ function thinkingLevels(raw: Schema.Json | undefined): Readonly<Record<string, s
     levels[id] = level
   }
   return levels
+}
+
+/**
+ * The whole `env` map, or `undefined` when any part of it is unreadable: a map half applied
+ * would start Vibe in a state nobody asked for, so one bad entry costs the key and earns the
+ * file's warning like any other value that does not fit. A name or a value the operating
+ * system cannot carry is refused here, because it would otherwise fail every spawn.
+ */
+function envVars(raw: Schema.Json | undefined): Readonly<Record<string, string>> | undefined {
+  // JSON's `null` is "no value here", the same reading the options get.
+  if (raw === null) return {}
+  const file = Option.getOrUndefined(Schema.decodeUnknownOption(JSON_OBJECT)(raw))
+  if (file === undefined) return undefined
+  const vars: Record<string, string> = {}
+  for (const [name, value] of Object.entries(file)) {
+    const v = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.String)(value))
+    if (v === undefined || !/^[^=\0]+$/.test(name) || v.includes("\0")) return undefined
+    vars[name] = v
+  }
+  return vars
 }
 
 /**
@@ -431,10 +467,11 @@ export function resolveOptions(input: ResolveInput): ResolvedOptions {
 
 /**
  * The settings a repository can never set. `containment` (§3.5) and `allowPayg` (§5) relax a
- * guarantee or spend money; `thinking` (§3.2) is here for a smaller reason — the level a
- * project picks would silently overrule the user's own in every session opened inside it.
+ * guarantee or spend money, and `env` could point Vibe at another configuration or endpoint;
+ * `thinking` (§3.2) is here for a smaller reason — the level a project picks would silently
+ * overrule the user's own in every session opened inside it.
  */
-const FILE_ONLY = ["containment", "allowPayg", "thinking", "thinkingByModel"] as const
+const FILE_ONLY = ["containment", "allowPayg", "thinking", "thinkingByModel", "env"] as const
 
 /** The one sentence a file-only option in `opencode.json` earns. */
 function ignoredOption(key: string, path: string): string {

@@ -396,6 +396,29 @@ describe("the catalogue a cold activation discovers", () => {
       rmSync(fixture.stateDir, { recursive: true, force: true })
     }
   })
+
+  test("the settings file's `env` reaches the child it starts", async () => {
+    const fixture = discoveryFixture()
+    writeFileSync(settingsFile, JSON.stringify({ env: { VIBE_HOME: fixture.stateDir } }), "utf8")
+    const rig = providerRig()
+    // The fake records whether a name was set, so the host must not carry this one itself.
+    const inherited = process.env.VIBE_HOME
+    delete process.env.VIBE_HOME
+
+    try {
+      await activateUntil(
+        { binary: process.execPath, args: fixture.args, prestart: false, hostTools: null },
+        rig.domain,
+        () => (rig.published.length >= 2 ? true : undefined),
+      )
+      const child = JSON.parse(readFileSync(join(fixture.stateDir, "child-env.json"), "utf8"))
+      expect(child.VIBE_HOME).toBe("set")
+    } finally {
+      if (inherited !== undefined) process.env.VIBE_HOME = inherited
+      rmSync(settingsFile, { force: true })
+      rmSync(fixture.stateDir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe("a publish that fails part way", () => {
