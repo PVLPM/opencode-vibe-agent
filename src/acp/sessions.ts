@@ -1988,8 +1988,10 @@ export class Sessions {
     // them while the cached text would drop them.
     if (entry.live !== undefined || this.queues.has(sessionID)) return { reason: "busy" }
     // An undo still owed means Vibe's session, and any summary held from it, may carry the
-    // undone messages. Nothing is queued here, so a committed undo has been drained (§3.4).
-    if (this.revertPending.has(sessionID)) return { reason: "held" }
+    // undone messages. Nothing is queued here, so a committed undo has been drained (§3.4). A
+    // staged one counts too: the host commits it before compacting, and that event can still
+    // be on its way when the hook runs.
+    if (this.revertPending.has(sessionID) || this.stagedReverts.has(sessionID)) return { reason: "held" }
     // OpenCode asks again when it replaces or discards a held background summary. While the
     // request is still the checkpoint Vibe compacted, that text serves it; once a turn has
     // delivered newer history, the request is a new checkpoint and Vibe is asked again.

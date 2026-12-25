@@ -533,6 +533,13 @@ async function stagedAfterOlderCommitApplied(edited: string): Promise<void> {
   await h.dispose()
 }
 
+/** Two delivered turns and an undo of the second one that the host has staged, not committed. */
+async function undoStaged() {
+  const h = await twoTurns(2)
+  h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+  return h
+}
+
 /** Two delivered turns, and an undo of the second that Vibe refused to apply. */
 async function undoRefused() {
   const h = await twoTurns(3, { rewindError: { code: -32602, message: "unrelated protocol failure" } })
@@ -1097,8 +1104,11 @@ describe("native branch", () => {
     await h.dispose()
   })
 
-  test("a compaction is not asked of a session an undo could not be applied to", async () => {
-    const h = await undoRefused()
+  test.each([
+    ["owes an undo that could not be applied", undoRefused],
+    ["holds a staged undo whose commit has not arrived", undoStaged],
+  ])("a compaction is not asked of a session that %s", async (_name, undone) => {
+    const h = await undone()
 
     const attempt = await h.sessions.compact("session-1", [{ role: "user", content: [{ type: "text", text: "one" }] }])
 
