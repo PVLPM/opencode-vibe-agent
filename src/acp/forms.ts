@@ -356,7 +356,7 @@ function delay(ms: number): Promise<void> {
 }
 
 /** Sleeps, ending early on abort; the answer says whether the signal fired. */
-function sleep(ms: number, signal: AbortSignal): Promise<boolean> {
+export function sleep(ms: number, signal: AbortSignal): Promise<boolean> {
   return new Promise((resolve) => {
     if (signal.aborted) {
       resolve(true)

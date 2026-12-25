@@ -481,6 +481,15 @@ interface Refusal {
   readonly configId: string
   readonly value: string
   readonly after?: number
+  /** How many writes are refused after that; absent refuses every one. */
+  readonly times?: number
+  /** The RPC error's own message and code, when the case is about them. */
+  readonly message?: string
+  readonly code?: number
+  /** A line the runtime logs on stderr before it answers. */
+  readonly stderr?: string
+  /** Die right after the refusal, as a runtime that crashes then does. */
+  readonly exit?: boolean
 }
 
 interface Script {
@@ -1624,8 +1633,15 @@ async function handle(line: string): Promise<void> {
         const key = `${configId}=${value}`
         const seen = (refusals.get(key) ?? 0) + 1
         refusals.set(key, seen)
-        if (seen > (refuse.after ?? 0)) {
-          send({ id, error: { code: -32602, message: `${configId} refuses ${value}` } })
+        const after = refuse.after ?? 0
+        if (seen > after && seen <= after + (refuse.times ?? Number.POSITIVE_INFINITY)) {
+          if (refuse.stderr !== undefined) {
+            process.stderr.write(`${refuse.stderr}\n`)
+            // The client reads the two pipes apart, so the line gets there first.
+            await new Promise((resolve) => setTimeout(resolve, 200))
+          }
+          send({ id, error: { code: refuse.code ?? -32602, message: refuse.message ?? `${configId} refuses ${value}` } })
+          if (refuse.exit) process.exit(1)
           return
         }
       }
