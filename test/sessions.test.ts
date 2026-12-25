@@ -323,6 +323,17 @@ describe("delivery accounting", () => {
     await waitFor(() => (notes() >= TEARDOWN.length || observed() ? true : undefined))
   }
 
+  /**
+   * Asserts a recorded steer has fired nothing, the recovery's own cancel being the only one
+   * on the wire, then releases the resend's held first update and waits for the steer.
+   */
+  async function firesOnResend(h: Harness, steered: () => number): Promise<void> {
+    expect(steered()).toBe(0)
+    expect(h.entries("cancel")).toHaveLength(1)
+    h.open("resend-may-stream")
+    await waitFor(() => (steered() === 1 ? true : undefined), 3_000)
+  }
+
   // The shape a live re-check reproduced twice: the child is killed after Vibe journalled
   // the prompt, `session/load` reopens the session, and Vibe still reports the crash's own
   // turn as running. `session/cancel` is a notification, so the teardown it starts
@@ -533,11 +544,16 @@ describe("delivery accounting", () => {
   })
 
   test("a steer recorded during the wait cancels the resend, never the abandoned turn", async () => {
-    // The second turn holds after its first text, so the steer's cancel is the one that
-    // ends the resend rather than racing its reply.
+    // The resend's first update is held, so the check that the steer has not fired yet cannot
+    // lose to the backoff. The turn also holds after its first text, so the steer's cancel is
+    // the one that ends the resend rather than racing its reply.
     const storage = new MemoryStorage()
     const h = harness(
-      { staleTurn: { refusals: 2, teardown: TEARDOWN }, turns: [[{ text: "a" }, { exit: 1 }], [{ text: "b" }, { gate: "turn-may-end" }]] },
+      {
+        staleTurn: { refusals: 2, teardown: TEARDOWN },
+        echoGate: [null, "resend-may-stream"],
+        turns: [[{ text: "a" }, { exit: 1 }], [{ text: "b" }, { gate: "turn-may-end" }]],
+      },
       { storage, cancelSettleMs: 500 },
     )
     const first = await h.settle({ prompt: userPrompt("one") })
@@ -555,13 +571,11 @@ describe("delivery accounting", () => {
     })
     const steered = () => h.events.filter((event) => event.event === "turn.steered").length
     await teardownRead(h, () => steered() > 0)
-    expect(steered()).toBe(0)
-    // The recovery's own cancel is the only one on the wire.
-    expect(h.entries("cancel")).toHaveLength(1)
-
-    // Once the resend is admitted, its first update is the evidence that Vibe is running a
-    // turn this side can end, and the steer lands there.
-    await waitFor(() => (steered() === 1 ? true : undefined), 3_000)
+    // A build that fired early may never resend, so that ends the wait too.
+    await waitFor(() => h.entries("turn-pending")[0] ?? (steered() > 0 ? true : undefined))
+    // The resend is admitted and has sent nothing: there is still no turn the steer may end.
+    // Its first update is the evidence that Vibe is running one, and the steer lands there.
+    await firesOnResend(h, steered)
     // The steer is noted before its cancel reaches the fake's log, so the second cancel is
     // waited for rather than read in the same instant.
     await waitFor(() => (h.entries("cancel").length === 2 ? true : undefined), 3_000)
@@ -612,14 +626,9 @@ describe("delivery accounting", () => {
     })
 
     // Nothing Vibe is running can be ended here, so the steer is recorded: no cancel beside the
-    // one the recovery issued, and no turn left closing while it runs.
-    expect(steered()).toBe(0)
-    expect(h.entries("cancel")).toHaveLength(1)
-
-    // The attempt Vibe admits streams its own update first, and that — not the teardown — is
-    // what makes the recorded steer fire.
-    h.open("resend-may-stream")
-    await waitFor(() => (steered() === 1 ? true : undefined), 3_000)
+    // one the recovery issued, and no turn left closing while it runs. The attempt Vibe admits
+    // streams its own update first, and that — not the teardown — makes the steer fire.
+    await firesOnResend(h, steered)
     const result = await second
     expect(result.error).toBeUndefined()
     expect(steered()).toBe(1)
@@ -1786,6 +1795,55 @@ describe("A7 lineage", () => {
     await h.dispose()
   })
 
+  /** Runs a turn and cancels it while its in-flight marker is being written: nothing is sent. */
+  async function cancelBeforeSend(h: Harness, storage: MemoryStorage, prompt: LanguageModelV3Prompt) {
+    let pending = false
+    let release = () => {}
+    const held = new Promise<void>((resolve) => (release = resolve))
+    storage.holdSet = async () => {
+      pending = true
+      await held
+    }
+    const abort = new AbortController()
+    const turn = h.settle({ prompt, signal: abort.signal })
+    await waitFor(() => (pending ? true : undefined))
+    abort.abort()
+    await waitFor(() => (h.events.some((entry) => entry.event === "turn.fenced") ? true : undefined))
+    storage.holdSet = undefined
+    release()
+    expect(finish((await turn).parts)?.finishReason.raw).toBe("cancelled")
+  }
+
+  test("a first prompt cancelled before it is sent leaves nothing to say was re-sent", async () => {
+    const storage = new MemoryStorage()
+    const h = harness({ turns: [[{ text: "a" }]] }, { storage })
+    await cancelBeforeSend(h, storage, conversation("one"))
+    expect(h.prompts()).toHaveLength(0)
+
+    const next = await driveTurn(h.sessions, { prompt: conversation("one", "two") })
+
+    // Vibe never had a history, so the whole request travels as a first one does.
+    expect(text(next)).toBe("a")
+    expect(h.prompts()[0]).toContain("one")
+    expect(h.prompts()[0]).toContain("two")
+    await h.dispose()
+  })
+
+  test("a restart cancelled before its seed is sent is still announced by the turn that sends it", async () => {
+    const storage = new MemoryStorage()
+    const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]] }, { storage })
+    await driveTurn(h.sessions, { prompt: conversation("one") })
+    await cancelBeforeSend(h, storage, conversation("edited"))
+    expect(h.prompts()).toHaveLength(1)
+
+    const next = await driveTurn(h.sessions, { prompt: conversation("edited", "two") })
+    expect(text(next)).toBe(NOTICE + "b")
+    // Said once: the turn after it appends to the session that now holds the history.
+    const after = await driveTurn(h.sessions, { prompt: conversation("edited", "two", "three") })
+    expect(text(after)).toBe("c")
+    await h.dispose()
+  })
+
   test("a shorter history also restarts, and the stored mapping follows the new session", async () => {
     const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] })
     await driveTurn(h.sessions, { prompt: conversation("one", "two") })
@@ -1825,7 +1883,7 @@ describe("A7 lineage", () => {
     expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
     expect(h.prompts().at(-1)).toContain("one")
     expect(h.prompts().at(-1)).toContain("two edited")
-    expect(text(parts)).toBe("b")
+    expect(text(parts)).toBe(NOTICE + "b")
     await h.dispose()
   })
 

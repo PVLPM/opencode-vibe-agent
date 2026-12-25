@@ -172,6 +172,16 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   took. After a plugin restart the same Vibe session is reopened with `session/load`; replayed updates are suppressed
   except for this check; a busy lease (another live owner) or a missing saved session is reported clearly.
   The turn is refused before anything is sent when the marker itself cannot be written.
+- Two OpenCode processes can share one database (the desktop app and the background service), and plugin storage offers
+  only get, set and remove, so a row cannot be swapped conditionally. A turn, a compaction, a fork and an undo read the
+  row again before they use the Vibe session, and compare it with the row this process last read or wrote. A row
+  another process wrote or removed replaces what this process holds: the child with the stale session is retired (§3.5)
+  and the stored session is reopened, or a new one is seeded from the visible history when the row is gone or Vibe will
+  not reopen that session, as while the other process still holds it open. The other process then follows it here. Pending
+  notifications, committed notification ids, undo marks and the counted spend are kept. A read that fails keeps what
+  this process holds. A row carrying another process's marker is settled like any marker; a refusal it causes lasts
+  until that row changes. A compaction of a moved session restarts the Vibe session on the next turn, from the summary.
+  Two turns running at the same moment in both processes are not coordinated.
 - Prompts for one session are serialised. Different sessions share the Vibe home through Vibe's per-session leases;
   two sessions in the same checkout are the user's responsibility (use worktrees).
 - A session reopened on a turn Vibe still calls running is recovered. A child killed mid-turn leaves that turn active,
@@ -440,7 +450,9 @@ them back nor takes them away.
 
 When the native branch cannot name the boundary, the plugin starts a new Vibe session seeded with the OpenCode messages
 rendered as plain text (the existing `model/prompt.ts` render), and the stream begins with a short visible notice that
-the Vibe session was restarted, emitted as that prompt is sent so a turn stopped earlier claims nothing. The first request after that is not cache-warm. A journal Vibe refuses to replay
+the Vibe session was restarted, emitted as that prompt is sent so a turn stopped earlier claims nothing. It is owed
+only when the dropped session had received history, so a session whose first prompt was never sent is replaced without
+it; a restart stopped before its prompt left is announced by the turn that sends the seed. The first request after that is not cache-warm. A journal Vibe refuses to replay
 (`cannot be reconfigured after session creation`) also recovers on a new seeded session, with one warning naming the
 replacement (§3.1). No other recovery exists.
 
