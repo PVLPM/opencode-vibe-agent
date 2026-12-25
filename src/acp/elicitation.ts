@@ -22,7 +22,7 @@ import type { FormMetadata } from "@opencode/client"
 import type { Form } from "@opencode/schema/form"
 
 /** A form the bridge can create: the title, its dock metadata and its fields. */
-export interface FormRequest {
+interface FormRequest {
   readonly title: string
   readonly metadata: FormMetadata
   readonly fields: readonly Form.Field[]

@@ -31,7 +31,7 @@ import { SWEEP_LIMIT } from "../temp.ts"
  * `mcpServers` entry. Not argv: a process listing is public, and a local
  * process could read a token that identifies a session it does not own.
  */
-export const BRIDGE_TOKEN_ENV = "VIBE_AGENT_BRIDGE_TOKEN"
+const BRIDGE_TOKEN_ENV = "VIBE_AGENT_BRIDGE_TOKEN"
 
 /** How the bridge is run: a real JS runtime plus the shipped script. */
 export interface BridgeOptions {
@@ -206,7 +206,7 @@ export type BridgeContent = ReadonlyArray<BridgeBlock>
  * error. `ok: false` must carry `isError: true` — the union makes a refusal that
  * omits it a compile error, so no reply site can write one as a success.
  */
-export type BridgeResult =
+type BridgeResult =
   | { readonly ok: true; readonly content: BridgeContent }
   | { readonly ok: false; readonly isError: true; readonly content: BridgeContent }
 

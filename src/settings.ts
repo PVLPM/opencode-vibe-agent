@@ -24,10 +24,10 @@ import type { PluginOptions } from "@opencode/plugin"
 import { DEFAULT_TOOL_MODE, decideHostTools, isToolMode, type ToolMode } from "./config.ts"
 
 /** The file this plugin owns, inside OpenCode's global config directory. */
-export const SETTINGS_FILE = "vibe-agent.json"
+const SETTINGS_FILE = "vibe-agent.json"
 
 /** `containment`'s two values (ARCHITECTURE §3.5). */
-export type ContainmentMode = "job" | "taskkill"
+type ContainmentMode = "job" | "taskkill"
 
 /**
  * How long a session may sit idle before its child is retired, when the setting is absent
@@ -35,7 +35,7 @@ export type ContainmentMode = "job" | "taskkill"
  * coffee break finds the session warm, short enough that a headless run's child does not
  * outlive the run by much.
  */
-export const DEFAULT_IDLE_TIMEOUT_MINUTES = 5
+const DEFAULT_IDLE_TIMEOUT_MINUTES = 5
 
 /** The keys this build reads, and the whole list: anything else is an unknown key. */
 const SETTINGS_KEYS: ReadonlySet<string> = new Set([
@@ -262,7 +262,7 @@ export function parseSettings(text: string): ParsedSettings {
  * voice of the place it was written — the file's warning or the option's, never both, and
  * never a throw. The read is shared, so the two places judge a value the same way.
  */
-export function idleTimeoutSetting(raw: Schema.Json | undefined): number | false | undefined {
+function idleTimeoutSetting(raw: Schema.Json | undefined): number | false | undefined {
   if (raw === false) return false
   const minutes = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.Finite)(raw))
   return minutes !== undefined && minutes >= 0 ? minutes : undefined
