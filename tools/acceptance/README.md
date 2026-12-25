@@ -59,3 +59,26 @@ Budget one delegation prompt plus the wake turns it provokes. Do not retry with 
 Traps already encoded here, do not undo them: the wake-prompt census snapshots each prompt at first observation
 (vibe-acp vacuums its journal segments, so a collect-time read sees only the last turn), and `/api/provider` is not a
 success signal — `session.execution.failed` with `provider.no-route` is.
+
+## Without an allowance: `canned-live.mjs`
+
+Real OpenCode and real `vibe-acp` against a local model server with canned replies. It needs no account, spends nothing
+and leaves `~/.vibe` alone, so run it before every release:
+
+```bash
+node tools/acceptance/canned-live.mjs --vibe-acp <path-to-vibe-acp> --opencode <path-to-opencode>
+```
+
+The model server records each request, and the checks read what Vibe sent to the model: a message undone in OpenCode has
+to be missing from it. The scenarios cover undo, compaction, fork, cancelling, the `env` setting, and one session used
+from two OpenCode processes.
+
+| Flag | Effect |
+|---|---|
+| `--only undo,two` | runs the named scenarios |
+| `--plugin-root <worktree>` | tests another checkout, which needs its `node_modules` |
+| `--keep` | keeps the run directory after a clean run; a failed run always keeps it |
+| `--out <dir>`, `--port <n>` | where runs go, and the first of the two server ports |
+
+It exits 1 when a check fails. The plugin copy answers Vibe's identity and account reads itself, so sign-in and the
+allowance check are not tested, and neither are real answers, tool calls or background results.

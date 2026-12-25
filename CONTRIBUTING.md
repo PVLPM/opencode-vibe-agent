@@ -94,6 +94,9 @@ The rig copies the plugin, isolates its own `HOME`, XDG directories and temp dir
 lists the flags; [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md#live-runs-in-a-real-opencode) covers a manual session,
 reading the plugin log, checking which models ran, and the fork, revert and compaction paths.
 
+Before a release, run `tools/acceptance/canned-live.mjs`. It drives the same two programs against a local model server with
+canned replies, so it needs no account and no allowance.
+
 ## Privacy
 
 The plugin's storage keeps the Vibe session id, delivered counts and a lineage hash over rendered message keys - never
