@@ -23,6 +23,9 @@ All notable changes to this project are documented here. The format follows
   the block claimed to replace one.
 - **A cancelled turn no longer says the history was re-sent (#89).** The restart notice appears only when the prompt
   is sent to Vibe.
+- **A background result carried by a cancelled turn is recorded as delivered (#91).** When Vibe's replay proved the
+  prompt had arrived, its notification stayed pending, so it could be offered again and kept the session's `vibe-acp`
+  process from being retired.
 
 ## [0.5.2] — 2026-12-25
 

@@ -20,6 +20,7 @@ import { running } from "../src/runtime/process.ts"
 import { register, retire } from "../src/runtime/router.ts"
 import { workspaceTrust } from "../src/acp/client.ts"
 import {
+  HELD_SECOND_TURN,
   MemoryStorage,
   alive,
   asking,
@@ -691,11 +692,10 @@ describe("a command prompt", () => {
     const h = harness(
       {
         // One scripted turn per prompt that reaches the model; a command takes none.
-        turns: [[{ text: "a" }], [{ text: "working" }, { afterMs: 60_000 }], [{ text: "b" }]],
+        ...HELD_SECOND_TURN,
         // Only the third prompt holds its echo, so the test owns the window in which the
         // runtime has journalled the message and nothing has confirmed it.
         echoGate: [null, null, "abort-now"],
-        onCancel: "hang",
       },
       { cancelSettleMs: 100, storage },
     )

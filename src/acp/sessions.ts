@@ -3617,10 +3617,13 @@ export class Sessions {
     }
     // The replay proved the marker's messages arrived, so the notification ids
     // that request carried are committed with them.
+    // A marker read from a row lists them beside the committed ones; one this process built
+    // carries them inside `inflight` alone.
     const committed = entry.wakes
-    if (unverified.wakes !== undefined && unverified.wakes.length > 0) {
-      entry.wakes = unverified.wakes
-      for (const id of unverified.wakes) this.pendingWakes.get(entry.sessionID)?.delete(id)
+    const delivered = unverified.wakes ?? inflight.wakes
+    if (delivered !== undefined && delivered.length > 0) {
+      entry.wakes = [...new Set([...(committed ?? []), ...delivered])]
+      for (const id of delivered) this.pendingWakes.get(entry.sessionID)?.delete(id)
     }
     const stored = await this.persist(entry, inflight, unverified.messages + adds)
     if (stored !== undefined) {

@@ -551,6 +551,12 @@ export function finish(list: readonly LanguageModelV3StreamPart[]) {
   return parts(list, "finish")[0]
 }
 
+/** A script whose second turn stays open until it is cancelled, with one more turn after it. */
+export const HELD_SECOND_TURN = {
+  turns: [[{ text: "a" }], [{ text: "working" }, { afterMs: 60_000 }], [{ text: "b" }]],
+  onCancel: "hang" as const,
+}
+
 /** Waits for a condition the fake's file log can prove, or fails the test. */
 export async function waitFor<T>(probe: () => T | undefined, timeoutMs = 10_000): Promise<T> {
   const start = Date.now()
