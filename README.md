@@ -356,12 +356,12 @@ activation.
 | `idleTimeout` | number of minutes, or `false` | How long a session may have nothing to do before its child is ended, as the option of the same name. Five when absent; `0` or `false` never retires. |
 | `thinking` | a reasoning level name, or `null` | The level OpenCode's `Default` variant selects for every model. Absent is the model's own strongest advertised level, which is what happened before this setting existed. `null` publishes no level at all, so Vibe keeps the level its own configuration holds. A level the model does not advertise is reported once and its strongest level is used instead; a variant you select explicitly still wins. **Read from this file only.** |
 | `thinkingByModel` | object of model ids to a level name, or `null` | Per-model overrides of `thinking`, keyed by the model id Vibe publishes. A model id this Vibe does not list is reported once and ignored. **Read from this file only.** |
-| `env` | object of names to string values | Extra environment variables layered **over** the child's environment at spawn, config wins. For levers that must survive a sanitized launcher: an Electron app or a long-lived background service may not carry the user's own environment to the child, and the config is the child's source of truth. A value that is not a string is one warning and that key is ignored. |
+| `env` | object of variable names to string values | Environment variables set on `vibe-acp`, over the ones OpenCode was started with. Use it when OpenCode did not inherit a variable Vibe needs, such as `VIBE_TOKEN_STORE`: a desktop app or a background service may not carry your shell's environment. If any entry does not fit, the whole object is ignored with a warning. In `"opencode"` mode the variables that switch off Vibe's own tools still win, and `MISTRAL_API_KEY` is never passed on. It does not affect how the plugin finds `vibe-acp`; use `binary` for that. **Read from this file only.** |
 
-Two rules decide where a setting may come from. `containment`, `allowPayg`, `thinking` and `thinkingByModel` are read
-from this file **only**, because a cloned project's `opencode.json` can carry plugin options and neither a relaxed
-containment, nor a spending switch, nor the level an answer is produced at may be set by a repository; the same key in
-the plugin options is ignored with a warning that names this file. Everything else works from either place, and **the
+Two rules decide where a setting may come from. `containment`, `allowPayg`, `thinking`, `thinkingByModel` and `env` are
+read from this file **only**, because a cloned project's `opencode.json` can carry plugin options and neither a relaxed
+containment, nor a spending switch, nor the level an answer is produced at, nor Vibe's environment may be set by a
+repository; the same key in the plugin options is ignored with a warning that names this file. Everything else works from either place, and **the
 file wins** over the same option in `opencode.json`.
 
 The file is validated strictly and never fails a start. A key the plugin does not know, and a value that does not fit its

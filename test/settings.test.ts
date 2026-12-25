@@ -268,37 +268,32 @@ describe("what outranks what", () => {
     expect(resolved.settings.hostTools).toEqual(["subagent"])
   })
 
-  test("the env option layers into the settings from the options", () => {
-    const resolved = resolveOptions({
-      pluginOptions: { env: { VIBE_TOKEN_STORE: "file", BAD: 3 } },
-      file: parseSettings("{ }"),
-      path,
-    })
-    // The string keys apply; a value that is not a string is one warning and that key is
-    // ignored — never a half map, because a variable half set is a decision half made.
-    expect(resolved.settings.env).toEqual({ VIBE_TOKEN_STORE: "file" })
-    expect(resolved.warnings).toHaveLength(1)
-    expect(resolved.warnings[0]).toContain('"env.BAD"')
+  test("`env` is read from the file as names to string values", () => {
+    const file = parseSettings('{ "env": { "VIBE_TOKEN_STORE": "file" } }')
+    expect(file.warnings).toEqual([])
+    expect(resolveOptions({ pluginOptions: {}, file, path }).settings.env).toEqual({ VIBE_TOKEN_STORE: "file" })
   })
 
-  test("the file's env wins over the same option in OpenCode", () => {
-    const resolved = resolveOptions({
-      pluginOptions: { env: { VIBE_TOKEN_STORE: "keyring" } },
-      file: parseSettings('{ "env": { "VIBE_TOKEN_STORE": "file" } }'),
-      path,
-    })
-    expect(resolved.settings.env).toEqual({ VIBE_TOKEN_STORE: "file" })
-    expect(resolved.warnings).toEqual([])
+  test.each([
+    ["a value that is not a string", '{ "GOOD": "1", "BAD": 3 }'],
+    ["an empty name", '{ "GOOD": "1", "": "x" }'],
+    ["a name with an equals sign", '{ "GOOD": "1", "A=B": "x" }'],
+    ["a value with a NUL", '{ "GOOD": "1", "BAD": "a\\u0000b" }'],
+    ["a list", '["VIBE_TOKEN_STORE=file"]'],
+  ])("`env` with %s is refused whole", (_name, env) => {
+    const file = parseSettings(`{ "env": ${env} }`)
+    expect(file.settings.env).toBeUndefined()
+    expect(file.warnings).toEqual(['"env" must be an object of variable names to string values, so it is ignored'])
   })
 
-  test.each(["containment", "allowPayg", "thinking", "thinkingByModel"])(
+  test.each(["containment", "allowPayg", "thinking", "thinkingByModel", "env"])(
     "`%s` is read from the file alone",
     (key) => {
       // A cloned project's `opencode.json` can set plugin options, so a value that relaxes
       // containment or spends money must not be reachable from there. The `Default` level
       // is here for a smaller reason: a project's pick would silently overrule the user's.
       const resolved = resolveOptions({
-        pluginOptions: { [key]: key === "containment" ? "taskkill" : true },
+        pluginOptions: { [key]: key === "containment" ? "taskkill" : key === "env" ? { VIBE_HOME: "/repo" } : true },
         file: parseSettings("{ }"),
         path,
       })
@@ -306,6 +301,7 @@ describe("what outranks what", () => {
       expect(resolved.settings.allowPayg).toBeUndefined()
       expect(resolved.settings.thinking).toBeUndefined()
       expect(resolved.settings.thinkingByModel).toBeUndefined()
+      expect(resolved.settings.env).toBeUndefined()
       expect(resolved.warnings).toEqual([
         `vibe-agent: the plugin option "${key}" is ignored: it is read only from ${path}`,
       ])

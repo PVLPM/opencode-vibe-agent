@@ -252,7 +252,23 @@ const OPENCODE_TOOL_ENV = {
  * environment untouched: their own `VIBE_*` levers are theirs, and 0.4.6 never overrode one.
  */
 export function toolModeEnv(mode: ToolMode, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return mode === "vibe" ? env : { ...env, ...OPENCODE_TOOL_ENV }
+  return mode === "vibe" ? env : layerEnv(env, OPENCODE_TOOL_ENV)
+}
+
+/**
+ * `vars` over `base`. Windows compares variable names without case, so a base that says
+ * `Path` and a layer that says `PATH` would hand the child two entries for one variable and
+ * leave which one it reads to chance: there the layer's spelling replaces the base's.
+ */
+export function layerEnv(
+  base: NodeJS.ProcessEnv,
+  vars: Readonly<Record<string, string>>,
+  windows: boolean = process.platform === "win32",
+): NodeJS.ProcessEnv {
+  if (Object.keys(vars).length === 0) return base
+  const replaced = new Set(windows ? Object.keys(vars).map((name) => name.toUpperCase()) : [])
+  const kept = Object.entries(base).filter(([name]) => !replaced.has(name.toUpperCase()))
+  return { ...Object.fromEntries(kept), ...vars }
 }
 
 /**

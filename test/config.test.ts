@@ -20,6 +20,7 @@ import {
   isContainment,
   isPrestart,
   isToolMode,
+  layerEnv,
   toolModeEnv,
   toolSteer,
 } from "../src/config.ts"
@@ -167,6 +168,17 @@ describe("the toolMode option", () => {
   test("`vibe` mode leaves the user's own environment alone, VIBE_* variables included", () => {
     const env = { PATH: "/bin", VIBE_ENABLED_TOOLS: '["mine"]' }
     expect(toolModeEnv("vibe", env)).toBe(env)
+  })
+
+  test("configured variables win over the launcher's, and `opencode` mode's levers win over both", () => {
+    const configured = layerEnv({ VIBE_HOME: "/old", KEEP: "1" }, { VIBE_HOME: "/new", VIBE_ENABLED_TOOLS: '["bash"]' })
+    expect(configured).toEqual({ KEEP: "1", VIBE_HOME: "/new", VIBE_ENABLED_TOOLS: '["bash"]' })
+    expect(toolModeEnv("opencode", configured).VIBE_ENABLED_TOOLS).toBe('["opencode_host_*"]')
+  })
+
+  test("one variable spelled two ways is one entry on Windows and two elsewhere", () => {
+    expect(layerEnv({ Path: "old" }, { PATH: "new" }, true)).toEqual({ PATH: "new" })
+    expect(layerEnv({ Path: "old" }, { PATH: "new" }, false)).toEqual({ Path: "old", PATH: "new" })
   })
 
   test("the refusal names the cause, and the mode that needs no bridge", () => {

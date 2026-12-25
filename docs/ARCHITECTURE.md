@@ -955,12 +955,12 @@ not an absent one). A file that is not there is the defaults and says nothing; e
 case. A file that is there and cannot be read is one warning that says so — "could not be read", never "partly
 ignored", because not one entry was judged — since a permission problem must not read as "no settings".
 
-Two settings are read from this file alone: `containment` (§3.5), which relaxes how a Windows child is owned, and
+Some settings are read from this file alone: `containment` (§3.5), which relaxes how a Windows child is owned, and
 `allowPayg` (§5), the billing switch. A cloned project's `opencode.json` can carry plugin options, so a value that gives
 up kill-on-close, or one that spends money, must not be reachable from a repository. `thinking` and `thinkingByModel`
 (§3.2) are here for a smaller reason: the level a project picked would silently overrule the user's own in every session
-opened inside it, and the level is a preference about how an answer is produced rather than about the project. All four
-earn the same refusal from the plugin options, with one warning naming the file to use. Every other option still works
+opened inside it, and the level is a preference about how an answer is produced rather than about the project. `env` is
+here because a variable can point Vibe at another home, configuration or endpoint. All five earn the same refusal from the plugin options, with one warning naming the file to use. Every other option still works
 from either place, and the file wins — it is also what the TUI entrypoint reads, which is what keeps the two parts
 judging one runtime (§3.10).
 
@@ -968,6 +968,12 @@ judging one runtime (§3.10).
 `0` or `false` for never, and five when it is written nowhere. It is a memory setting, not one that gives up containment
 or spends money, so a project that sets it in its own `opencode.json` is choosing how long its sessions keep a process,
 and nothing else.
+
+`env` sets variables on every `vibe-acp` this activation starts, over the environment the host was started with: a
+desktop app or a long-lived background service may not carry the one the user's shell has. The order is the host's
+environment, then `env`, then the variables `"opencode"` mode sets (§4.6), so `env` cannot give Vibe its own tools back
+in that mode, and `MISTRAL_API_KEY` is dropped after all three (§3.1). On Windows a configured name replaces the host's
+whatever its case. Finding `vibe-acp` itself (§3.1) reads the host's environment and not `env`.
 
 `toolMode` is in that second group as well, and it is settled before `hostTools` is judged: it decides which set of
 tools every session of the instance runs (§4.6), so whether a name Vibe already has can be bridged depends on it. A
@@ -981,7 +987,7 @@ too in `"vibe"` mode, as a warning and an ignored key rather than a throw), `too
 minutes or `false`, where `0` and `false` are the off
 switch (§3.1), `thinking` a non-empty level name or `null`, and `thinkingByModel` an object of model ids to a level name
 or `null` (§3.2), refused whole when any entry in it does not fit so that a map half applied never sets a level nobody
-asked for. A key this build does not know, or a value that does not fit its key, is *ignored* and reported in one
+asked for. `env` is an object of variable names to strings and is refused whole for the same reason. A key this build does not know, or a value that does not fit its key, is *ignored* and reported in one
 warning that names the file and lists every entry it left out; the rest of the file still applies, and nothing throws.
 The same value in the plugin options is decoded the same way and earns the same kind of warning when it does not fit.
 
