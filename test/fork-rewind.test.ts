@@ -426,6 +426,26 @@ function holdSecondSpawn() {
 }
 
 /**
+ * Two delivered turns and a staged undo to `m2` whose replay is about to fail, with the
+ * replacement child held so a case can stage or commit another undo while it runs.
+ */
+async function failingDrain(turns: ReadonlyArray<string>) {
+  const barrier = holdSecondSpawn()
+  const h = harness(
+    {
+      loadLeak: true,
+      turns: turns.map((letter) => [{ text: letter }]),
+      load: { error: "the journal read failed", errorOnce: true },
+    },
+    { forms: barrier.forms },
+  )
+  await say(h, "session-1", "one")
+  await say(h, "session-1", "one", "two")
+  h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+  return { h, barrier }
+}
+
+/**
  * A staged revert whose `_rewind/to` fails, with the turn aborted while the rewind
  * work is held: the restart the failed rewind owes runs under the fence before the
  * turn settles. Callers assert what that restart left behind and what follows.
@@ -813,18 +833,7 @@ describe("native branch", () => {
   }, 30_000)
 
   test("a failed earlier undo stops a newer commit arriving during it and seeds the visible history", async () => {
-    const barrier = holdSecondSpawn()
-    const h = harness(
-      {
-        loadLeak: true,
-        turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]],
-        load: { error: "the journal read failed", errorOnce: true },
-      },
-      { forms: barrier.forms },
-    )
-    await say(h, "session-1", "one")
-    await say(h, "session-1", "one", "two")
-    h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+    const { h, barrier } = await failingDrain(["a", "b", "c"])
     h.sessions.observeContext("session-1", ctx("one", { id: "m2b", text: "two edited" }))
     const next = h.settle({
       prompt: journal("one", { id: "m2b", text: "two edited" }),
@@ -844,6 +853,68 @@ describe("native branch", () => {
     expect(h.events.filter((entry) => entry.event === "session.rewind.failed")).toHaveLength(1)
     const seeded = seededWith(h, settled.parts, "one", "two edited")
     expect(seeded).not.toContain("<user>\ntwo\n</user>")
+    await h.dispose()
+  }, 30_000)
+
+  test("an undo staged while a failing drain runs waits for its own commit and seeds", async () => {
+    const { h, barrier } = await failingDrain(["a", "b", "c", "d"])
+    const edited = { id: "m2b", text: "two edited" }
+    h.sessions.observeContext("session-1", ctx("one", edited))
+    const next = h.settle({ prompt: journal("one", edited), sessionID: "session-1" })
+    await waitFor(() => (barrier.holds() ? true : undefined))
+    // The user stages an undo of the replacement while the first rewind is still running.
+    h.sessions.revertStaged({ sessionID: "session-1", to: "m2b" })
+    barrier.release()
+    const first = await next
+
+    expect(first.error).toBeUndefined()
+    seededWith(h, first.parts, "one", "two edited")
+    // The second undo was not consumed by the failed drain: its commit still counts.
+    await h.sessions.reverted({ sessionID: "session-1", to: "m2b" })
+    const again = await h.settle({ prompt: journal("one", edited), sessionID: "session-1" })
+
+    expect(again.error).toBeUndefined()
+    expect(text(again.parts)).toContain("was restarted")
+    expect(text(again.parts)).toContain("d")
+    expect(received(h, "session/new")).toHaveLength(3)
+    const seeded = h.prompts().at(-1)!
+    expect(seeded).toContain("<opencode-transcript>")
+    expect(seeded).toContain("<user>\none\n</user>")
+    expect(seeded).toContain("<user>\ntwo edited\n</user>")
+    await h.dispose()
+  }, 30_000)
+
+  test("an undo staged while a committed rewind runs waits for its own commit or clear", async () => {
+    const storage = new MemoryStorage()
+    const h = harness(
+      { loadLeak: true, turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }], [{ text: "d" }]] },
+      { storage },
+    )
+    await say(h, "session-1", "one")
+    await say(h, "session-1", "one", "two")
+    const edited = { id: "m2b", text: "two edited" }
+    h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+    h.sessions.observeContext("session-1", ctx("one", edited))
+    const release = holdWrites(storage)
+    const next = h.settle({ prompt: journal("one", edited), sessionID: "session-1" })
+    await waitFor(() => received(h, "_rewind/to")[0])
+    // The user stages an earlier undo while the first rewind is still running.
+    h.sessions.revertStaged({ sessionID: "session-1", to: "m1" })
+    release()
+    const settled = await next
+    h.sessions.revertCleared("session-1")
+
+    expect(settled.error).toBeUndefined()
+    expect(text(settled.parts)).toBe("c")
+    expect(rewinds(h)).toEqual(["u2"])
+    noFreshSession(h)
+    expect(h.prompts().at(-1)).toBe("<user>\ntwo edited\n</user>")
+
+    // The cleared undo never cuts a later prompt either.
+    const parts = await send(h, "session-1", "one", edited, "three")
+    expect(text(parts)).toBe("d")
+    expect(rewinds(h)).toEqual(["u2"])
+    noFreshSession(h)
     await h.dispose()
   }, 30_000)
 
