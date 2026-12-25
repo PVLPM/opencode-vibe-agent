@@ -66,8 +66,24 @@ jobs:
           bun-version: ${{ env.BUN_VERSION }}
 
       - name: Install dependencies
+        id: install
         if: steps.scope.outputs.docs_only != 'true'
         run: bun install --frozen-lockfile
+
+      # The source checks do not depend on the platform, so they run once, on Ubuntu, before
+      # typecheck and tests. Each runs after a successful install and even when an earlier one
+      # failed, so all three report; the job still fails if any of them did.
+      - name: Lint
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' && steps.install.outcome == 'success' && steps.scope.outputs.docs_only != 'true' }}
+        run: bun run lint
+
+      - name: Check duplicate code
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' && steps.install.outcome == 'success' && steps.scope.outputs.docs_only != 'true' }}
+        run: bun run dup
+
+      - name: Check unused code and dependencies
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' && steps.install.outcome == 'success' && steps.scope.outputs.docs_only != 'true' }}
+        run: bun run knip
 
       - name: Type check and test
         if: steps.scope.outputs.docs_only != 'true'
