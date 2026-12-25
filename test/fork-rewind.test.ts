@@ -423,6 +423,67 @@ async function abortedFailedRewind(storage = new MemoryStorage()) {
   return h
 }
 
+/**
+ * A queued replacement prompt behind a cancelling turn, with a committed revert to `m3`
+ * arriving before that prompt plans and `stagedTo` staged as the newer revert. The turn is
+ * still settling when the revert events and the prompt arrive.
+ */
+async function queuedReplacementBehindCancel(edited: string, stagedTo: string) {
+  const h = harness(
+    {
+      loadLeak: true,
+      turns: [
+        [{ text: "a" }],
+        [{ text: "b" }],
+        [{ text: "c" }, { afterMs: 60_000 }],
+        [{ text: "d" }, { afterMs: 400 }],
+        [{ text: "e" }],
+      ],
+    },
+    { cancelSettleMs: 200 },
+  )
+  await say(h, "session-1", "one")
+  await say(h, "session-1", "one", "two")
+  h.sessions.observeContext("session-1", ctx("one", "two", "three"))
+  const abort = new AbortController()
+  const live = h.driveLive({ prompt: journal("one", "two", "three"), signal: abort.signal })
+  await waitFor(() => (text(live.parts) === "c" ? true : undefined))
+
+  const next = h.settle({ prompt: journal("one", edited), sessionID: "session-1" })
+  h.sessions.revertStaged({ sessionID: "session-1", to: "m3" })
+  const committed = h.sessions.reverted({ sessionID: "session-1", to: "m3" })
+  h.sessions.revertStaged({ sessionID: "session-1", to: stagedTo })
+  abort.abort()
+  return { h, live, next, committed }
+}
+
+/**
+ * The staged revert to `m2` must win: the queued prompt delivers, and the later `m2`
+ * commit neither refuses it nor cuts away the answer that followed.
+ */
+async function stagedAfterOlderCommitWins(edited: string): Promise<void> {
+  const { h, live, next, committed } = await queuedReplacementBehindCancel(edited, "m2")
+
+  // The queued turn has started once its rewind reaches Vibe; the newer commit then lands
+  // after the staged revert was already there for that turn.
+  await waitFor(() => received(h, "_rewind/to")[0])
+  const late = h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+  const settled = await next
+  await Promise.all([live.done, committed, late])
+
+  expect(settled.error).toBeUndefined()
+  expect(text(settled.parts)).toBe("d")
+  // The following turn continues the same Vibe session: only the staged rewind to m2 ran
+  // and the replacement's answer is still the history it extends.
+  const later = await h.settle({ prompt: journal("one", edited, "after"), sessionID: "session-1" })
+  expect(later.error).toBeUndefined()
+  expect(text(later.parts)).toBe("e")
+  expect(h.prompts().at(-1)).toBe("<user>\nafter\n</user>")
+  expect(rewinds(h)).toEqual(["u2"])
+  noFreshSession(h)
+  await h.dispose()
+}
+
 describe("native branch", () => {
   test("fork through a boundary starts from Vibe's own forked session", async () => {
     const h = scripted(3)
@@ -669,6 +730,32 @@ describe("native branch", () => {
     expect(h.prompts().at(-1)).toContain("<user>\ntwo\n</user>")
     await h.dispose()
   })
+
+  test("a staged revert waiting behind an older commit wins when a queued prompt sends the same text", async () => {
+    await stagedAfterOlderCommitWins("two")
+  }, 30_000)
+
+  test("a staged revert waiting behind an older commit wins when a queued prompt sends edited text", async () => {
+    await stagedAfterOlderCommitWins("two edited")
+  }, 30_000)
+
+  test("a staged revert the journal cannot name seeds instead of applying the older committed target", async () => {
+    const { h, live, next, committed } = await queuedReplacementBehindCancel("two edited", "m9")
+    const settled = await next
+    await Promise.all([live.done, committed])
+
+    expect(settled.error).toBeUndefined()
+    expect(text(settled.parts)).toContain("was restarted")
+    // The staged boundary names no journal entry, so its mark forces the seed and the
+    // older committed target is dropped rather than rewound in its place.
+    expect(rewinds(h)).toEqual([])
+    expect(received(h, "session/new")).toHaveLength(2)
+    const seeded = h.prompts().at(-1)!
+    expect(seeded).toContain("<opencode-transcript>")
+    expect(seeded).toContain("<user>\none\n</user>")
+    expect(seeded).toContain("<user>\ntwo edited\n</user>")
+    await h.dispose()
+  }, 30_000)
 
   test("the commit of a staged revert arriving after a prompt applied it changes nothing", async () => {
     const h = scripted(4)

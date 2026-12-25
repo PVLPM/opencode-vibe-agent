@@ -247,7 +247,11 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   delivers no user message is refused rather than sent as a block alone; both leave the re-send to the next prompt that
   can carry it. What is kept is the hash of the block and the count of compactions it was sent at — memory only, so a
   plugin restart sends one block and claims nothing about replacing what it cannot prove the session holds, and a turn
-  Vibe refuses, fences or leaves unproven commits neither, so the retry sends the block again.
+  Vibe refuses, fences or leaves unproven commits neither, so the retry sends the block again. A successful native undo
+  forgets the tracked hash, compaction count and note-only flag, because the entry the rewind removed may have carried
+  the block: the next prompt that can carry it sends it once, and acceptance records it again. A lineage restart forgets
+  them too, because the new Vibe session holds none of what the old one received, and a seed that carries a block
+  records it on acceptance as any other prompt does.
 - Attached images are prompt content, not filenames. `initialize` records
   `agentCapabilities.promptCapabilities.image`; the model advertises `input: ["text", "image"]` only when it is true, and
   a prompt carries the image blocks of exactly the messages it delivers, beside their rendered text. The text render
@@ -401,9 +405,12 @@ the session has a turn running or queued, including one still settling its cance
 rewind runs on the settled session and the next prompt continues the retained Vibe session. Queuing it does not hold up
 branch events that follow. A prompt already queued ahead of the rewind applies it before planning. The latest committed
 revert wins: it replaces one not yet applied, and runs after one already running. A turn with a parked bridged call
-(§4.6) keeps the fallback seed instead. A prompt that arrives with a revert still staged applies it itself, and the
-commit that follows for that same staged revert is recognised and does nothing; a revert staged after it is a new one,
-even at the same boundary.
+(§4.6) keeps the fallback seed instead. A prompt that arrives with a revert still staged applies it itself — it is
+newer than a committed target still waiting for that turn, which the prompt drops — and the commit that follows for
+that same staged revert is recognised and does nothing; a revert staged after it is a new one, even at the same
+boundary. A staged boundary Vibe's journal cannot name leaves the prompt's mark set, so it seeds instead of falling
+back to the older target. A successful rewind forgets the tracked system block, because the entry it removed may
+have carried it (§3.2).
 
 Per Vibe entry the row keeps `{ id, covers }`: the id a `session/load` replay named that entry by, and how many
 OpenCode user messages it carries. The count is the part a replay cannot tell back — a seed or a catch-up packs

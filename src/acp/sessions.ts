@@ -2287,6 +2287,17 @@ export class Sessions {
   }
 
   /**
+   * Forgets the block this Vibe session was tracked as holding, so the next prompt carries it
+   * again: a native rewind may remove the entry that held it, and a restart starts a session
+   * that never received it (§3.2).
+   */
+  private forgetSystem(entry: Entry): void {
+    entry.system = undefined
+    entry.systemSentAt = undefined
+    entry.systemNoteOnly = undefined
+  }
+
+  /**
    * How many parks are retained. A park leaves the registry when its
    * continuation resolves it or when it is abandoned, so this is the number of
    * injected parks — never a growing pile of retired ones.
@@ -2693,6 +2704,9 @@ export class Sessions {
       const messageId = ids[at]
       if (messageId === undefined) return
       await reopened.rewindTo(entry.vibeSessionId, messageId, false)
+      // The rewind may have removed the entry that carried the block, so the next prompt
+      // sends it again; this happens before the bookkeeping below can fail or return.
+      this.forgetSystem(entry)
       // The entries before the removed one stay: they are the OpenCode messages before the
       // entry that contains `to`. A packed entry — the notice a host stores in front of each
       // user message, a catch-up carrying several turns — goes as a whole, so its messages
@@ -2986,9 +3000,11 @@ export class Sessions {
     // it would deadlock. A rewind already running finished before this turn started.
     // A staged revert whose commit event has not run yet is applied here too, with
     // the context snapshot from when it was staged; the desktop commits it in the
-    // same send that builds this request. This turn already holds the session queue,
-    // so it calls the rewind body directly instead of re-entering that queue.
-    let target = this.rewindTargets.get(sessionID)
+    // same send that builds this request. It is newer than any committed target still
+    // waiting for this turn, so it wins and the loop below drops the older one. This
+    // turn already holds the session queue, so it calls the rewind body directly
+    // instead of re-entering that queue.
+    let target = this.stagedReverts.has(sessionID) ? undefined : this.rewindTargets.get(sessionID)
     if (target === undefined) {
       target = this.stagedReverts.get(sessionID)
       if (target !== undefined) {
@@ -4698,6 +4714,7 @@ export class Sessions {
     entry.messages = undefined
     entry.covers = undefined
     entry.foreign = undefined
+    this.forgetSystem(entry)
     // A checkpoint is a fact about the session this restart ends: the seeded session carries
     // the host's text as a prompt instead, and is compacted for none of it (§3.4).
     entry.checkpoint = undefined
