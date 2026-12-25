@@ -732,9 +732,9 @@ interface Entry {
    */
   idle?: ReturnType<typeof setTimeout>
   /**
-   * Whether the last child this entry owned was ended for being idle, or to follow a row another
-   * process moved (§3.1). A `session/load` that fails afterwards is the plugin's own doing rather than the user's,
-   * so that turn recovers on a seeded session instead of refusing; every other end of a
+   * Whether the last child this entry owned was ended for being idle, or to follow a row
+   * another process moved (§3.1). A `session/load` that fails afterwards is the plugin's own
+   * doing rather than the user's, so that turn recovers on a seeded session instead of refusing; every other end of a
    * child clears it, and a load that fails after one of those keeps its refusal.
    */
   idleRetired?: true
@@ -1483,14 +1483,20 @@ export class Refused extends Error {
   }
 }
 
-/** A `session/load` refusal: Vibe's sanitised reason, and whether its journal can never replay (§3.1). */
+/**
+ * Why a reopen that failed is replaced by a seed (§3.1): this plugin ended the child, the journal
+ * can never replay, or another process has the session open.
+ */
+type ReopenCause = "idle" | "poison" | "held"
+
+/** A `session/load` refusal: Vibe's sanitised reason, and the cause when the refusal itself names one (§3.1). */
 class ReopenRefused extends Refused {
   readonly reason: string
-  readonly poisoned: boolean
-  constructor(message: string, reason: string, poisoned: boolean) {
+  readonly cause: ReopenCause | undefined
+  constructor(message: string, reason: string, cause?: ReopenCause) {
     super(message)
     this.reason = reason
-    this.poisoned = poisoned
+    this.cause = cause
   }
 }
 
@@ -3908,20 +3914,21 @@ export class Sessions {
       } catch (error) {
         // A saved session Vibe will not reopen — after this plugin ended its child for
         // being idle, or with the journal-poison rejection ("cannot be reconfigured after
-        // session creation") whose replay fails identically on every retry — never
-        // recovers by retrying. The turn restarts the lineage and sends the seed a first
+        // session creation") whose replay fails identically on every retry, or while
+        // another OpenCode process has it open, which lasts until that one goes idle —
+        // never recovers by retrying. The turn restarts the lineage and sends the seed a first
         // turn would have sent, the visible history and nothing else, and says what that
         // cost (§3.1, §2.4). A row whose in-flight marker is still unproven keeps its
         // refusal, because a seeded copy would run messages the reopened session may
         // already hold.
         const reopening = entry.vibeSessionId
         const reopen = error instanceof ReopenRefused ? error : undefined
-        const poison = reopen?.poisoned === true
-        const ours = reopening !== undefined && entry.unverified === undefined && (entry.idleRetired === true || poison)
-        if (!ours || live.fenced.value) throw error
+        const cause = reopen?.cause ?? (entry.idleRetired === true ? "idle" : undefined)
+        if (reopening === undefined || entry.unverified !== undefined || cause === undefined) throw error
+        if (live.fenced.value) throw error
         const reason = reopen?.reason ?? sanitize(error, 300)
         this.note("session.reopen.failed", { sessionID: entry.sessionID, reason })
-        this.options.notify?.("warning", replacedNotice(reopening, reason, poison ? "poison" : "idle"))
+        this.options.notify?.("warning", replacedNotice(reopening, reason, cause))
         await this.restartForTurn(live, entry, "reopen")
         // The seed is the whole visible history, checkpoint included: it is Vibe's context
         // now, so nothing of the old lineage — nor its mirror — survives (§3.3, §3.4).
@@ -6958,8 +6965,8 @@ export class Sessions {
    * next turn `session/load`s it. `immediate` skips the stdin grace and kills the
    * tree now. Single-flight: every caller for the same child joins one teardown,
    * and the next spawn awaits it before it starts. `idle` records that this end was
-   * the idle clock's, or one that follows another process's row, which is what lets the load that follows recover with a seed
-   * instead of refusing (§3.1).
+   * the idle clock's, or one that follows another process's row, which is what lets the load
+   * that follows recover with a seed instead of refusing (§3.1).
    */
   private retire(entry: Entry, mode: Mode, idle = false): Promise<void> {
     // Whatever ends the child, no clock outlives it: a timer left behind would fire on a
@@ -7218,6 +7225,11 @@ function after(ms: number): Promise<void> {
   })
 }
 
+/** Vibe's `SessionOpenElsewhereError` (vibe/acp/exceptions.py:61,118-126). */
+const SESSION_OPEN_ELSEWHERE = -31011
+/** The messages runtimes have named another owner with, for one that sends no code of its own. */
+const HELD_ELSEWHERE = /SessionBusy|session is leased|session is already open|session is open in another/i
+
 /** A `session/load` failure, named as what the user has to do about it (§3.1). */
 function loadFailure(sessionId: string, error: unknown): ReopenRefused {
   const text = sanitize(error, 400)
@@ -7228,30 +7240,36 @@ function loadFailure(sessionId: string, error: unknown): ReopenRefused {
   // rejection can sit behind a long prefix, and that prefix can match `/locked/` ("blocked").
   const raw = rawFailureMessage(error)
   if (raw !== undefined && raw.includes("cannot be reconfigured after session creation")) {
-    return new ReopenRefused(message, text, true)
+    return new ReopenRefused(message, text, "poison")
   }
-  if (/busy|lease|in use|locked|already open/i.test(text)) {
+  // Read from the code and Vibe's own message only: `text` also carries the child's stderr, and
+  // a word there such as "locked" must not replace a session nobody else holds.
+  const code = (error as { code?: unknown } | undefined)?.code
+  if (code === SESSION_OPEN_ELSEWHERE || (raw !== undefined && HELD_ELSEWHERE.test(raw))) {
     return new ReopenRefused(
       `vibe-agent: the Vibe session ${sessionId} is owned by another live process (${text}). Close the other ` +
         "Vibe client using this account and session, then retry; a session has one owner at a time.",
       text,
-      false,
+      "held",
     )
   }
-  return new ReopenRefused(message, text, false)
+  return new ReopenRefused(message, text)
 }
 
 /**
  * What a reopen that failed costs, said where the user reads it (§3.1, §3.11). The turn
  * itself recovers, so this is a warning and not an error: what starts over is Vibe's own
  * state, never the conversation, which OpenCode still holds. `cause` names what failed:
- * a child this plugin ended itself, or a journal Vibe can no longer replay.
+ * a child this plugin ended itself, a journal Vibe can no longer replay, or another process's hold.
  */
-function replacedNotice(sessionId: string, reason: string, cause: "idle" | "poison"): string {
-  const why =
-    cause === "poison"
-      ? "because its saved journal can no longer be replayed"
-      : "after the plugin closed its child"
+const REOPEN_FAILED_WHY: Readonly<Record<ReopenCause, string>> = {
+  idle: "after the plugin closed its child",
+  poison: "because its saved journal can no longer be replayed",
+  held: "because another process has it open",
+}
+
+function replacedNotice(sessionId: string, reason: string, cause: ReopenCause): string {
+  const why = REOPEN_FAILED_WHY[cause]
   return (
     `The Vibe session ${sessionId} could not be reopened ${why} (${reason}), ` +
     "so this conversation continues in a new Vibe session seeded with the history OpenCode still shows. The " +

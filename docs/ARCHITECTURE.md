@@ -170,7 +170,9 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   row written before the count was kept cannot be settled at all. Nothing is resent and no marker is cleared without
   that evidence, and a recovery that cannot be recorded refuses the request instead of running on a count storage never
   took. After a plugin restart the same Vibe session is reopened with `session/load`; replayed updates are suppressed
-  except for this check; a busy lease (another live owner) or a missing saved session is reported clearly.
+  except for this check, and a missing saved session is reported clearly. A session another process has open is replaced
+  by a new one seeded from the visible history, with a warning, unless the row carries a marker that is still unproven:
+  that turn is refused, because the seed could repeat a message the other process is running.
   The turn is refused before anything is sent when the marker itself cannot be written.
 - Two OpenCode processes can share one database (the desktop app and the background service), and plugin storage offers
   only get, set and remove, so a row cannot be swapped conditionally. A turn, a compaction, a fork and an undo read the
