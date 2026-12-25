@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Overlapping undos are applied in the order they happened, and an undo that cannot be applied falls back to a
+  fresh session.** A staged undo could replace an older committed one still waiting, and a second committed undo
+  replaced the first, so Vibe's journal was cut at a position computed from a different history and could keep
+  messages OpenCode no longer showed. Waiting undos are now applied oldest to newest, each with its own context
+  snapshot, and when one cannot be applied the later ones are left uncut and the next request reseeds the visible
+  history in a new Vibe session.
+
 ## [0.5.2] — 2026-12-25
 
 ### Fixed

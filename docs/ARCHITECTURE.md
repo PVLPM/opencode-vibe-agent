@@ -403,14 +403,15 @@ before it — the same prompt edge, because a cut cannot fall inside a turn. A t
 remove and the seed below runs; an id the hook never showed names nothing at all. A committed revert that arrives while
 the session has a turn running or queued, including one still settling its cancellation, is queued behind that turn: the
 rewind runs on the settled session and the next prompt continues the retained Vibe session. Queuing it does not hold up
-branch events that follow. A prompt already queued ahead of the rewind applies it before planning. The latest committed
-revert wins: it replaces one not yet applied, and runs after one already running. A turn with a parked bridged call
-(§4.6) keeps the fallback seed instead. A prompt that arrives with a revert still staged applies it itself — it is
-newer than a committed target still waiting for that turn, which the prompt drops — and the commit that follows for
-that same staged revert is recognised and does nothing; a revert staged after it is a new one, even at the same
-boundary. A staged boundary Vibe's journal cannot name leaves the prompt's mark set, so it seeds instead of falling
-back to the older target. A successful rewind forgets the tracked system block, because the entry it removed may
-have carried it (§3.2).
+branch events that follow. A prompt already queued ahead of the rewind applies it before planning. Waiting reverts are
+applied oldest to newest, each with the context snapshot it was staged with (or the one current when committed), a
+committed target before a newer staged one: a revert committed while one is running is queued behind it. A turn with a
+parked bridged call (§4.6) keeps the fallback seed instead. A prompt that arrives with a revert still staged applies it
+itself after any committed targets still waiting for that turn, and the commit that follows for that same staged revert
+is recognised and does nothing; a revert staged after it is a new one, even at the same boundary. A boundary Vibe's
+journal cannot name, or a rewind that returns early or fails, leaves the mark set and drops the waiting reverts, so the
+turn seeds the visible history instead of cutting a later one by a position the journal no longer shares. A successful
+rewind forgets the tracked system block, because the entry it removed may have carried it (§3.2).
 
 Per Vibe entry the row keeps `{ id, covers }`: the id a `session/load` replay named that entry by, and how many
 OpenCode user messages it carries. The count is the part a replay cannot tell back — a seed or a catch-up packs

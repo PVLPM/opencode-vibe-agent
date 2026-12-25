@@ -230,6 +230,12 @@ interface ContextSnapshot {
   readonly places: ReadonlyMap<string, ContextPlace>
 }
 
+/** One staged or committed revert still waiting to be applied, with its boundary snapshot. */
+interface RevertTarget {
+  readonly to: string
+  readonly context?: ContextSnapshot
+}
+
 export interface Launcher {
   readonly binary: string | undefined
   readonly args?: readonly string[]
@@ -1784,11 +1790,18 @@ export class Sessions {
    * OpenCode reverted this session and the next request must not be treated as
    * an extension of what Vibe already holds. The event is recorded here before
    * any journal read, so a prompt that arrives while the native attempt is
-   * running still sees it; the flag is cleared only when the rewrite succeeded.
-   * Each committed revert leaves its own mark, so work that started before a
-   * later one cannot clear it.
+   * running still sees it; the flag is cleared only when the rewrite or the
+   * seeded fallback succeeded. Each revert leaves its own mark, so work that
+   * started before a later one cannot clear it.
    */
   private readonly revertPending = new Map<string, symbol>()
+  /**
+   * Sessions whose revert was left to the fallback seed rather than a native cut:
+   * one queued behind a parked bridged call, or a rewind that could not be applied.
+   * No later undo may cut by position against the journal it left, and the next
+   * turn seeds the visible history; that seed settles this with the mark.
+   */
+  private readonly revertFallback = new Set<string>()
   /**
    * The revert the host staged but has not committed, with the context that was
    * visible when it staged. The desktop stages a rewind and commits it in the
@@ -1796,24 +1809,19 @@ export class Sessions {
    * context has replaced the old one, so the boundary and its context are kept
    * here until a prompt or the commit event consumes them.
    */
-  private readonly stagedReverts = new Map<
-    string,
-    { readonly to: string; readonly context?: ContextSnapshot }
-  >()
+  private readonly stagedReverts = new Map<string, RevertTarget>()
   /**
    * The boundary of the staged revert a prompt consumed, so that revert's own commit
    * is recognised when it arrives. A newly staged or cleared revert forgets it.
    */
   private readonly consumedReverts = new Map<string, string>()
   /**
-   * The latest committed revert nothing has applied yet, which a later one
-   * replaces. Whoever reaches the session queue first takes it: the work the
-   * revert queued, or a prompt queued ahead of that work, before it plans.
+   * Committed reverts nothing has applied yet, oldest first. A later one appends
+   * behind the earlier ones; whoever reaches the session queue first drains them
+   * in order — the work a revert queued, or a prompt queued ahead of that work,
+   * before it plans.
    */
-  private readonly rewindTargets = new Map<
-    string,
-    { readonly to: string; readonly context?: ContextSnapshot }
-  >()
+  private readonly rewindTargets = new Map<string, RevertTarget[]>()
   /** Sessions whose passed tools already carried no `subagent`, so it is said once. */
   private readonly noDelegation = new Set<string>()
   /** Host tools already reported as not advertisable, keyed `sessionID|name`. */
@@ -2455,6 +2463,7 @@ export class Sessions {
     this.pendingForks.delete(sessionID)
     this.forking.delete(sessionID)
     this.revertPending.delete(sessionID)
+    this.revertFallback.delete(sessionID)
     this.stagedReverts.delete(sessionID)
     this.consumedReverts.delete(sessionID)
     this.rewindTargets.delete(sessionID)
@@ -2630,36 +2639,53 @@ export class Sessions {
    * next prompt (§3.4).
    */
   async reverted(input: { readonly sessionID: string; readonly to: string }): Promise<void> {
+    const sessionID = input.sessionID
     // The commit of a staged revert a prompt already dealt with owes nothing: the
     // journal was cut, or the flag that prompt set is still there and seeds.
-    const consumed = this.consumedReverts.get(input.sessionID)
-    this.consumedReverts.delete(input.sessionID)
+    const consumed = this.consumedReverts.get(sessionID)
+    this.consumedReverts.delete(sessionID)
     if (consumed === input.to) return
     // Recorded before any await: a prompt that arrives while the journal is
     // being read must not be judged against the old delivered count.
-    this.revertPending.set(input.sessionID, Symbol())
+    this.revertPending.set(sessionID, Symbol())
     // The staged snapshot is the one that still holds the boundary after the
-    // host has replaced its context with the shorter, post-revert one.
-    const staged = this.stagedReverts.get(input.sessionID)
-    this.stagedReverts.delete(input.sessionID)
-    this.rewindTargets.delete(input.sessionID)
-    const entry = this.entries.get(input.sessionID)
-    if (entry === undefined) return
+    // host has replaced its context with the shorter, post-revert one; a direct
+    // commit keeps the context snapshot it finds when it arrives.
+    const staged = this.stagedReverts.get(sessionID)
+    this.stagedReverts.delete(sessionID)
+    const context = staged?.context ?? this.contexts.get(sessionID)
+    const entry = this.entries.get(sessionID)
+    if (entry === undefined) {
+      // Nothing is open yet, so there is no journal to cut: the next turn seeds.
+      this.revertFallback.add(sessionID)
+      this.rewindTargets.delete(sessionID)
+      return
+    }
     // A parked bridged call holds the session queue until OpenCode returns its result.
     // Waiting here could deadlock that call, so it keeps the fallback path (§4.6).
-    if (entry.live !== undefined && [...this.parks.values()].some((park) => park.sessionID === input.sessionID)) return
-    const context = staged?.context
-    this.rewindTargets.set(input.sessionID, { to: input.to, ...(context === undefined ? {} : { context }) })
+    if (entry.live !== undefined && [...this.parks.values()].some((park) => park.sessionID === sessionID)) {
+      this.revertFallback.add(sessionID)
+      this.rewindTargets.delete(sessionID)
+      return
+    }
+    // An earlier revert already owes the fallback seed: a later cut by position
+    // against the journal it left would land on the wrong entry.
+    if (this.revertFallback.has(sessionID)) {
+      this.rewindTargets.delete(sessionID)
+      return
+    }
+    const target: RevertTarget = { to: input.to, ...(context === undefined ? {} : { context }) }
+    const waiting = this.rewindTargets.get(sessionID)
+    if (waiting === undefined) this.rewindTargets.set(sessionID, [target])
+    else waiting.push(target)
     // Host events arrive one at a time for every session, so only an idle session's
     // rewind is awaited: behind a turn it would hold all of them until that turn ends.
-    const busy = this.queues.has(input.sessionID)
-    const work = this.serialised(input.sessionID, async () => {
-      const target = this.rewindTargets.get(input.sessionID)
-      if (target === undefined) return
-      this.rewindTargets.delete(input.sessionID)
-      await this.applyRevert(entry, target.to, target.context)
+    const busy = this.queues.has(sessionID)
+    const work = this.serialised(sessionID, async () => {
+      const drained = await this.drainRewinds(entry, false)
+      if (drained === "applied") this.settleRevert(sessionID, this.revertPending.get(sessionID))
     }).catch((error: unknown) => {
-      this.note("session.rewind.failed", { sessionID: input.sessionID, reason: sanitize(error, 300) })
+      this.note("session.rewind.failed", { sessionID, reason: sanitize(error, 300) })
     })
     if (!busy) await work
   }
@@ -2667,42 +2693,94 @@ export class Sessions {
   /**
    * Drops the revert flag once the history it guards has been dealt with: `mark` is
    * what the work saw when it started, and a revert committed since keeps it (§3.4).
+   * A successful fallback seed clears the fallback set with it.
    */
   private settleRevert(sessionID: string, mark: symbol | undefined): void {
-    if (this.revertPending.get(sessionID) === mark) this.revertPending.delete(sessionID)
+    if (mark === undefined || this.revertPending.get(sessionID) !== mark) return
+    this.revertPending.delete(sessionID)
+    this.revertFallback.delete(sessionID)
   }
 
   /**
-   * The one rewind body. The event path reaches it through `reverted` and its
-   * session queue; a prompt that finds a staged revert calls it directly,
-   * because that turn already holds the queue.
+   * Applies the committed reverts waiting for this session in arrival order, and
+   * when `staged` is set any staged revert that arrives while they run. Stops at
+   * the first target that cannot be applied and drops the rest: a later cut by
+   * position would land on the journal the missing one left. Answers whether
+   * every target found was applied, so the caller can settle the mark only then.
+   */
+  private async drainRewinds(entry: Entry, staged: boolean): Promise<"applied" | "none" | "failed"> {
+    const sessionID = entry.sessionID
+    if (this.revertFallback.has(sessionID)) {
+      this.rewindTargets.delete(sessionID)
+      if (staged) this.forgetStaged(sessionID)
+      return "failed"
+    }
+    let applied = false
+    while (true) {
+      const queue = this.rewindTargets.get(sessionID)
+      let target = queue?.shift()
+      if (queue !== undefined && queue.length === 0) this.rewindTargets.delete(sessionID)
+      if (target === undefined && staged) {
+        const next = this.stagedReverts.get(sessionID)
+        if (next !== undefined) {
+          this.stagedReverts.delete(sessionID)
+          this.consumedReverts.set(sessionID, next.to)
+          this.revertPending.set(sessionID, Symbol())
+          target = next
+        }
+      }
+      if (target === undefined) return applied ? "applied" : "none"
+      const ok = await this.applyRevert(entry, target.to, target.context)
+      if (!ok) {
+        this.revertFallback.add(sessionID)
+        this.rewindTargets.delete(sessionID)
+        if (staged) this.forgetStaged(sessionID)
+        return "failed"
+      }
+      applied = true
+    }
+  }
+
+  /** A staged revert a failed drain will not apply: its commit owes nothing after the seed. */
+  private forgetStaged(sessionID: string): void {
+    const pending = this.stagedReverts.get(sessionID)
+    if (pending === undefined) return
+    this.stagedReverts.delete(sessionID)
+    this.consumedReverts.set(sessionID, pending.to)
+  }
+
+  /**
+   * The one rewind body. The event path reaches it through `drainRewinds` and the
+   * session queue; a prompt that finds waiting reverts calls it through the same
+   * drain, because that turn already holds the queue. Answers whether the journal
+   * was cut and recorded; an early return or a failure leaves the revert mark set
+   * so the next prompt seeds the visible history instead.
    */
   private async applyRevert(
     entry: Entry,
     to: string,
     contextSnapshot?: ContextSnapshot,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const sessionID = entry.sessionID
-    const mark = this.revertPending.get(sessionID)
     try {
-      if (entry.live !== undefined || this.disposed || this.closed.has(sessionID)) return
+      if (entry.live !== undefined || this.disposed || this.closed.has(sessionID)) return false
       // The boundary is read before the child is retired or the journal replayed: an
       // event no journal entry can name must not cost either.
       const snapshot = contextSnapshot ?? this.contexts.get(sessionID)
-      if (snapshot === undefined) return
+      if (snapshot === undefined) return false
       const index = contextIndex(snapshot, to, "rewind")
-      if (index === undefined) return
+      if (index === undefined) return false
       await this.restore(entry)
-      if (entry.vibeSessionId === undefined) return
+      if (entry.vibeSessionId === undefined) return false
       const at = this.branchAt(entry, index, "rewind")
-      if (at === undefined) return
+      if (at === undefined) return false
       const client = await this.ensureClient(entry)
       const reopened = await this.refreshReplay(entry, client)
       const ids = entry.replayedIds
       const covers = entry.covers
-      if (ids === undefined || covers === undefined || ids.length !== covers.length) return
+      if (ids === undefined || covers === undefined || ids.length !== covers.length) return false
       const messageId = ids[at]
-      if (messageId === undefined) return
+      if (messageId === undefined) return false
       await reopened.rewindTo(entry.vibeSessionId, messageId, false)
       // The rewind may have removed the entry that carried the block, so the next prompt
       // sends it again; this happens before the bookkeeping below can fail or return.
@@ -2748,20 +2826,21 @@ export class Sessions {
       const stored = await this.persist(entry, entry.seen, entry.messages)
       if (stored !== undefined) {
         this.note("session.rewind.persist-failed", { sessionID, reason: stored.message })
-        return
+        return false
       }
       // The journal is now genuinely shorter, so the next request is a new
       // prompt even when its text is identical to the one OpenCode restored.
-      this.settleRevert(sessionID, mark)
       this.note("session.rewound", {
         sessionID,
         vibeSessionId: entry.vibeSessionId,
         boundary: to,
       })
+      return true
     } catch (error) {
       // The flag stays set: the next turn forces the lineage seed rather
       // than judging a shorter history as already delivered.
       this.note("session.rewind.failed", { sessionID, reason: sanitize(error, 300) })
+      return false
     }
   }
 
@@ -2820,6 +2899,7 @@ export class Sessions {
     this.pendingForks.clear()
     this.forking.clear()
     this.revertPending.clear()
+    this.revertFallback.clear()
     this.stagedReverts.clear()
     this.consumedReverts.clear()
     this.rewindTargets.clear()
@@ -3000,26 +3080,25 @@ export class Sessions {
     // it would deadlock. A rewind already running finished before this turn started.
     // A staged revert whose commit event has not run yet is applied here too, with
     // the context snapshot from when it was staged; the desktop commits it in the
-    // same send that builds this request. It is newer than any committed target still
-    // waiting for this turn, so it wins and the loop below drops the older one. This
+    // same send that builds this request. Waiting reverts are applied oldest to
+    // newest, each with its own snapshot: the committed targets already queued come
+    // first, then the staged one, then anything that arrives while they run. This
     // turn already holds the session queue, so it calls the rewind body directly
     // instead of re-entering that queue.
-    let target = this.stagedReverts.has(sessionID) ? undefined : this.rewindTargets.get(sessionID)
-    if (target === undefined) {
-      target = this.stagedReverts.get(sessionID)
-      if (target !== undefined) {
-        this.stagedReverts.delete(sessionID)
-        // Recorded before the apply: this revert's commit can arrive while it runs.
-        this.consumedReverts.set(sessionID, target.to)
-        this.revertPending.set(sessionID, Symbol())
-      }
+    const staged = this.stagedReverts.get(sessionID)
+    if (staged !== undefined) {
+      this.stagedReverts.delete(sessionID)
+      // Recorded before the apply: this revert's commit can arrive while it runs.
+      this.consumedReverts.set(sessionID, staged.to)
+      this.revertPending.set(sessionID, Symbol())
+      const waiting = this.rewindTargets.get(sessionID)
+      if (waiting === undefined) this.rewindTargets.set(sessionID, [staged])
+      else waiting.push(staged)
     }
-    // A revert committed while one is being applied is applied too before the plan.
-    while (target !== undefined) {
-      this.rewindTargets.delete(sessionID)
-      await this.applyRevert(entry, target.to, target.context)
-      target = this.rewindTargets.get(sessionID)
-    }
+    const drained = await this.drainRewinds(entry, true)
+    // A drain where every waiting revert cut settles the mark before the plan; a
+    // failed one keeps it (and the fallback set) so the plan seeds the visible history.
+    if (drained === "applied") this.settleRevert(sessionID, this.revertPending.get(sessionID))
     const unverified = entry.unverified !== undefined
     const mark = this.revertPending.get(sessionID)
     const reverted = mark !== undefined
