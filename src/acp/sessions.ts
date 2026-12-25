@@ -746,6 +746,13 @@ interface Entry {
   unconfirmed?: { readonly client: AcpClient; readonly note: string }
   /** The persistent ACP session, reopened with `session/load` after a restart. */
   vibeSessionId?: string
+  /**
+   * What storage holds for this session as far as this process knows: the row it last read or
+   * wrote, as `rowKey` renders it. While a write is in flight, and after one that failed, both the
+   * old row and the new one are in the set. A stored row outside it was written by another process
+   * (§3.1). Absent means this process has never read the row successfully.
+   */
+  known?: ReadonlySet<string>
   seen?: Seen
   /**
    * The foreign assistant message ids the current Vibe session was seeded with (§3.4).
@@ -1118,6 +1125,18 @@ function hash(keys: ReadonlyArray<string>): string {
 
 function seenOf(keys: ReadonlyArray<string>): Seen {
   return { count: keys.length, hash: hash(keys) }
+}
+
+/**
+ * One stored row as a comparable string, keys sorted: a host may hand a row back with its keys in
+ * another order, and that is the same row (§3.1). No row and an empty answer read the same.
+ */
+function rowKey<Stored>(value: Stored): string {
+  return JSON.stringify(value ?? null, (_, inner: Json) =>
+    inner instanceof Object && !Array.isArray(inner)
+      ? Object.fromEntries(Object.entries(inner).sort(([left], [right]) => (left < right ? -1 : 1)))
+      : inner,
+  )
 }
 
 function isSeen(value: unknown): value is Seen {
@@ -1992,15 +2011,18 @@ export class Sessions {
     // staged one counts too: the host commits it before compacting, and that event can still
     // be on its way when the hook runs.
     if (this.revertPending.has(sessionID) || this.stagedReverts.has(sessionID)) return { reason: "held" }
-    // OpenCode asks again when it replaces or discards a held background summary. While the
-    // request is still the checkpoint Vibe compacted, that text serves it; once a turn has
-    // delivered newer history, the request is a new checkpoint and Vibe is asked again.
-    const held = this.heldCompaction(entry, messages)
-    if (held !== undefined) return held
-    if (signal?.aborted) return { reason: "interrupted" }
     let outcome: CompactAttempt = { reason: "busy" }
     await this.serialised(sessionID, async () => {
-      outcome = await this.compactIn(entry, messages, signal)
+      // Another process may have moved the session: neither a held summary nor a `/compact`
+      // may describe the state this one left behind (§3.1).
+      await this.restore(entry)
+      // OpenCode asks again when it replaces or discards a held background summary. While the
+      // request is still the checkpoint Vibe compacted, that text serves it; once a turn has
+      // delivered newer history, the request is a new checkpoint and Vibe is asked again.
+      const held = this.heldCompaction(entry, messages)
+      if (held !== undefined) outcome = held
+      else if (signal?.aborted) outcome = { reason: "interrupted" }
+      else outcome = await this.compactIn(entry, messages, signal)
     })
     return outcome
   }
@@ -3285,16 +3307,42 @@ export class Sessions {
     }
   }
 
-  /** Reads the persisted mapping once per entry (ARCHITECTURE §3.1). */
+  /**
+   * Brings the entry up to the stored row (ARCHITECTURE §3.1). An entry with no Vibe session
+   * takes what storage holds. One that has a session keeps it while the row is the one this
+   * process last read or wrote; a row another process wrote, or removed, replaces what is held
+   * here, and the child holding the stale Vibe session is retired. A read that fails keeps what
+   * is held.
+   */
   private async restore(entry: Entry): Promise<void> {
-    if (entry.vibeSessionId !== undefined) return
-    const value = await this.options.store.get(STORAGE_SESSION + entry.sessionID).catch(() => undefined)
+    const before = entry.known
+    let value: unknown
+    try {
+      value = await this.options.store.get(STORAGE_SESSION + entry.sessionID)
+    } catch (error) {
+      if (entry.vibeSessionId !== undefined) {
+        this.note("session.row.unread", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
+      }
+      return
+    }
+    const stored = rowKey(value)
+    if (entry.vibeSessionId !== undefined) {
+      // Both sets count: a write of this process may have started or settled during the read.
+      if (before === undefined || before.has(stored) || entry.known?.has(stored) === true) return
+      this.note("session.row.moved", { sessionID: entry.sessionID })
+      this.dropSession(entry)
+      await this.retire(entry, "graceful")
+    }
+    entry.known = new Set([stored])
     if (!value || typeof value !== "object") return
     const record = value as Record<string, unknown>
     if (typeof record.vibeSessionId !== "string" || record.vibeSessionId.length === 0) return
     // A stored session was sent blocks this process has no record of (§3.2).
     entry.systemUntracked = "reopened"
-    if (isStringArray(record.wakes) && record.wakes.length > 0) entry.wakes = [...record.wakes]
+    // Added to what this process committed, never replacing it: a delivered id stays delivered.
+    if (isStringArray(record.wakes) && record.wakes.length > 0) {
+      entry.wakes = [...new Set([...record.wakes, ...(entry.wakes ?? [])])]
+    }
     // An id the row already commits was delivered, so it is never pending: the `context`
     // hook publishes from the pending set alone, and a published-but-committed id makes
     // the admission gate refuse every later request that still carries it. The
@@ -3323,7 +3371,8 @@ export class Sessions {
     // next update this plugin sees is a delta from there rather than a second charge for the same
     // spend. A row written before cost existed carries none, and that session starts unmeasured.
     const spend = Option.getOrUndefined(Schema.decodeUnknownOption(STORED_SPEND)(record.cost))
-    if (spend !== undefined) entry.spend = spend
+    // The larger total stands, so following another process never takes back a counted charge.
+    if (spend !== undefined) entry.spend = { usd: Math.max(spend.usd, entry.spend?.usd ?? 0), reading: spend.reading }
     if (isSeen(record.inflight)) {
       // The host died — or the write that closes the turn failed and so did its
       // invalidation — between Vibe accepting these messages and the count being
@@ -3423,6 +3472,20 @@ export class Sessions {
   }
 
   /**
+   * Every row write and removal, so `known` follows what this process put in storage (§3.1). The
+   * new row is expected from the moment the write starts and is the only one once it succeeds; a
+   * write that fails may or may not have landed, so both stay expected.
+   */
+  private async write(entry: Entry, row: SessionRow | undefined): Promise<void> {
+    const key = STORAGE_SESSION + entry.sessionID
+    const next = rowKey(row)
+    if (entry.known !== undefined) entry.known = new Set([...entry.known, next])
+    if (row === undefined) await this.options.store.remove(key)
+    else await this.options.store.set(key, row)
+    entry.known = new Set([next])
+  }
+
+  /**
    * Adds what one `usage_update` says the session has spent (ARCHITECTURE §3.6).
    *
    * The runtime's own charge wins: it is what the account was billed, priced by Vibe at the
@@ -3490,7 +3553,7 @@ export class Sessions {
     // The row is built once and what storage took is remembered as the text it took, so the
     // settle can tell a row that says exactly this from one a wake moved (§3.1).
     const row = this.rowOf(entry, vibeSessionId, seen, live.messages)
-    live.ack = this.options.store.set(STORAGE_SESSION + entry.sessionID, row).then(
+    live.ack = this.write(entry, row).then(
       () => {
         live.ackRow = JSON.stringify(row)
       },
@@ -3667,7 +3730,6 @@ export class Sessions {
    */
   private async mark(entry: Entry, delivering: Seen, wakes?: readonly string[], sentHash?: string): Promise<void> {
     if (entry.vibeSessionId === undefined) return
-    const key = STORAGE_SESSION + entry.sessionID
     // The count this request started from: recovery needs it to tell this request
     // apart from an earlier one that carried the same text. The notification ids
     // the request carries travel inside the marker, so a proven recovery commits
@@ -3681,7 +3743,7 @@ export class Sessions {
     const row = this.rowOf(entry, entry.vibeSessionId, entry.seen, entry.messages)
     row.inflight = inflight
     try {
-      await this.options.store.set(key, row)
+      await this.write(entry, row)
     } catch (error) {
       // Fail closed: nothing is sent, and no child is started for it.
       throw new Refused(
@@ -3725,12 +3787,11 @@ export class Sessions {
    */
   private async unmark(entry: Entry): Promise<void> {
     if (entry.vibeSessionId === undefined) return
-    const key = STORAGE_SESSION + entry.sessionID
     try {
       // The Vibe session exists whatever the request did, so its id stays: only the
       // counts go back to what they were, and a session that has delivered nothing
       // simply carries neither.
-      await this.options.store.set(key, this.rowOf(entry, entry.vibeSessionId, entry.seen, entry.messages))
+      await this.write(entry, this.rowOf(entry, entry.vibeSessionId, entry.seen, entry.messages))
     } catch {
       // The marker stays, and the session stays refused.
     }
@@ -3757,15 +3818,14 @@ export class Sessions {
     entry.seen = seen
     entry.unverified = undefined
     if (messages !== undefined) entry.messages = messages
-    const key = STORAGE_SESSION + entry.sessionID
     const row = this.rowOf(entry, entry.vibeSessionId, seen, messages)
     if (live !== undefined && JSON.stringify(row) === live.ackRow) return undefined
     try {
-      await this.options.store.set(key, row)
+      await this.write(entry, row)
       return undefined
     } catch (error) {
       try {
-        await this.options.store.remove(key)
+        await this.write(entry, undefined)
       } catch (removal) {
         // Neither the write nor its invalidation holds, so the row still carries
         // the in-flight marker and there is no way to learn what Vibe ran. That is
@@ -4791,6 +4851,27 @@ export class Sessions {
     }
   }
 
+  /** Forgets everything this entry knows about its Vibe session, which is no longer the session to use. */
+  private dropSession(entry: Entry): void {
+    entry.vibeSessionId = undefined
+    entry.seen = undefined
+    entry.messages = undefined
+    entry.covers = undefined
+    entry.foreign = undefined
+    entry.unverified = undefined
+    entry.stale = undefined
+    entry.replayed = undefined
+    entry.replayedIds = undefined
+    entry.replayId = undefined
+    this.forgetSystem(entry)
+    // A checkpoint is a fact about the session being dropped: the seeded session carries
+    // the host's text as a prompt instead, and is compacted for none of it (§3.4).
+    entry.checkpoint = undefined
+    entry.mirrored = undefined
+    entry.compactedSeen = undefined
+    entry.compacted = undefined
+  }
+
   /**
    * A lineage change: the stored mapping is dropped and the child that served it is
    * retired, so the seeded session starts on a child that has seen nothing (§3.4). A
@@ -4799,20 +4880,9 @@ export class Sessions {
    */
   private async restart(entry: Entry, reason: "lineage" | "reopen" = "lineage"): Promise<void> {
     this.note("session.restarted", { sessionID: entry.sessionID, reason })
-    entry.vibeSessionId = undefined
-    entry.seen = undefined
-    entry.messages = undefined
-    entry.covers = undefined
-    entry.foreign = undefined
-    this.forgetSystem(entry)
-    // A checkpoint is a fact about the session this restart ends: the seeded session carries
-    // the host's text as a prompt instead, and is compacted for none of it (§3.4).
-    entry.checkpoint = undefined
-    entry.mirrored = undefined
-    entry.compactedSeen = undefined
-    entry.compacted = undefined
+    this.dropSession(entry)
     try {
-      await this.options.store.remove(STORAGE_SESSION + entry.sessionID)
+      await this.write(entry, undefined)
     } catch (error) {
       throw new Error(
         `vibe-agent: the dropped session mapping could not be removed ` +

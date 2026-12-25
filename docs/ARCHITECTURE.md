@@ -171,6 +171,15 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   took. After a plugin restart the same Vibe session is reopened with `session/load`; replayed updates are suppressed
   except for this check; a busy lease (another live owner) or a missing saved session is reported clearly.
   The turn is refused before anything is sent when the marker itself cannot be written.
+- Two OpenCode processes can share one database (the desktop app and the background service), and plugin storage offers
+  only get, set and remove, so a row cannot be swapped conditionally. A turn, a compaction, a fork and an undo read the
+  row again before they use the Vibe session, and compare it with the row this process last read or wrote. A row
+  another process wrote or removed replaces what this process holds: the child with the stale session is retired (§3.5)
+  and the stored session is reopened, or a new one is seeded from the visible history when the row is gone. Pending
+  notifications, committed notification ids, undo marks and the counted spend are kept. A read that fails keeps what
+  this process holds. A row carrying another process's marker is settled like any marker; a refusal it causes lasts
+  until that row changes. A compaction of a moved session restarts the Vibe session on the next turn, from the summary.
+  Two turns running at the same moment in both processes are not coordinated.
 - Prompts for one session are serialised. Different sessions share the Vibe home through Vibe's per-session leases;
   two sessions in the same checkout are the user's responsibility (use worktrees).
 - A session reopened on a turn Vibe still calls running is recovered. A child killed mid-turn leaves that turn active,

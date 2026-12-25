@@ -178,6 +178,11 @@ export interface HarnessOptions {
   readonly env?: NodeJS.ProcessEnv
   readonly cwd?: string
   readonly storage?: MemoryStorage
+  /**
+   * The fake runtime's state directory, when two registries have to share one Vibe: its
+   * sessions, journals and gates. Absent gives each harness its own.
+   */
+  readonly state?: string
   /** A containment factory, for the teardown cases. */
   readonly contain?: SpawnSeam["contain"]
   /** The session directory OpenCode reports; defaults to the harness cwd. */
@@ -344,6 +349,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
   const dir = mkdtempSync(join(tmpdir(), "vibe-adapter-"))
   const scriptPath = join(dir, "script.json")
   const logPath = join(dir, "fake.jsonl")
+  const state = options.state ?? dir
   writeFileSync(scriptPath, JSON.stringify(script), "utf8")
   writeFileSync(logPath, "", "utf8")
   const cwd = options.cwd ?? join(dir, "cwd")
@@ -370,7 +376,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     bridgeUnavailable: options.bridgeUnavailable,
     launcher: {
       binary: process.execPath,
-      args: [AGENT, scriptPath, logPath, dir],
+      args: [AGENT, scriptPath, logPath, state],
       env,
       ...(options.contain === undefined ? {} : { seam: { contain: options.contain } }),
     },
@@ -442,11 +448,11 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
         .filter((entry) => entry.ev === "recv" && entry.method === "session/prompt")
         .map((entry) => promptText(entry.prompt)),
     childEnv: () => {
-      const path = join(dir, "child-env.json")
+      const path = join(state, "child-env.json")
       return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Record<string, string | null>) : {}
     },
     ready: () => sessions.ready(),
-    open: (gate) => writeFileSync(join(dir, gate), "open", "utf8"),
+    open: (gate) => writeFileSync(join(state, gate), "open", "utf8"),
     drive: async (drive) => driveTurn(sessions, { ...drive, directory: drive.directory ?? cwd }),
     settle: (drive) => settleTurn(sessions, { ...drive, directory: drive.directory ?? cwd }),
     driveLive: (drive) => {
