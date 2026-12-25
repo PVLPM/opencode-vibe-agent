@@ -533,11 +533,16 @@ describe("delivery accounting", () => {
   })
 
   test("a steer recorded during the wait cancels the resend, never the abandoned turn", async () => {
-    // The second turn holds after its first text, so the steer's cancel is the one that
-    // ends the resend rather than racing its reply.
+    // The resend's first update is held, so the check that the steer has not fired yet cannot
+    // lose to the backoff. The turn also holds after its first text, so the steer's cancel is
+    // the one that ends the resend rather than racing its reply.
     const storage = new MemoryStorage()
     const h = harness(
-      { staleTurn: { refusals: 2, teardown: TEARDOWN }, turns: [[{ text: "a" }, { exit: 1 }], [{ text: "b" }, { gate: "turn-may-end" }]] },
+      {
+        staleTurn: { refusals: 2, teardown: TEARDOWN },
+        echoGate: [null, "resend-may-stream"],
+        turns: [[{ text: "a" }, { exit: 1 }], [{ text: "b" }, { gate: "turn-may-end" }]],
+      },
       { storage, cancelSettleMs: 500 },
     )
     const first = await h.settle({ prompt: userPrompt("one") })
@@ -555,12 +560,16 @@ describe("delivery accounting", () => {
     })
     const steered = () => h.events.filter((event) => event.event === "turn.steered").length
     await teardownRead(h, () => steered() > 0)
+    // A build that fired early may never resend, so that ends the wait too.
+    await waitFor(() => h.entries("turn-pending")[0] ?? (steered() > 0 ? true : undefined))
+    // The resend is admitted and has sent nothing: there is still no turn the steer may end.
     expect(steered()).toBe(0)
     // The recovery's own cancel is the only one on the wire.
     expect(h.entries("cancel")).toHaveLength(1)
 
-    // Once the resend is admitted, its first update is the evidence that Vibe is running a
-    // turn this side can end, and the steer lands there.
+    // The resend's first update is the evidence that Vibe is running a turn this side can
+    // end, and the steer lands there.
+    h.open("resend-may-stream")
     await waitFor(() => (steered() === 1 ? true : undefined), 3_000)
     // The steer is noted before its cancel reaches the fake's log, so the second cancel is
     // waited for rather than read in the same instant.
