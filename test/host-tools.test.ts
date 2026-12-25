@@ -1828,6 +1828,90 @@ describe("a parked bridged call", () => {
   })
 })
 
+describe("a later undo after a revert fallback", () => {
+  const history = (edited: boolean) => [
+    { id: "m1", role: "user" as const, content: [{ type: "text" as const, text: "one" }] },
+    {
+      id: edited ? "m2b" : "m2",
+      role: "user" as const,
+      content: [{ type: "text" as const, text: edited ? "two edited" : "two" }],
+    },
+  ]
+  const rewindCount = (h: Harness) => h.entries("recv").filter((entry) => entry.method === "_rewind/to").length
+
+  /** Two delivered turns and a revert fallback owed because the undo arrived with a parked call. */
+  async function fromParkedCall(): Promise<Harness> {
+    const h = harness(
+      { turns: [[{ text: "a" }], [{ text: "b" }], DELEGATE_TURN, [{ text: "after" }]] },
+      { hostTools: ["subagent"] },
+    )
+    await h.ready()
+    await h.settle({ prompt: conversation("one") })
+    await h.settle({ prompt: conversation("one", "two") })
+    h.sessions.observeContext("session-1", history(false))
+    const turn = h.driveLive({ prompt: conversation("one", "two", "delegate this") })
+    const toolCallId = await parked(turn)
+    // The live turn still holds the queue, so this undo leaves the seed fallback owed.
+    await h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+    const resumed = await h.settle({
+      prompt: continuation("delegate this", toolCallId, { type: "text", value: "child done" }),
+    })
+    await turn.done
+    expect(text(resumed.parts)).toContain("delegated")
+    expect(rewindCount(h)).toBe(0)
+    h.sessions.observeContext("session-1", history(true))
+    return h
+  }
+
+  /** Two delivered turns and a revert fallback owed because the rewind's row failed to persist. */
+  async function fromFailedPersist(): Promise<Harness> {
+    const storage = new MemoryStorage()
+    const h = harness(
+      { loadLeak: true, turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "after" }]] },
+      { storage },
+    )
+    await h.settle({ prompt: conversation("one") })
+    await h.settle({ prompt: conversation("one", "two") })
+    h.sessions.observeContext("session-1", history(false))
+    storage.failWrites = true
+    await h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+    storage.failWrites = false
+    // The rewind cut `u2`, but its row did not persist, so a seed fallback is owed.
+    expect(rewindCount(h)).toBe(1)
+    expect(h.events.some((entry) => entry.event === "session.rewind.persist-failed")).toBe(true)
+    h.sessions.observeContext("session-1", history(true))
+    return h
+  }
+
+  const FALLBACKS: ReadonlyArray<readonly [what: string, setup: () => Promise<Harness>, rewinds: number]> = [
+    ["a parked bridged call", fromParkedCall, 0],
+    ["a failed persist", fromFailedPersist, 1],
+  ]
+
+  for (const [what, setup, rewinds] of FALLBACKS) {
+    test(`a later undo after ${what} seeds instead of cutting by position`, async () => {
+      const h = await setup()
+      // The later undo's boundary is reachable by position in the shortened journal; the
+      // fallback means this cut must not happen and the next turn must seed the visible history.
+      await h.sessions.reverted({ sessionID: "session-1", to: "m1" })
+      expect(rewindCount(h)).toBe(rewinds)
+
+      const settled = await h.settle({ prompt: conversation("one", "two edited") })
+      expect(settled.error).toBeUndefined()
+      expect(text(settled.parts)).toContain("was restarted")
+      expect(text(settled.parts)).toContain("after")
+      expect(rewindCount(h)).toBe(rewinds)
+      expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
+      const seeded = h.prompts().at(-1)!
+      expect(seeded).toContain("<opencode-transcript>")
+      expect(seeded).toContain("<user>\none\n</user>")
+      expect(seeded).toContain("<user>\ntwo edited\n</user>")
+      expect(seeded).not.toContain("<user>\ntwo\n</user>")
+      await h.dispose()
+    }, 30_000)
+  }
+})
+
 /**
  * `"opencode"` mode (ARCHITECTURE §4.6): the child environment switches Vibe's own tools off, so
  * every host tool is bridged, the note gives the call form for a model that has no other way to write
