@@ -176,8 +176,15 @@ describe("the toolMode option", () => {
     expect(toolModeEnv("opencode", configured).VIBE_ENABLED_TOOLS).toBe('["opencode_host_*"]')
   })
 
+  test("no spelling of a lever survives `opencode` mode, because Vibe reads them without case", () => {
+    const env = toolModeEnv("opencode", { VIBE_ENABLED_TOOLS: '["grep"]', vibe_enabled_tools: '["bash"]' })
+    expect(env.VIBE_ENABLED_TOOLS).toBe('["opencode_host_*"]')
+    expect(env.vibe_enabled_tools).toBeUndefined()
+  })
+
   test("one variable spelled two ways is one entry on Windows and two elsewhere", () => {
-    expect(layerEnv({ Path: "old" }, { PATH: "new" }, true)).toEqual({ PATH: "new" })
+    expect(layerEnv({ Path: "old" }, { path: "new" }, true)).toEqual({ PATH: "new" })
+    expect(layerEnv({}, { Vibe_Home: "/a", VIBE_HOME: "/b" }, true)).toEqual({ VIBE_HOME: "/b" })
     expect(layerEnv({ Path: "old" }, { PATH: "new" }, false)).toEqual({ Path: "old", PATH: "new" })
   })
 

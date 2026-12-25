@@ -356,7 +356,7 @@ activation.
 | `idleTimeout` | number of minutes, or `false` | How long a session may have nothing to do before its child is ended, as the option of the same name. Five when absent; `0` or `false` never retires. |
 | `thinking` | a reasoning level name, or `null` | The level OpenCode's `Default` variant selects for every model. Absent is the model's own strongest advertised level, which is what happened before this setting existed. `null` publishes no level at all, so Vibe keeps the level its own configuration holds. A level the model does not advertise is reported once and its strongest level is used instead; a variant you select explicitly still wins. **Read from this file only.** |
 | `thinkingByModel` | object of model ids to a level name, or `null` | Per-model overrides of `thinking`, keyed by the model id Vibe publishes. A model id this Vibe does not list is reported once and ignored. **Read from this file only.** |
-| `env` | object of variable names to string values | Environment variables set on `vibe-acp`, over the ones OpenCode was started with. Use it when OpenCode did not inherit a variable Vibe needs, such as `VIBE_TOKEN_STORE`: a desktop app or a background service may not carry your shell's environment. If any entry does not fit, the whole object is ignored with a warning. In `"opencode"` mode the variables that switch off Vibe's own tools still win, and `MISTRAL_API_KEY` is never passed on. It does not affect how the plugin finds `vibe-acp`; use `binary` for that. **Read from this file only.** |
+| `env` | object of variable names to string values | Environment variables set on `vibe-acp`, over the ones OpenCode was started with. Use it when OpenCode did not inherit a variable Vibe needs, such as `VIBE_TOKEN_STORE`: a desktop app or a background service may not carry your shell's environment. If any entry does not fit, the whole object is ignored with a warning. In `"opencode"` mode the variables that switch off Vibe's own tools still win, and `MISTRAL_API_KEY` is never passed on. It does not affect how the plugin finds `vibe-acp`; use `binary` for that. A `PATH` set here replaces the whole value, and the host-tool bridge looks for `node` on it. **Read from this file only.** |
 
 Two rules decide where a setting may come from. `containment`, `allowPayg`, `thinking`, `thinkingByModel` and `env` are
 read from this file **only**, because a cloned project's `opencode.json` can carry plugin options and neither a relaxed
@@ -449,8 +449,8 @@ cd opencode-vibe-agent && bun install
    such a turn before it is sent instead.
 4. Add the plugin entry and restart OpenCode.
 
-The child inherits your environment with exactly one name removed: `MISTRAL_API_KEY`. Vibe then selects the credential
-itself, as it does for a plain `vibe` run — from the OS keyring, or from its own home `.env` if you keep one there. The
+The child inherits your environment, with [`env`](#the-configuration-file) from the settings file on top, the variables
+`"opencode"` mode sets, and `MISTRAL_API_KEY` always removed. Vibe then selects the credential itself, as it does for a plain `vibe` run — from the OS keyring, or from its own home `.env` if you keep one there. The
 plugin does not care which; it checks what Vibe selected.
 
 ### What the credential gate verifies

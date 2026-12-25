@@ -133,8 +133,9 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   this process. A child that has no such surface advertises neither capability and keeps `question` on the host-tool
   bridge.
 - The child uses the user's ordinary Vibe home (`~/.vibe`, or the user's `VIBE_HOME`). No generated home, no tool
-  policy, no trust-store handling. The environment is inherited minus `MISTRAL_API_KEY`; Vibe still selects the
-  credential itself (it may load its own home `.env`), and §5 checks what it selected.
+  policy, no trust-store handling. The environment is inherited, with the settings file's `env` over it (§3.12), minus
+  `MISTRAL_API_KEY`; Vibe still selects the credential itself (it may load its own home `.env`), and §5 checks what it
+  selected.
 - Plugin storage keeps `opencodeSessionId → {vibeSessionId, seen, messages, foreign, journal, inflight}` (`seen` = the count and
   hash of user messages already delivered; `messages` = how many user messages the Vibe session has accepted, one per
   prompt that became one — a command prompt leaves it where it was, §3.2; `foreign` = the assistant message ids another
@@ -973,7 +974,9 @@ and nothing else.
 desktop app or a long-lived background service may not carry the one the user's shell has. The order is the host's
 environment, then `env`, then the variables `"opencode"` mode sets (§4.6), so `env` cannot give Vibe its own tools back
 in that mode, and `MISTRAL_API_KEY` is dropped after all three (§3.1). On Windows a configured name replaces the host's
-whatever its case. Finding `vibe-acp` itself (§3.1) reads the host's environment and not `env`.
+whatever its case, and the mode's own variables do so on every platform, because Vibe reads `VIBE_*` names without case.
+Finding `vibe-acp` itself (§3.1) reads the host's environment and not `env`; the bridge's `node` (§4.6) is looked up on
+the merged one.
 
 `toolMode` is in that second group as well, and it is settled before `hostTools` is judged: it decides which set of
 tools every session of the instance runs (§4.6), so whether a name Vibe already has can be bridged depends on it. A
