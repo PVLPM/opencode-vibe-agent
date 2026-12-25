@@ -52,7 +52,7 @@ function capabilitiesOf(answer: unknown): RuntimeCapabilities {
   }
 }
 
-export interface SessionUpdateNotification {
+interface SessionUpdateNotification {
   readonly sessionId: string
   readonly update: Record<string, unknown> & { sessionUpdate?: string }
 }
@@ -120,13 +120,13 @@ export interface PermissionRequest {
  * on `allow_always`, `allow_always_permanent` and the path-scope options), which
  * is where an `outside_directory` scope is found (ARCHITECTURE §4.2).
  */
-export interface PermissionOption {
+interface PermissionOption {
   readonly optionId?: string
   readonly _meta?: { readonly required_permissions?: ReadonlyArray<RequiredPermission> } & Record<string, unknown>
 }
 
 /** A required permission as Vibe serialises it: snake_case, no alias (`utils.py:44-47`). */
-export interface RequiredPermission {
+interface RequiredPermission {
   readonly scope?: string
   readonly invocation_pattern?: string
   readonly session_pattern?: string

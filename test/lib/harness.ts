@@ -142,7 +142,6 @@ export function asking(seen: Assertion[] = []): Assert {
 
 export const denying: Assert = () => Effect.fail(new Error("denied by a rule"))
 export const rejecting: Assert = () => Effect.die(new Error("the user rejected the request"))
-export const hanging: Assert = () => Effect.never
 
 /**
  * The harnesses this file created and that nobody has disposed yet.
@@ -260,14 +259,14 @@ export interface HarnessOptions {
 }
 
 /** One refusal a session reported: the level, the sentence, and what it said besides them. */
-export interface Notified {
+interface Notified {
   readonly level: NoticeLevel
   readonly message: string
   readonly options?: NoticeOptions
 }
 
 /** The `notify` a session is handed: the plugin wires the notifier here (§3.11). */
-export type NotifySink = (level: NoticeLevel, message: string, options?: NoticeOptions) => void
+type NotifySink = (level: NoticeLevel, message: string, options?: NoticeOptions) => void
 
 export interface Harness {
   readonly dir: string
@@ -550,10 +549,6 @@ export function toolResults(list: readonly LanguageModelV3StreamPart[]) {
 
 export function finish(list: readonly LanguageModelV3StreamPart[]) {
   return parts(list, "finish")[0]
-}
-
-export function errors(list: readonly LanguageModelV3StreamPart[]) {
-  return parts(list, "error")
 }
 
 /** Waits for a condition the fake's file log can prove, or fails the test. */

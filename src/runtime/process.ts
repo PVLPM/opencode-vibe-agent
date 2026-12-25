@@ -25,14 +25,14 @@ import { spawn as nodeSpawn, type ChildProcess } from "node:child_process"
 import { statSync } from "node:fs"
 import { contain, type Job } from "./job.ts"
 
-export const SHUTDOWN_GRACE_MS = 2_000
+const SHUTDOWN_GRACE_MS = 2_000
 /**
  * The nominal bound per child: the kill and its verification share it. It is not a hard
  * ceiling on the job-less `taskkill` teardown, which adds up to two `EXIT_OBSERVATION_MS`
  * windows on top of it — the wait for an exit that was already requested is never
  * squeezed to zero, so a teardown that spent its budget can still end about 500 ms later.
  */
-export const TEARDOWN_BUDGET_MS = 10_000
+const TEARDOWN_BUDGET_MS = 10_000
 /** Smallest useful poll interval while a teardown is verified. */
 const POLL_MS = 25
 /**
@@ -211,7 +211,7 @@ function exitObservationMs(remaining: number): number {
  * and §5 checks what it selected, so this is a scrub, not a guarantee. Dropping
  * a name is not reading a secret: no value is ever inspected here.
  */
-export function childEnv(base: NodeJS.ProcessEnv): Record<string, string> {
+function childEnv(base: NodeJS.ProcessEnv): Record<string, string> {
   const env: Record<string, string> = {}
   for (const [key, value] of Object.entries(base)) {
     if (value === undefined) continue

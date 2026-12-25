@@ -22,7 +22,7 @@ export const RUN_ROOT_PARENT = "ova-tests"
 export const RUN_ROOT_TTL_MS = 30 * 60 * 1000
 
 /** At most this many abandoned roots are swept at one start. */
-export const RUN_ROOT_SWEEP_LIMIT = 20
+const RUN_ROOT_SWEEP_LIMIT = 20
 
 /** `sun_path` is 104 bytes including its NUL, so a socket path must not exceed 103. */
 export const SOCKET_LIMIT = 103
@@ -53,7 +53,7 @@ export function bridgeSocketPath(temp: string, id: string): string {
 }
 
 /** A process that still exists is a run that may still need its root. */
-export function alive(pid: number): boolean {
+function alive(pid: number): boolean {
   try {
     process.kill(pid, 0)
     return true

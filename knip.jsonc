@@ -1,0 +1,42 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema-jsonc.json",
+  // `package.json` `exports` are the public API, so `src/plugin.ts`, `src/tui.ts` and
+  // `src/gui-experimental/plugin.toml` are already found there. The entries below are files
+  // loaded by path or by hand rather than by an `import` knip can follow.
+  "entry": [
+    // The desktop host loads `plugin.toml`, which names `entry = "init.js"`; knip does not read
+    // the TOML's `entry` field.
+    "src/gui-experimental/init.js",
+    // Vibe spawns the bridge as a child process by path (src/acp/bridge.ts).
+    "src/bridge.mjs",
+    // The suite is an entry; these fixtures are spawned as child processes by path.
+    "test/**/*.test.ts",
+    "test/fake/agent.ts",
+    "test/fake/hang.ts",
+    "test/fake/idle.ts",
+    "test/fake/tree.ts",
+    // `bunfig.toml` preloads `temp-root.ts` and `harness-net.ts`; `temp-root.ts` spawns its
+    // janitor by path, which knip cannot follow.
+    "test/lib/temp-root-janitor.ts",
+    // Release scripts are named by package.json scripts; the acceptance rigs are invoked by
+    // hand and by each other, and run only against a live OpenCode and Vibe.
+    "scripts/*.mjs",
+    "tools/acceptance/*.mjs"
+  ],
+  "ignore": [
+    // Vendored third-party Oxlint plugin (provenance in UPSTREAM.md): never edited here, and
+    // `.oxlintrc.json` loads it directly, so its own exports are not this package's surface.
+    "tools/oxlint/anti-slop/**"
+  ],
+  "ignoreDependencies": [
+    // Optional peer of `@opencode/plugin` that the host maps to its own runtime
+    // (ARCHITECTURE §3.6, src/opentui.d.ts); this package ships sources and deliberately
+    // depends on no renderer.
+    "@opentui/core"
+  ],
+  "ignoreBinaries": [
+    // Windows system utility the acceptance rig uses to find a listener's pid; it is not an
+    // npm package and is invoked only on the opt-in live path.
+    "netstat"
+  ]
+}

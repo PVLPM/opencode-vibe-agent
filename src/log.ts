@@ -67,7 +67,7 @@ const NEWLINE = /\r\n|[\r\n]/g
  * An empty `XDG_DATA_HOME` is not a directory: it is the variable set to nothing, which the
  * host's own `??` chain reads as absent only because the value it holds is empty.
  */
-export function dataDirectory(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
+function dataDirectory(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
   const xdg = env.XDG_DATA_HOME
   const base = xdg !== undefined && xdg.length > 0 ? xdg : join(home, ".local", "share")
   return join(base, "opencode")

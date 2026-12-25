@@ -32,11 +32,14 @@ bun run typecheck   # tsc --noEmit
 bun run test        # the suite against test/fake
 bun run lint        # Oxlint plus the vendored anti-slop rules
 bun run dup         # no clone outside the committed jscpd baseline
-bun run check       # lint, dup, then typecheck and test - the whole gate
+bun run knip        # no unused files, dependencies, exports or types
+bun run check       # lint, dup, knip, then typecheck and test - the whole gate
 ```
 
-Run `bun run check` before you push. CI runs `bun run verify` (`typecheck` then `test`) on Ubuntu and Windows
-(`.github/workflows/ci.yml`), so a POSIX-only change is still checked on Windows and the reverse.
+Run `bun run check` before you push. CI runs `bun run lint`, `bun run dup` and `bun run knip` on Ubuntu, then
+`bun run verify` (`typecheck` then `test`) on Ubuntu and Windows (`.github/workflows/ci.yml`), so a POSIX-only change
+is still checked on Windows and the reverse. The three checks before `verify` share the docs-only condition; if one
+fails the other two still report and the job fails overall.
 
 A pull request that touches only `*.md`, `docs/` or `LICENSE` skips the build and still reports both required
 `Verify (...)` checks. The fast path keeps the same bar for anything that can reach it: source, tests, fixtures,
@@ -45,8 +48,9 @@ documentation is reviewed by reading.
 
 `lint` has two classes of rule. Rules the code already satisfies are errors and fail the run; rules with a recorded
 backlog are warnings that must not grow. `dup` compares against a committed baseline, so only new duplication fails.
-Fix the code, or fix the configuration with a stated reason. Do not downgrade a rule, add a baseline entry, or skip a
-check to get a change through.
+`knip` reads its entries and exceptions from `knip.jsonc`; each exception states its reason there. Fix the code, or fix
+the configuration with a stated reason. Do not downgrade a rule, add a baseline entry, or skip a check to get a change
+through.
 
 ## Tests and the fake runtime
 

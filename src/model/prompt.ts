@@ -85,10 +85,10 @@ export type ImageBlock = {
 } & Record<string, unknown>
 
 /** Why one attachment was not sent as an image, in the words the user reads. */
-export type ImageDropReason = "unsupported type" | "invalid payload" | "over the size limit"
+type ImageDropReason = "unsupported type" | "invalid payload" | "over the size limit"
 
 /** One attachment the request carried but this prompt could not send as an image. */
-export interface ImageDrop {
+interface ImageDrop {
   /** The attachment's filename, or its media type when the host named none. */
   readonly name: string
   readonly reason: ImageDropReason

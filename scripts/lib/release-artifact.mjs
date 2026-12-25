@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { readFile, readdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-export const RELEASE_ARTIFACT_MANIFEST = "release-artifact.json";
+const RELEASE_ARTIFACT_MANIFEST = "release-artifact.json";
 
 async function sha256(filePath) {
   const contents = await readFile(filePath);

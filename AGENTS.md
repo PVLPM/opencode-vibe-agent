@@ -74,15 +74,19 @@ dynamic dispatch that grep cannot follow. Fall back to `rg` and file reads when 
 | `bun run test` | the suite passes against `test/fake` |
 | `bun run lint` | Oxlint and the vendored anti-slop rules accept the change |
 | `bun run dup` | no clone outside `.jscpd-baseline.json` |
-| `bun run check` | the full gate: `lint`, then `dup`, then `verify` |
-| `bun run verify` | `typecheck`, then `test`; this is what CI runs today |
+| `bun run knip` | no unused file, dependency, export or exported type outside the entries and exceptions in `knip.jsonc` |
+| `bun run check` | the full gate: `lint`, then `dup`, then `knip`, then `verify` |
+| `bun run verify` | `typecheck`, then `test` |
 
 `lint` reports two classes. Rules the code already satisfies are errors and fail the run; rules with a recorded backlog
-are warnings that must not grow. `dup` compares against a committed baseline, so only new duplication fails. Fix the
-code, or fix the configuration with a stated reason. Do not downgrade a rule, add a baseline entry, or skip a check to
-get a change through.
+are warnings that must not grow. `dup` compares against a committed baseline, so only new duplication fails. `knip`
+reads its entries and exceptions from `knip.jsonc`; each exception carries its reason there. Fix the code, or fix the
+configuration with a stated reason. Do not downgrade a rule, add a baseline entry, or skip a check to get a change
+through.
 
-Platform-specific tests skip off their own platform; CI runs both, so a skip is not a failure to chase. Live evidence
+CI runs `lint`, `dup` and `knip` on Ubuntu before `verify`, which runs on both platforms. The three checks share the
+docs-only condition; if one fails the other two still report and the job fails overall. Platform-specific tests skip off
+their own platform; CI runs both, so a skip is not a failure to chase. Live evidence
 comes from `tools/acceptance/`, which boots a real OpenCode and Vibe. It is opt-in: read
 `tools/acceptance/README.md` before running it, and record what a live run showed in the commit message or issue rather
 than in the suite.
