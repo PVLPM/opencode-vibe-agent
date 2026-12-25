@@ -1,6 +1,6 @@
 {
   "name": "opencode-vibe-agent",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "description": "Mistral Vibe as an OpenCode V2 provider: the official ACP runtime, your Vibe subscription, Vibe's own agent loop and tools",
   "type": "module",
   "license": "MIT",
