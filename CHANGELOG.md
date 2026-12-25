@@ -13,6 +13,8 @@ All notable changes to this project are documented here. The format follows
   stale row back. Each turn, compaction, fork and undo now re-reads the row and follows it when another process changed
   it. Turns running at the same moment in both processes are still not coordinated. Thanks to @chromaticsequence for
   the report.
+- **Cancelling a session's first prompt no longer produces a restart notice.** When the prompt was stopped before it
+  was sent, the next turn said the visible history had been re-sent although Vibe never had one.
 - **Overlapping undos are applied in the order they happened, and an undo that cannot be applied falls back to a
   fresh session.** A staged undo could replace an older committed one still waiting, and a second committed undo
   replaced the first, so Vibe's journal was cut at a position computed from a different history and could keep

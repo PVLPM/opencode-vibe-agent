@@ -747,6 +747,12 @@ interface Entry {
   /** The persistent ACP session, reopened with `session/load` after a restart. */
   vibeSessionId?: string
   /**
+   * A lineage restart dropped a session that had received history, and no prompt has said so
+   * yet (§3.4). The turn that sends the seed says it, even when an earlier one was stopped
+   * before sending. Memory only.
+   */
+  unannounced?: boolean
+  /**
    * What storage holds for this session as far as this process knows: the row it last read or
    * wrote, as `rowKey` renders it. While a write is in flight, and after one that failed, both the
    * old row and the new one are in the set. A stored row outside it was written by another process
@@ -4067,7 +4073,11 @@ export class Sessions {
       // from a retired one: `retire` clears the entry's child (§3.6).
       child = client
       // Said only now that the prompt leaves: a turn stopped before this re-sent nothing (§3.4).
-      if (plan.restart) live.emit({ type: "text", text: NOTICE })
+      // A session that never received anything had no history to re-send.
+      if (entry.unannounced && plan.seedSession) {
+        entry.unannounced = undefined
+        live.emit({ type: "text", text: NOTICE })
+      }
       const pending = this.dispatch(client, entry, opened.sessionId, content(text, images), live)
       // Dispatched from here on: the prompt is out, but only Vibe's evidence — or its
       // answer — establishes that it was taken, which is what the record follows. A steer
@@ -4880,6 +4890,8 @@ export class Sessions {
    */
   private async restart(entry: Entry, reason: "lineage" | "reopen" = "lineage"): Promise<void> {
     this.note("session.restarted", { sessionID: entry.sessionID, reason })
+    // A reopen carries its own warning, which covers any restart still unannounced.
+    entry.unannounced = reason === "lineage" && (entry.unannounced === true || (entry.seen?.count ?? 0) > 0)
     this.dropSession(entry)
     try {
       await this.write(entry, undefined)

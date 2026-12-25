@@ -1786,6 +1786,55 @@ describe("A7 lineage", () => {
     await h.dispose()
   })
 
+  /** Runs a turn and cancels it while its in-flight marker is being written: nothing is sent. */
+  async function cancelBeforeSend(h: Harness, storage: MemoryStorage, prompt: LanguageModelV3Prompt) {
+    let pending = false
+    let release = () => {}
+    const held = new Promise<void>((resolve) => (release = resolve))
+    storage.holdSet = async () => {
+      pending = true
+      await held
+    }
+    const abort = new AbortController()
+    const turn = h.settle({ prompt, signal: abort.signal })
+    await waitFor(() => (pending ? true : undefined))
+    abort.abort()
+    await waitFor(() => (h.events.some((entry) => entry.event === "turn.fenced") ? true : undefined))
+    storage.holdSet = undefined
+    release()
+    expect(finish((await turn).parts)?.finishReason.raw).toBe("cancelled")
+  }
+
+  test("a first prompt cancelled before it is sent leaves nothing to say was re-sent", async () => {
+    const storage = new MemoryStorage()
+    const h = harness({ turns: [[{ text: "a" }]] }, { storage })
+    await cancelBeforeSend(h, storage, conversation("one"))
+    expect(h.prompts()).toHaveLength(0)
+
+    const next = await driveTurn(h.sessions, { prompt: conversation("one", "two") })
+
+    // Vibe never had a history, so the whole request travels as a first one does.
+    expect(text(next)).toBe("a")
+    expect(h.prompts()[0]).toContain("one")
+    expect(h.prompts()[0]).toContain("two")
+    await h.dispose()
+  })
+
+  test("a restart cancelled before its seed is sent is still announced by the turn that sends it", async () => {
+    const storage = new MemoryStorage()
+    const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]] }, { storage })
+    await driveTurn(h.sessions, { prompt: conversation("one") })
+    await cancelBeforeSend(h, storage, conversation("edited"))
+    expect(h.prompts()).toHaveLength(1)
+
+    const next = await driveTurn(h.sessions, { prompt: conversation("edited", "two") })
+    expect(text(next)).toBe(NOTICE + "b")
+    // Said once: the turn after it appends to the session that now holds the history.
+    const after = await driveTurn(h.sessions, { prompt: conversation("edited", "two", "three") })
+    expect(text(after)).toBe("c")
+    await h.dispose()
+  })
+
   test("a shorter history also restarts, and the stored mapping follows the new session", async () => {
     const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] })
     await driveTurn(h.sessions, { prompt: conversation("one", "two") })
@@ -1825,7 +1874,7 @@ describe("A7 lineage", () => {
     expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
     expect(h.prompts().at(-1)).toContain("one")
     expect(h.prompts().at(-1)).toContain("two edited")
-    expect(text(parts)).toBe("b")
+    expect(text(parts)).toBe(NOTICE + "b")
     await h.dispose()
   })
 

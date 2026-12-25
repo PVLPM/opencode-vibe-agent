@@ -5,6 +5,7 @@
 
 import { describe, expect, test } from "bun:test"
 import { Schema } from "effect"
+import { NOTICE } from "../src/model/prompt.ts"
 import { applyBranchEvent } from "../src/plugin.ts"
 import { running } from "../src/runtime/process.ts"
 import { conversation, finish, harness, MemoryStorage, text, waitFor, type HarnessOptions } from "./lib/harness.ts"
@@ -1048,7 +1049,8 @@ describe("native branch", () => {
     expect(h.storage.values.get("session/session-1")).toBeUndefined()
 
     const parts = await say(h, "session-1", "one", { id: "m2c", text: "two" })
-    expect(text(parts)).toBe("c")
+    // The restart ran under the abort, so the turn that sends its seed is the one that says so.
+    expect(text(parts)).toBe(NOTICE + "c")
     expect(received(h, "session/new")).toHaveLength(2)
     expect(h.prompts().at(-1)).toContain("<user>\none\n</user>")
     expect(h.prompts().at(-1)).toContain("<user>\ntwo\n</user>")

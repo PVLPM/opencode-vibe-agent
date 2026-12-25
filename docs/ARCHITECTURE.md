@@ -448,7 +448,9 @@ them back nor takes them away.
 
 When the native branch cannot name the boundary, the plugin starts a new Vibe session seeded with the OpenCode messages
 rendered as plain text (the existing `model/prompt.ts` render), and the stream begins with a short visible notice that
-the Vibe session was restarted, emitted as that prompt is sent so a turn stopped earlier claims nothing. The first request after that is not cache-warm. A journal Vibe refuses to replay
+the Vibe session was restarted, emitted as that prompt is sent so a turn stopped earlier claims nothing. It is owed
+only when the dropped session had received history, so a session whose first prompt was never sent is replaced without
+it; a restart stopped before its prompt left is announced by the turn that sends the seed. The first request after that is not cache-warm. A journal Vibe refuses to replay
 (`cannot be reconfigured after session creation`) also recovers on a new seeded session, with one warning naming the
 replacement (§3.1). No other recovery exists.
 
