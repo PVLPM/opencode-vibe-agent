@@ -273,7 +273,8 @@ describe("a session with nothing to do", () => {
     // keeps one idle `vibe-acp` per location for as long as it runs.
     const h = harness({ turns: [[{ text: "one" }]] }, { idleTimeoutMs: 150 })
     h.sessions.warm(h.cwd)
-    expect(await waitFor(() => h.entries("start")[0])).toBeDefined()
+    // Read before anything is awaited: the clock may end the spare while it is still booting,
+    // so nothing the child itself does is certain to happen.
     expect(running()).toBe(1)
 
     expect(await waitFor(() => (running() === 0 ? true : undefined), WAIT)).toBe(true)
@@ -286,16 +287,16 @@ describe("a session with nothing to do", () => {
     const result = await h.settle({ prompt: userPrompt("one") })
     expect(result.error).toBeUndefined()
     expect(text(result.parts)).toBe("one")
-    expect(started(h)).toBe(2)
+    expect(h.events.filter((entry) => entry.event === "child.started")).toHaveLength(1)
     await h.dispose()
   })
 
   test("a spare a turn adopts is never the spare's clock to end", async () => {
     const h = harness({ turns: [[{ text: "a" }, { afterMs: 500 }, { text: "b" }]] }, { idleTimeoutMs: 150 })
     h.sessions.warm(h.cwd)
-    expect(await waitFor(() => h.entries("start")[0])).toBeDefined()
-
-    // The turn runs on the warmed child, and outlives the clock that child arrived with.
+    // The turn runs on the warmed child, and outlives the clock that child arrived with. It is
+    // driven before anything is awaited: it reaches adoption without yielding to a timer, so a
+    // slow boot cannot let the clock take the spare first.
     const live = h.driveLive({ prompt: userPrompt("one") })
     await waitFor(() => (h.prompts().length === 1 ? true : undefined), WAIT)
     await pause(400)
