@@ -1797,7 +1797,8 @@ export class Sessions {
   private readonly revertPending = new Map<string, symbol>()
   /**
    * Sessions whose revert was left to the fallback seed rather than a native cut:
-   * one queued behind a parked bridged call, or a rewind that could not be applied.
+   * one committed before any session was open, one queued behind a parked bridged
+   * call, or a rewind that could not be applied.
    * No later undo may cut by position against the journal it left, and the next
    * turn seeds the visible history; that seed settles this with the mark.
    */
