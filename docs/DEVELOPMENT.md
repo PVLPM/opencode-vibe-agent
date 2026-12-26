@@ -2,7 +2,7 @@
 
 [`CONTRIBUTING.md`](../CONTRIBUTING.md) is the short version: setup, the gate a pull request must pass, and the release
 rules. This file covers the loops you repeat while developing: the scripted Vibe harness, live runs against a real
-OpenCode, hot reload, and the traps that cost time when you meet them cold.
+OpenCode, and hot reload. [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md) lists the problems a running plugin can show.
 
 The suite needs no Vibe account and makes no model call. A live run does need `vibe-acp` 3.2.2 or newer, signed in.
 
@@ -198,7 +198,7 @@ export OPENCODE_PASSWORD="$(openssl rand -hex 16)"
 export VIBE_HOME="$REAL_HOME/.vibe"
 export VIBE_AGENT_DEBUG=1
 
-# Only needed when title/compaction/summary point at another provider.
+# Only needed when an agent, such as summary, points at another provider.
 mkdir -p "$XDG_DATA_HOME/opencode"
 [ -f "$REAL_HOME/.local/share/opencode/auth.json" ] && \
   cp "$REAL_HOME/.local/share/opencode/auth.json" "$XDG_DATA_HOME/opencode/auth.json"
@@ -222,8 +222,6 @@ different password and XDG root.
     "plan":       { "model": "vibe-agent/<vibe-model>#low" },
     "general":    { "model": "vibe-agent/<vibe-model>#low" },
     "explore":    { "model": "vibe-agent/<vibe-model>#low" },
-    "title":      { "model": "<provider>/<cheap-model>" },
-    "compaction": { "model": "<provider>/<cheap-model>" },
     "summary":    { "model": "<provider>/<cheap-model>" }
   }
 }
@@ -232,13 +230,14 @@ different password and XDG root.
 Write it to `$XDG_CONFIG_HOME/opencode/opencode.json`. The plugin entry is an absolute path, so OpenCode loads this
 checkout and not the published package.
 
-Pin every agent your configuration defines, plus the three utility agents. Anything left unpinned can be chosen by
-OpenCode's own default, which is how a cheap run becomes an expensive one. The utility agents must not be Vibe models:
-`title`, `compaction` and `summary` requests that reach this provider fail by design.
+Pin every agent your configuration defines, plus `summary`. Anything left unpinned can be chosen by
+OpenCode's own default, which is how a cheap run becomes an expensive one. Leave
+`title` and `compaction` unset: the plugin's hooks answer both without a model call. Other utility requests that reach
+this provider fail by design (ARCHITECTURE §3.3), so `summary` must not be a Vibe model.
 
 The root `model` chooses the default model but discards a variant written there. Put the variant on the agent, or set
 it on the session with the `model` call below. Choose the smallest Vibe model discovery offers for the work, and the
-cheapest model your other provider offers for the utility agents; `ALLOWED_MODELS` in the rig is the binding list.
+cheapest model your other provider offers for `summary`; `ALLOWED_MODELS` in the rig is the binding list.
 
 #### Start the server
 
@@ -339,15 +338,15 @@ last user message, or any boundary with no entry to remove, falls back to a seed
 `"reason":"lineage"`, plus the notice in the answer. Both are correct outcomes; the check is which one the log reports
 and that the next answer arrives on that session.
 
-Compaction is OpenCode's own:
+Compaction starts in OpenCode, and the plugin's hook answers it:
 
 ```sh
 curl -sS -u "$AUTH" -H "$JSON" -d '{}' "$API/session/$S/compact"
 ```
 
-The summary no longer extends the user messages Vibe already delivered, so the next prompt re-seeds: expect
-`session.restarted` and the notice. Vibe's own compaction is separate and always on; it does not cross a host
-compaction boundary.
+The hook sends `/compact` to Vibe and returns Vibe's summary, so expect `session.compacted`. The next prompt continues
+the same Vibe session. When the plugin cannot place the checkpoint, it logs `compaction.unplaced` and re-seeds with
+`session.restarted` (ARCHITECTURE §3.4).
 
 ## Hot reload and the generation router
 
@@ -364,36 +363,3 @@ message saying nothing was sent. Each generation still owns its children, permis
 A reload still ends a running turn; the cached models are routed, the interrupted stream is not resumed. Set
 `OPENCODE_DISABLE_FILEWATCHER=1` on the OpenCode process to avoid the reload entirely, at the cost of hot reload. If
 you only want the new source in play, restart OpenCode; that is the reliable path for a local checkout.
-
-## Common pitfalls
-
-- **Expecting `opencode serve` to show plugin output.** It does not forward it. Read
-  `opencode-vibe-agent.log`, or use `--print-logs` for the live stderr stream.
-- **Treating the first prompt as a plugin check.** The plugin loads on the first prompt, so that turn can fail with
-  `provider.no-route` before the catalogue exists. `/api/provider` answering is not proof; select the model and post
-  again.
-- **Writing a variant on the root `model`.** It decodes and is discarded. Put it on the agent or use
-  `POST /api/session/<id>/model`.
-- **Pointing `title`, `compaction` or `summary` at a Vibe model.** Those requests fail by design; point them at a
-  non-Vibe model.
-- **Forgetting a spare retires.** `prestart` keeps one idle `vibe-acp` per location, and since 0.4.1 it sits on
-  `idleTimeout` (five minutes by default, `0` or `false` never retires). A run that waits longer than that pays a cold
-  start on the next message.
-- **Setting `containment` or `allowPayg` in a project `opencode.json`.** They are read only from the plugin's own
-  `vibe-agent.json` in the global config directory; the same key in a project file is ignored with a warning.
-- **Assuming Windows has containment by default.** A host without `bun:ffi` refuses to start a child unless
-  `containment: "taskkill"` is set, and that path gives up kill-on-close.
-- **Trying a Vibe slash command as the first message.** The session's first prompt carries the system seed, so
-  `/vibe-usage` and friends are answered as chat. Send anything else first.
-- **Steering when you meant to queue.** A message typed mid-turn cancels the running turn; the answer it was writing
-  is not resumed. Use `delivery: "queue"` for a message you may withdraw.
-- **Passing `/c/...` paths to file tools on Windows.** Vibe's Git Bash shell can resolve them outside the workspace and
-  asks for `external_directory` on `C:/c/...`; deny it, or the write lands outside the checkout.
-- **Publishing a moved tag.** The workflow checks the checked-out commit against the tag and the tag against
-  `package.json`. A tag that does not name that commit fails before anything is packed.
-- **Retrying a live run with another prompt.** The model budget assumes one prompt plus wake turns. Fix the rig or the
-  configuration and start a new run instead.
-- **Running `bun run test` from a subdirectory.** The `bunfig.toml` preload is not installed, so temp files land in the
-  real temp directory and can touch your own plugin log.
-- **Cleaning a test's temp root.** Do not. The preload's janitor and the next run's sweep own it; `mkdtempSync` needs
-  no teardown.

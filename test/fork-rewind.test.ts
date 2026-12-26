@@ -1268,7 +1268,7 @@ describe("native branch", () => {
     expect(extended?.journal).toEqual([{ covers: 2 }, { covers: 1 }])
 
     // The row carries ids and counts. The messages themselves stay out of it, which is
-    // what the README promises for every row this plugin writes.
+    // what docs/TROUBLESHOOTING.md promises for every row this plugin writes.
     const row = JSON.stringify(extended)
     for (const message of ["one", "two", "three"]) expect(row).not.toContain(message)
     await h.dispose()

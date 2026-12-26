@@ -129,7 +129,7 @@ describe("binary lookup", () => {
 // There is no provenance check beyond "absolute, canonical, a file": PATH
 // lookup trusts the user's PATH the way any CLI does, and the known install root
 // (the uv tool directory) is searched after the operator's own choices (Oracle
-// re-check 1 #9, README).
+// re-check 1 #9).
 describe("lookup roots", () => {
   test("the explicit option and VIBE_ACP_PATH come first", () => {
     const chosen = binDir()

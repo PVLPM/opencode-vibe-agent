@@ -5,7 +5,7 @@ runtime over ACP and hands every decision about permissions and model choice bac
 that boundary are easy to review.
 
 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) covers the repeating developer loops in detail: the scripted Vibe harness,
-live runs against a real OpenCode, hot reload, and the pitfalls that waste a day when you meet them cold.
+live runs against a real OpenCode, and hot reload.
 
 ## Setup
 
@@ -145,6 +145,10 @@ Two rules carry most of the design and are not negotiable by refactoring:
 - Windows is a first-class platform here, not an afterthought: test changes to process handling on both platforms if
   you can, and let CI catch it if you cannot.
 - Branches are human-facing (`docs/…`, `feat/…`, `fix/…`), commits are conventional and one concern each.
+- A change users can notice gets a `CHANGELOG.md` entry under `[Unreleased]`. Start with what they will see and link the
+  issue or pull request. Readers are technical, so give the cause, the affected platforms and versions, and the setting
+  names when they help. Function names, test runs and design history go in the commit body, and rules in
+  `docs/ARCHITECTURE.md`.
 
 ## Releasing
 
