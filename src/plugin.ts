@@ -252,7 +252,7 @@ export default Plugin.define({
       // implicit fallback — a mode that cannot start refuses its turns and says which mode to
       // use instead.
       const toolMode = merged.settings.toolMode ?? DEFAULT_TOOL_MODE
-      // What `"opencode"` mode changes about the child (spike Q1/Q2), merged on the one
+      // What `"opencode"` mode changes about the child (§4.6), merged on the one
       // environment every child of this activation is spawned with: a session, the spare and a
       // discovery child all carry it. `"vibe"` mode gets the user's own environment untouched.
       // The settings file's `env` goes under those levers, so it cannot undo the mode (§3.12).

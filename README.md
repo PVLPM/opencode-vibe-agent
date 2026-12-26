@@ -109,8 +109,8 @@ a prompt if it cannot confirm that Vibe is running on a Vibe plan.
 ## Side effects
 
 - A message sent while the model is working interrupts it. Queue the message instead if you want the current turn to finish.
-- Choosing a model or level here also changes the default your `vibe` command line uses
-  ([mistral-vibe#1704](https://github.com/mistralai/mistral-vibe/issues/1704)).
+- With Vibe older than 3.2.5, choosing a model or level here also changes the default your `vibe` command line uses.
+  `uv tool upgrade mistral-vibe` fixes that.
 - Each open OpenCode session has its own `vibe-acp` process, which stops after five idle minutes and starts again with your
   next message. The conversation is kept.
 

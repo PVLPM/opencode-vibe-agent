@@ -198,12 +198,12 @@ running.
 
 - While idle, the plugin applies `model`, then the thinking level, then `mode` with `set_config_option`, and checks the
   values Vibe returns.
-- The first negotiation of each child writes the model and level even when they already match, because Vibe keeps both
-  in the shared user configuration and another session may have changed them. The level is written again after a model
-  switch, a `session/load` or an unsolicited `config_option_update`. `mode` belongs to the session and is written only
-  when it differs.
+- The first negotiation of each child writes the model and level even when they already match, because Vibe before 3.2.5
+  keeps both in the shared user configuration and another session may have changed them. The level is written again
+  after a model switch, a `session/load` or an unsolicited `config_option_update`. `mode` belongs to the session and is
+  written only when it differs.
 - The level goes to the option ACP categorises as `thought_level`, whatever its id, falling back to `thinking`.
-- Vibe stores the model and level as the user's own defaults (§6).
+- Before 3.2.5, Vibe stores the model and level as the user's own defaults (§6).
 - On Windows, Vibe cannot replace `config.toml` while another process uses it. A write refused with
   `cannot write config file` is sent up to four more times, after 50, 100, 200 and 400 ms. Discovery does the same. Any
   other rejection is refused at once, and a stopped turn sends no further write.
@@ -315,7 +315,8 @@ again.
 - Only a success counts: `status: "completed"`, `outcome` absent or `"compacted"`, and no `error`. Each `toolCallId`
   counts once, including one the hook's own `/compact` produced. A replayed checkpoint does not count.
 - Each counted compaction makes the next prompt carry the system block again (§3.2). A runtime that sends no checkpoint
-  gives no sign, and its session may lose the instructions.
+  gives no sign, and its session may lose the instructions. Vibe does not document the checkpoint
+  ([mistral-vibe#2039](https://github.com/mistralai/mistral-vibe/issues/2039)).
 - A Vibe compaction is not mirrored into OpenCode's history. It happens inside a prompt, and no plugin surface can start
   a host compaction from inside a turn.
 
@@ -485,9 +486,9 @@ reported, because OpenCode has one `tokens` object per message.
 
 #### Discovery
 
-- Vibe stores every model a client selects as the user's default. Discovery therefore selects the model the session is
-  already on, which loads the remote catalogue without changing the setting. If the runtime names no current model, the
-  first advertised one is selected.
+- Before 3.2.5, Vibe stores every model a client selects as the user's default. Discovery therefore selects the model
+  the session is already on, which loads the remote catalogue without changing the setting. If the runtime names no
+  current model, the first advertised one is selected.
 - Models that list their levels in `_meta.thinking_levels` need no further write. For any other, discovery selects the
   model, reads its levels, and afterwards restores the original model. A refused restore logs `discovery.restore`. A
   host abort can prevent the restore.
@@ -758,7 +759,8 @@ how to call the tools.
 
 - names the denied tools, and every bridged tool with the Vibe tool it replaces;
 - says that a top-level call to `mcp_opencode_host.<tool>` is refused by Vibe, and that the call runs inside
-  `run_typescript` as `tools.mcp_opencode_host.<tool>`, with one literal example;
+  `run_typescript` as `tools.mcp_opencode_host.<tool>`, with one literal example
+  ([mistral-vibe#2037](https://github.com/mistralai/mistral-vibe/issues/2037));
 - says that a program has 60 s, so a long shell or subagent call needs its own program;
 - says that a background result arrives as a message.
 
@@ -779,9 +781,10 @@ The mode belongs to the child, because its environment is fixed at spawn. The sp
 
 - Both tool lists are needed. A Vibe agent profile replaces the allowlist, while the denylist is added to the profile's.
 - Vibe's tools stay registered and are denied per call. Nothing available removes them from the session
-  ([spike](spikes/0.5.0-native-mode.md), Q1 and Q8).
+  ([mistral-vibe#1552](https://github.com/mistralai/mistral-vibe/issues/1552)).
 - `VIBE_ENABLE_MCP=false` is never set, because it would disable the bridge too. The user's own MCP servers therefore
-  still start, and their connection errors appear in Vibe's output.
+  still start, and their connection errors appear in Vibe's output
+  ([mistral-vibe#2038](https://github.com/mistralai/mistral-vibe/issues/2038)).
 
 #### When the bridge is missing
 
@@ -843,7 +846,7 @@ Further rules:
 - OpenCode's prompts are left to the user.
 - A call with no result after 45 s (`BACKGROUND_AFTER_MS`) is answered as still running in OpenCode, and the model is
   told to end its turn. The result arrives later as a wake (§3.9). The number leaves a 15 s margin before Vibe's own
-  limit, measured at 60.08 s (spike Q5).
+  limit, measured at 60.08 s from the start of the call. Parking the call takes up to 1.9 s of that.
 - A call that was not started within 45 s is answered as not started, with a warning.
 - A `run_typescript` program has its own 60 s budget. When it runs out, the program stops before its next call, but a
   call already running keeps its own time.
@@ -960,9 +963,9 @@ own question form, so there is no second interface.
 
 Both modes:
 
-- Vibe stores the chosen model and level as the user's defaults, so an OpenCode session changes the `vibe` command
-  line's defaults. Vibe also writes its logs and migrations to its own home, and reads the user's configuration and
-  hooks from there.
+- Before 3.2.5, Vibe stores the chosen model and level as the user's defaults, so an OpenCode session changes the `vibe`
+  command line's defaults ([mistral-vibe#1704](https://github.com/mistralai/mistral-vibe/issues/1704)).
+- Vibe writes its logs and migrations to its own home, and reads the user's configuration and hooks from there.
 - An assistant answer edited in place is not noticed, because the user messages do not change.
 - History too long for the runtime is refused on every request (§3.4).
 - A long conversation holds two summaries, because a Vibe compaction is not mirrored into OpenCode (§3.3).
@@ -986,8 +989,11 @@ Both modes:
 
 `"opencode"` mode:
 
-- A native Vibe call cannot be stopped before it starts, because no tool list is reported ([draft
-  request](upstream/effective-tools-meta.md)). The denylist covers only the tools this version knows.
+- A native Vibe call cannot be stopped before it starts, because no tool list is reported
+  ([mistral-vibe#2036](https://github.com/mistralai/mistral-vibe/issues/2036)). The denylist covers only the tools this
+  version knows.
+- The user's own MCP servers still start, although their tools are hidden
+  ([mistral-vibe#2038](https://github.com/mistralai/mistral-vibe/issues/2038)).
 - Each bridged call costs one OpenCode request. A call answered at 45 s delivers its result one turn later, and is lost
   if the session ends or the plugin reloads.
 - OpenCode's `edit` and `write` have no undo per call. Its session snapshots and revert still apply.

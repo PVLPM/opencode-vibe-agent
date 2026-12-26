@@ -122,8 +122,8 @@ describe("the toolMode option", () => {
     expect(isToolMode(value)).toBe(expected)
   })
 
-  test("`opencode` mode sets the six levers the spike measured, and never VIBE_ENABLE_MCP", () => {
-    // docs/spikes/0.5.0-native-mode.md Q1/Q2: the allowlist is what keeps the session-declared
+  test("`opencode` mode sets its six variables, and never VIBE_ENABLE_MCP", () => {
+    // ARCHITECTURE §4.6: the allowlist is what keeps the session-declared
     // bridge advertised, the denylist is what still holds once an agent profile replaces
     // `enabled_tools`, and `VIBE_ENABLE_MCP=false` is absent because it marks every MCP server
     // disabled — the bridge included.
