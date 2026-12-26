@@ -6,7 +6,7 @@
 // The explicit option and `VIBE_ACP_PATH` are the operator's own choice. The
 // automatic roots are the known install locations plus the absolute entries of
 // the user's `PATH`: PATH lookup trusts the user's PATH like any CLI does, and
-// no further provenance check is attempted (Oracle re-check 1 #9, README).
+// no further provenance check is attempted (Oracle re-check 1 #9).
 //
 // Another tool's managed copy (`~/.t3/tools/mistral-vibe/…`) is deliberately not
 // searched: it is not the user's install, its version is not this plugin's to pin,
@@ -161,7 +161,7 @@ function refusal(path: string): UnusableReason {
  * a missing executable, a directory, a relative path, or one the filesystem will not
  * resolve. The decision stays `canonicalPath`'s, so the two can never disagree; this only
  * explains it, because a typo in `binary` used to read as a machine with no runtime at all
- * (README "Setup").
+ * (docs/CONFIGURATION.md).
  */
 function unusable(options: LocateOptions = {}): Unusable | undefined {
   const env = options.env ?? process.env

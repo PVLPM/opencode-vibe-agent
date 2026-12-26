@@ -3,7 +3,8 @@
 The design contract this package is written against. Source and test comments cite it as
 `ARCHITECTURE §x.y`, so section numbering is stable: adding a section means appending, not renumbering.
 
-The user-facing description lives in [README.md](../README.md).
+The user-facing description lives in [README.md](../README.md), with the details in [CONFIGURATION.md](CONFIGURATION.md),
+[USAGE.md](USAGE.md) and [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
 ## 1. Product
 
@@ -125,7 +126,7 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   behind it, because a retirement that armed its own replacement would rebuild the pile the clock exists to end. The
   next request in that location spawns a child or asks for a spare exactly as it does after a spare that exited, so
   what the retirement costs is one cold start there and nothing else. It is one idle process per activation until then
-  (README).
+  (CONFIGURATION.md).
 - One persistent ACP session per OpenCode session (`session/new`, `cwd` = the session directory).
   `clientCapabilities` advertises no fs or terminal, so Vibe keeps its native tools and reaches the workspace only
   through the tools it contains itself. The one capability this client can advertise is `elicitation.form`, and only
@@ -510,7 +511,7 @@ being sent — takes the history's user messages as proven in the prompt, in ord
 them as rendered too, which a host that stamps no message ids cannot check further. Recording is gated on Vibe taking
 the prompt: a refused prompt, a fence or a crash records neither `seen` nor `foreign`, so the next turn renders and
 sends the same delta rather than skipping history. Both are counts and ids, never the text those messages carried
-(§3.1, README).
+(§3.1, TROUBLESHOOTING.md).
 
 A delta cannot precede a command: Vibe runs one only when the prompt opens with it (§3.2), so a command request is
 answered alone. A command adds no message to Vibe's history, so the delta is still undelivered there; a later request,
@@ -1048,7 +1049,7 @@ tool checks for Vibe (shell command parsing and path extraction, web redirect ch
 Vibe performs without asking: in-workdir reads and search, allowlisted shell commands (even in `ask` mode), skills,
 todo, process output/list/stop, scratchpad reads, anything the user's Vibe config, skills or MCP servers allow, and
 everything the selected mode auto-approves (`accept-edits`: in-workdir edits; `smart-approve`: asks a Vibe utility
-model first; `auto-approve`: everything). The README states this at setup.
+model first; `auto-approve`: everything). The README states the gap at setup, and USAGE.md lists it.
 
 In `"opencode"` mode the question does not arise for a tool: every call is one OpenCode executes through its own tool,
 under its own permission assertion and dock (§4.6), so its rules decide. What Vibe still runs is what that mode leaves

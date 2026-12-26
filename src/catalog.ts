@@ -310,7 +310,7 @@ function option(options: readonly ConfigOption[], id: string): ConfigOption | un
  *
  * The mechanism decides, not the operator's Windows option: on POSIX `spawn` ignores
  * `containment` and the child is spawned detached, so its process group is the owner
- * (`runtime/process.ts`, README). Windows is a Job Object whose kill-on-close remains
+ * (`runtime/process.ts`). Windows is a Job Object whose kill-on-close remains
  * in effect, or `containment: "taskkill"`, which has none — that is the cost the opt-in
  * documents (ARCHITECTURE §3.5). Claiming kill-on-close there would present as enforced
  * something the operator traded away (`AGENTS.md`).

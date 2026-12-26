@@ -659,7 +659,7 @@ describe("a refresh reports what it published", () => {
 describe("a plugin option that cannot be a runtime", () => {
   test("a `binary` that is not a string is reported, not skipped", () => {
     // Falling through to VIBE_ACP_PATH and PATH here runs a runtime the user did not point
-    // at, and the activation looks like a working setup (README "Options").
+    // at, and the activation looks like a working setup (docs/CONFIGURATION.md).
     const failure = optionFailure({ binary: 42 })
     expect(failure?.reason).toBe("missing")
     expect(failure?.error).toContain("`binary`")

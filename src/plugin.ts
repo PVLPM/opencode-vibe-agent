@@ -186,7 +186,7 @@ export default Plugin.define({
       for (const warning of merged.warnings) notifier.notify("warning", warning)
       // An option that cannot name a runtime is reported before anything is looked up: a
       // fallback to `VIBE_ACP_PATH` or `PATH` would run an install the operator did not
-      // point at, and look like a working setup (§3.1, README "Options").
+      // point at, and look like a working setup (§3.1, docs/CONFIGURATION.md).
       const refused = optionFailure(merged.settings)
       // The `--version` probe runs inside Effect.promise: awaited, never blocking the
       // host's event loop while the runtime answers.
@@ -501,7 +501,7 @@ export default Plugin.define({
         })
       })
 
-      // Vibe's commands, listed as `/vibe-<name>` beside OpenCode's own (README), and the
+      // Vibe's commands, listed as `/vibe-<name>` beside OpenCode's own (docs/USAGE.md), and the
       // plugin's own refresh command: nothing is submitted for it, so it answers whichever
       // model the session is on — which is the case it exists for (§3.7).
       yield* registerCommands(
@@ -1466,7 +1466,7 @@ export function commandRaise(notifier: Pick<Notifier, "notify">): (notice: Comma
 }
 
 /**
- * Vibe's own slash commands, as the commands OpenCode lists (README "Vibe commands"):
+ * Vibe's own slash commands, as the commands OpenCode lists (docs/USAGE.md "Commands"):
  * each is registered as `vibe-<name>` and submits `/<name> <args>` into the session it
  * ran in. The delivery is the one OpenCode chose, unchanged: a steered command cancels
  * the running turn and a queued one waits, because that is the user's own choice.
@@ -1772,7 +1772,7 @@ export interface RuntimeOptions {
 
 /**
  * A plugin option that cannot name a runtime, as the resolution failure it is
- * (ARCHITECTURE §3.1, README "Options").
+ * (ARCHITECTURE §3.1, docs/CONFIGURATION.md).
  *
  * `binary` is documented as the absolute path of the executable and `args` as a list of
  * extra arguments. A value of another type used to fall through to `VIBE_ACP_PATH` and

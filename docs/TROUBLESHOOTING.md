@@ -1,0 +1,96 @@
+# Troubleshooting
+
+Start with the [log](#logs). It records which `vibe-acp` the plugin found and every warning since.
+
+## Common problems
+
+**The only model is `vibe-not-installed` or `vibe-outdated`.** The plugin found no `vibe-acp`, or one older than 3.2.2. Send
+the model any message to get the command that fixes it, then restart OpenCode. If Vibe is installed somewhere unusual, set
+[`binary`](CONFIGURATION.md#how-vibe-acp-is-found).
+
+**`Model unavailable`.** On a first start, wait a few seconds for discovery and send the message again. If Vibe has gained a
+model since, run `/vibe-refresh-models`.
+
+**"Sign in to Mistral", but `vibe` works in your shell.** OpenCode may not have the variables your shell sets, such as
+`VIBE_TOKEN_STORE`. Add them under [`env`](CONFIGURATION.md#environment-variables).
+
+**The plugin refuses turns because the tool bridge could not start.** It found no JavaScript runtime. Install Node.js or
+set [`bridgeBinary`](CONFIGURATION.md#settings). An empty `hostTools` list causes the same refusal.
+
+**OpenCode's tools are missing and an error asks you to reinstall Vibe.** Vibe's Python environment is incomplete. Quit
+OpenCode and run `uv tool install --force mistral-vibe`.
+
+**Vibe does not start on Windows and the log mentions containment.** The host has no `bun:ffi`. Read
+[Windows process handling](CONFIGURATION.md#windows-process-handling) before you change the setting.
+
+**A `/vibe-*` command is answered as chat.** Send another message first, then the command alone.
+
+**On Windows in `"vibe"` mode, OpenCode asks about a path like `C:/c/Users/...`.** The model used a Git Bash path. Deny it,
+or the file is written to `C:\c\...`.
+
+**`MCP server '<name>' failed to connect` appears in a reply.** That server is in `~/.vibe/config.toml`. Vibe starts it in
+both tool modes, so fix or remove it there.
+
+## Logs
+
+The log is `opencode-vibe-agent.log`, in OpenCode's log directory:
+
+| OS | Path |
+| --- | --- |
+| Linux, macOS | `~/.local/share/opencode/log/opencode-vibe-agent.log` |
+| Windows | `%USERPROFILE%\.local\share\opencode\log\opencode-vibe-agent.log` |
+
+`XDG_DATA_HOME` replaces `~/.local/share` on every platform. The file rotates at 1 MiB and keeps one backup.
+
+Warnings and errors also appear as notifications in the TUI, and in the desktop app from OpenCode 2.6.0.
+
+For more detail, start OpenCode with `VIBE_AGENT_DEBUG=1`. The log then records session, tool and permission events, but
+never prompts, file contents or credentials. [ARCHITECTURE §3.11](ARCHITECTURE.md#311-diagnostics) describes the format.
+
+When you [report a problem](https://github.com/PVLPM/opencode-vibe-agent/issues), include the `runtime.resolved` or
+`runtime.placeholder` line and anything after it.
+
+## Known limitations
+
+Waiting on Vibe:
+
+- Choosing a model or level in OpenCode changes the defaults of your `vibe` command line
+  ([#1704](https://github.com/mistralai/mistral-vibe/issues/1704)).
+- Calls to OpenCode's tools are limited to 60 seconds ([#1692](https://github.com/mistralai/mistral-vibe/issues/1692)). `"opencode"` mode
+  [works around it](USAGE.md#long-running-calls).
+- In `"opencode"` mode the model still sees some of Vibe's own tools, which costs a failed step when it tries one
+  ([#1552](https://github.com/mistralai/mistral-vibe/issues/1552)).
+- In `"opencode"` mode the plugin learns about a call to one of Vibe's own tools only when Vibe reports it, so it cannot
+  guarantee that a tool added by a newer Vibe never runs.
+- A session's tools are fixed when it opens. A tool added later is available in the next session.
+- An undo or fork that Vibe cannot represent starts a new Vibe session from the visible conversation.
+
+Waiting on OpenCode:
+
+- The TUI and `opencode run` do not report an unknown model to the plugin, so new Vibe models need `/vibe-refresh-models` or
+  the six-hourly refresh. Requests from the desktop app, web UI and SDK trigger a refresh by themselves.
+- If another provider is configured, OpenCode 2.6.0 may answer on a different model when a Vibe model is unavailable.
+- In `"vibe"` mode, permission requests are shown for the session rather than next to the tool call.
+
+By design:
+
+- In `"vibe"` mode, operations Vibe does not ask about [bypass OpenCode's rules](USAGE.md#permissions-in-vibe-mode).
+- A message sent mid-turn cancels the turn.
+- If `vibe-acp` crashes, the turn fails and is not retried.
+- The plugin refuses the organisation-managed Team plan.
+
+## Stored files
+
+| Location | Contents |
+| --- | --- |
+| OpenCode's plugin storage | The model list, and for each session its Vibe session id, message ids, counts and a hash. No message text. |
+| OpenCode's log directory | `opencode-vibe-agent.log` and one backup |
+| The system temp directory | Short-lived working directories, cleaned up automatically |
+| `~/.vibe`, or `VIBE_HOME` | Vibe's own settings, session logs and caches, written by Vibe |
+| The system keyring | Your Vibe credential, written by `vibe --setup` |
+
+## Removing the plugin
+
+Remove `opencode-vibe-agent` from `plugins` in your OpenCode configuration and restart. You can then delete
+`vibe-agent.json` and the log. Vibe and its settings in `~/.vibe` stay; if the plugin changed your default Vibe model, set it
+back in Vibe.

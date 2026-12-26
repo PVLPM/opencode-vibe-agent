@@ -688,7 +688,7 @@ describe("a command prompt", () => {
 
   test("a command as a session's first message stays inside the seed it opens", async () => {
     // The first prompt carries the system seed in front of the user's text, so it cannot
-    // open with a command. README "Vibe commands" says so; this is what keeps that true.
+    // open with a command. docs/USAGE.md "Commands" says so; this is what keeps that true.
     const h = harness({ turns: [[{ text: "a" }]] })
     await driveTurn(h.sessions, { prompt: userPrompt("/usage") })
 
