@@ -401,8 +401,7 @@ const CANCEL_SETTLE_MS = 5_000
 /**
  * How long a bridged call waits for OpenCode's own result before Vibe is told the call is
  * still running there (§4.6). Vibe abandons a bridged MCP call 60.08 s after it starts and
- * injection takes up to ~1.9 s, so 45 s keeps a 15 s margin
- * (`docs/spikes/0.5.0-native-mode.md:30-33`, `:160-163`).
+ * injection takes up to ~1.9 s, so 45 s keeps a 15 s margin.
  */
 const BACKGROUND_AFTER_MS = 45_000
 
@@ -5013,7 +5012,7 @@ export class Sessions {
   /**
    * Writes one option and requires the answer to confirm it. `settled` says a
    * matching value needs no write: true for the mode, which is the session's own,
-   * and for a model or level this session already wrote. Vibe keeps model and
+   * and for a model or level this session already wrote. Before 3.2.5 Vibe keeps model and
    * thinking in the shared user configuration, so a session that never wrote a
    * field inherits whatever another process saved there, and that pick can move
    * before this turn runs (§3.2, §6).
@@ -5452,7 +5451,7 @@ export class Sessions {
   /**
    * A native Vibe call in `"opencode"` mode, where Vibe's own tools are off. At its first
    * sighting it is indistinguishable from one on its way to a refusal — `in_progress`, no
-   * permission ask (spike Q8) — so it is judged here, where the outcome says which it was.
+   * permission ask — so it is judged here, where the outcome says which it was.
    * A refusal is the model's mistake and costs the call a failed part: either the policy's
    * (`tool_denied`) or the runtime's own argument check (`invalid_tool_call`), both of which
    * happen before the call runs. A call that ran means a layer above this plugin re-enabled
@@ -7175,7 +7174,7 @@ function strayRefused(tool: string): string {
  * a name it lists can still be attempted, and a call the runtime refuses before that gate is
  * not one that ran — so a call that did run is either a name it does not know — one a newer
  * Vibe added — or a layer above this plugin putting a tool back. Vibe offers no pre-turn tool
- * list to check (spike Q9), which is why this travels with both sentences that report one (D4).
+ * list to check (mistral-vibe#2036), which is why this travels with both sentences that report one (D4).
  */
 const STRAY_CAUSE_FIX =
   "The denylist still holds for " +

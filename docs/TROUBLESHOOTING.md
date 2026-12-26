@@ -54,12 +54,14 @@ When you [report a problem](https://github.com/PVLPM/opencode-vibe-agent/issues)
 
 Waiting on Vibe:
 
-- Choosing a model or level in OpenCode changes the defaults of your `vibe` command line
-  ([#1704](https://github.com/mistralai/mistral-vibe/issues/1704)).
+- With Vibe older than 3.2.5, choosing a model or level in OpenCode changes the defaults of your `vibe` command line
+  ([#1704](https://github.com/mistralai/mistral-vibe/issues/1704)). `uv tool upgrade mistral-vibe` fixes that.
 - Calls to OpenCode's tools are limited to 60 seconds ([#1692](https://github.com/mistralai/mistral-vibe/issues/1692)). `"opencode"` mode
   [works around it](USAGE.md#long-running-calls).
 - In `"opencode"` mode the model still sees some of Vibe's own tools, which costs a failed step when it tries one
   ([#1552](https://github.com/mistralai/mistral-vibe/issues/1552)).
+- In `"opencode"` mode the MCP servers in your Vibe configuration still start, although the model cannot use their tools
+  ([#2038](https://github.com/mistralai/mistral-vibe/issues/2038)).
 - In `"opencode"` mode the plugin learns about a call to one of Vibe's own tools only when Vibe reports it, so it cannot
   guarantee that a tool added by a newer Vibe never runs.
 - A session's tools are fixed when it opens. A tool added later is available in the next session.

@@ -1,4 +1,4 @@
-// The plugin surface (ARCHITECTURE §3.3, §3.7, §7): the two headers the `model.request`
+// The plugin surface (ARCHITECTURE §3.3, §3.5, §3.7): the two headers the `model.request`
 // hook marks, the retry veto, the session's own directory, the registered model
 // info, and the language model's fail-closed ingress.
 //

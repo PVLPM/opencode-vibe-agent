@@ -222,8 +222,8 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
   let failure: unknown
   let found: Discovery | undefined
   let restore: string | undefined
-  // Vibe persists every model a config write names into the user's own configuration
-  // (`vibe/acp/agent.py:1594-1602`, upstream mistral-vibe#1704), so a model made current to read
+  // Before 3.2.5 Vibe persists every model a config write names into the user's own configuration
+  // (mistral-vibe#1704), so a model made current to read
   // its levels is the user's setting changed. The restore is armed before the switch is sent
   // because the runtime writes before it answers. A host that stops discovery first is the one
   // exit that cannot hold: `onAbort` closes this connection, and a teardown must not wait.
