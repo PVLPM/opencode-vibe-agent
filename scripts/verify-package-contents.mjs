@@ -39,6 +39,9 @@ const runtimeFiles = async () => [
 ];
 const skillFiles = () => shippedFiles(".md", path.join(root, "skills"), "package/skills");
 
+const shippedDocs = ["ARCHITECTURE", "CONFIGURATION", "DEVELOPMENT", "TROUBLESHOOTING", "USAGE"].map(
+  (name) => `package/docs/${name}.md`,
+);
 const rootFiles = [
   "package/package.json",
   "package/README.md",
@@ -46,8 +49,7 @@ const rootFiles = [
   "package/NOTICE",
   "package/CONTRIBUTING.md",
   "package/CHANGELOG.md",
-  "package/docs/ARCHITECTURE.md",
-  "package/docs/DEVELOPMENT.md",
+  ...shippedDocs,
 ];
 const expected = new Set([...rootFiles, ...(await runtimeFiles()), ...(await skillFiles())]);
 
@@ -64,7 +66,7 @@ if (unexpected.length > 0) failures.push(`unexpected in the tarball: ${unexpecte
 // someone later widens `files`.
 const forbidden = [
   { label: "tests", test: (entry) => entry.startsWith("package/test/") },
-  { label: "internal docs", test: (entry) => entry.startsWith("package/docs/") && !["package/docs/ARCHITECTURE.md", "package/docs/DEVELOPMENT.md"].includes(entry) },
+  { label: "internal docs", test: (entry) => entry.startsWith("package/docs/") && !shippedDocs.includes(entry) },
   { label: "proof-of-concept scripts", test: (entry) => entry.startsWith("package/poc/") },
   { label: "release scripts", test: (entry) => entry.startsWith("package/scripts/") },
   { label: "workflows", test: (entry) => entry.startsWith("package/.github/") },

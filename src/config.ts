@@ -122,7 +122,7 @@ export const VIBE_COMMANDS: ReadonlyArray<{ name: string; description: string }>
 ]
 
 /**
- * The plugin's own command, beside Vibe's (README "Vibe commands").
+ * The plugin's own command, beside Vibe's (docs/USAGE.md "Commands").
  *
  * It is not one of `VIBE_COMMANDS`: nothing is submitted to Vibe, so it runs whichever model a
  * session is on — the model a request just failed for included — and answers with what the same

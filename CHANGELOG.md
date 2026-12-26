@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **The README is a short introduction.** Settings, usage and troubleshooting moved to `docs/CONFIGURATION.md`,
+  `docs/USAGE.md` and `docs/TROUBLESHOOTING.md`, which ship in the package.
+
 ### Fixed
 
 - **A message is no longer refused at the first failed save of the model choice (#98).** Every `vibe-acp` process shares
