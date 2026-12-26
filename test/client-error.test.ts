@@ -55,4 +55,23 @@ describe("an error a child raised", () => {
       await h.dispose()
     }
   }, 30_000)
+
+  test("Vibe's 'Sign in to Mistral to continue.' reaches the setup flow, not a dead end", async () => {
+    // Vibe 3.2.8 refuses an unauthenticated turn with UNAUTHENTICATED and this message
+    // (`vibe/acp/exceptions.py`). It carries none of the auth words the classification
+    // used to look for, so the refusal named the state but not the one action that fixes
+    // it; the guidance is what the user reads (§3.11).
+    const h = harness({
+      turns: [[{ failPrompt: "Sign in to Mistral to continue.", failCode: -32000 }]],
+    })
+    try {
+      const result = await h.settle({ prompt: userPrompt("go") })
+      // SAFETY: a rejected turn is an `Error`, which is what the rejection carries.
+      const message = String((result.error as Error).message)
+      expect(message).toContain("Mistral Vibe is not signed in")
+      expect(message).toContain("`vibe --setup`")
+    } finally {
+      await h.dispose()
+    }
+  }, 30_000)
 })
