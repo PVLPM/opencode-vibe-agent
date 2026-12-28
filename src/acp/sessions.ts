@@ -45,9 +45,9 @@ import { extendSummary, type CompactMessage } from "./compaction.ts"
 import { settles, stopAll, type SpawnSeam, type Teardown } from "../runtime/process.ts"
 import {
   AcpClient,
-  isAuthRefusal,
   levelId,
   rawFailureMessage,
+  UNAUTHENTICATED,
   type ConfigOption,
   type PermissionAnswer,
   type PermissionRequest,
@@ -7198,22 +7198,18 @@ function loadFailure(sessionId: string, error: unknown): ReopenRefused {
   // Vibe's raw message decides poison, before truncation and ahead of the busy regex: the
   // rejection can sit behind a long prefix, and that prefix can match `/locked/` ("blocked").
   const raw = rawFailureMessage(error)
-  // A load that failed for the sign-in state is not about the journal: no replay fixes it,
-  // and reseeding would only fail the same way. The sign-in is what the user restores, so
-  // the refusal names it and carries no recovery cause (§3.1, §3.11).
-  if (isAuthRefusal(`${raw ?? ""} ${text}`)) {
-    return new ReopenRefused(
-      `vibe-agent: the saved Vibe session ${sessionId} could not be reopened because Mistral Vibe is not ` +
-        `signed in (${text}). Run the official setup once, then retry: \`vibe --setup\` (or \`vibe\` and /login).`,
-      text,
-    )
-  }
   if (raw !== undefined && raw.includes("cannot be reconfigured after session creation")) {
     return new ReopenRefused(message, text, "poison")
   }
+  const code = (error as { code?: unknown } | undefined)?.code
+  // A sign-in refusal is not about the journal, and a new session would be refused too. The
+  // error already says what to run.
+  if (code === UNAUTHENTICATED && error instanceof Error) {
+    const refused = `vibe-agent: the saved Vibe session ${sessionId} could not be reopened. ${error.message}`
+    return new ReopenRefused(refused, text)
+  }
   // Read from the code and Vibe's own message only: `text` also carries the child's stderr, and
   // a word there such as "locked" must not replace a session nobody else holds.
-  const code = (error as { code?: unknown } | undefined)?.code
   if (code === SESSION_OPEN_ELSEWHERE || (raw !== undefined && HELD_ELSEWHERE.test(raw))) {
     return new ReopenRefused(
       `vibe-agent: the Vibe session ${sessionId} is owned by another live process (${text}). Close the other ` +

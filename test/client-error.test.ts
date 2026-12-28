@@ -17,7 +17,7 @@ describe("an error a child raised", () => {
         [
           {
             failPrompt: "upstream refused the turn",
-            failCode: -32000,
+            failCode: -31001,
             failData: { apiKey: "sk-abc123def456", mcp: { Authorization: "bearer abcdef" } },
           },
         ],
@@ -30,7 +30,7 @@ describe("an error a child raised", () => {
       // the shape it publishes: `code` when ACP gave one, and nothing else of its own.
       const error = result.error as Error & { code?: number; data?: unknown }
       // The code is a fact about where the failure happened and what may run next.
-      expect(error.code).toBe(-32000)
+      expect(error.code).toBe(-31001)
       // Nothing reads the bag, and it can hold what the runtime put in an MCP environment.
       expect(error.data).toBeUndefined()
       expect(Object.keys(error)).toEqual(["code"])
@@ -43,7 +43,7 @@ describe("an error a child raised", () => {
     // A live 401 printed the key itself. The message is what reaches the user, so the shape
     // rule has to catch it even though nothing named it and it is short (§5).
     const h = harness({
-      turns: [[{ failPrompt: "upstream 401: sk-abc123def456 rejected by the gateway", failCode: -32000 }]],
+      turns: [[{ failPrompt: "upstream 401: sk-abc123def456 rejected by the gateway", failCode: -32603 }]],
     })
     try {
       const result = await h.settle({ prompt: userPrompt("go") })
@@ -56,20 +56,39 @@ describe("an error a child raised", () => {
     }
   }, 30_000)
 
-  test("Vibe's 'Sign in to Mistral to continue.' reaches the setup flow, not a dead end", async () => {
-    // Vibe 3.2.8 refuses an unauthenticated turn with UNAUTHENTICATED and this message
-    // (`vibe/acp/exceptions.py`). It carries none of the auth words the classification
-    // used to look for, so the refusal named the state but not the one action that fixes
-    // it; the guidance is what the user reads (§3.11).
+  // Vibe answers every sign-in and API key refusal with -32000 (`vibe/acp/exceptions.py`),
+  // whatever the message says.
+  test.each(["Sign in to Mistral to continue.", "Vibe couldn't authenticate you. Update Vibe or sign in again."])(
+    "'%s' names the setup command and keeps its code",
+    async (refusal) => {
+      const h = harness({ turns: [[{ failPrompt: refusal, failCode: -32000 }]] })
+      try {
+        const { error } = await h.settle({ prompt: userPrompt("go") })
+        expect(error).toMatchObject({ code: -32000 })
+        expect(String(error)).toContain("Mistral Vibe is not signed in")
+        expect(String(error)).toContain("`vibe --setup`")
+      } finally {
+        await h.dispose()
+      }
+    },
+    30_000,
+  )
+
+  test("a sign-in word in the child's log does not make another failure a sign-in failure", async () => {
     const h = harness({
-      turns: [[{ failPrompt: "Sign in to Mistral to continue.", failCode: -32000 }]],
+      turns: [],
+      refuseConfig: {
+        configId: "model",
+        value: "test-model",
+        code: -32603,
+        message: "disk full",
+        stderr: "mcp server github: 401 Unauthorized",
+      },
     })
     try {
-      const result = await h.settle({ prompt: userPrompt("go") })
-      // SAFETY: a rejected turn is an `Error`, which is what the rejection carries.
-      const message = String((result.error as Error).message)
-      expect(message).toContain("Mistral Vibe is not signed in")
-      expect(message).toContain("`vibe --setup`")
+      const { error } = await h.settle({ prompt: userPrompt("go") })
+      expect(String(error)).toContain("disk full")
+      expect(String(error)).not.toContain("not signed in")
     } finally {
       await h.dispose()
     }

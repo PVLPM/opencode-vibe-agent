@@ -398,7 +398,7 @@ describe("delivery accounting", () => {
     const h = harness(
       {
         turns: [[{ text: "a" }, { exit: 1 }], [{ text: "b" }]],
-        load: { error: "Sign in to Mistral to continue." },
+        load: { error: "Sign in to Mistral to continue.", code: -32000 },
       },
       { storage: new MemoryStorage() },
     )
@@ -408,7 +408,9 @@ describe("delivery accounting", () => {
       // SAFETY: a refused turn is an `Error`, which is what the refusal carries.
       const message = String((refused.error as Error).message)
       expect(message).toContain("Mistral Vibe is not signed in")
-      expect(message).toContain("`vibe --setup`")
+      // Said once: the refusal arrives already carrying the guidance.
+      expect(message.match(/not signed in/g)).toHaveLength(1)
+      expect(message.match(/`vibe --setup`/g)).toHaveLength(1)
       expect(message).not.toContain("Start a new OpenCode session")
       // No reseed ran behind the refusal: the load was refused and nothing was opened after it.
       expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
@@ -3573,7 +3575,8 @@ describe("session control", () => {
   const denied = { configId: "model", value: "test-model", message: SAVE_DENIED }
 
   test("a save that fails once is sent again and the turn runs on the chosen model", async () => {
-    const h = harness({ turns: [[{ text: "a" }]], refuseConfig: { ...denied, times: 1 } })
+    // The log line stands for any child that has printed a sign-in word before the save.
+    const h = harness({ turns: [[{ text: "a" }]], refuseConfig: { ...denied, times: 1, stderr: "401 Unauthorized" } })
     await driveTurn(h.sessions, { prompt: userPrompt("one") })
     expect(writes(h, "model")).toEqual(["test-model", "test-model"])
     expect(selections(h)).toContain("model:test-model")

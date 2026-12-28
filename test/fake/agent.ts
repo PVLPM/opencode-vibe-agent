@@ -121,7 +121,7 @@
 //   { "mcpKill": true | "name" }    // kill the spawned MCP server, closing its
 //                                  // transport to the plugin mid-call
 //   { "failPrompt": "message", "failCode": -32603 }  // answer the in-flight prompt with
-//                                  // an error carrying that code (default -32000)
+//                                  // an error carrying that code (default -32603)
 //   { "spawnDescendant": "pid-file" }  // start a grandchild that outlives this one
 //   { "exit": 1 }                   // die now, as a crashed runtime does
 //   { "gate": "turn-may-end" }      // hold here until the test writes that marker
@@ -448,7 +448,7 @@ interface Step {
   /** Kill a spawned MCP server, closing its transport to the plugin. */
   readonly mcpKill?: string | boolean
   readonly failPrompt?: string
-  /** The code `failPrompt` answers with; `-32000` unless a test needs another one. */
+  /** The code `failPrompt` answers with; `-32603` unless a test needs another one. */
   readonly failCode?: number
   /** The error's `data`, which a runtime may use to carry detail a caller must not keep. */
   readonly failData?: unknown
@@ -649,6 +649,8 @@ interface Script {
   readonly trust?: string
   readonly load?: {
     readonly error?: string
+    /** The code `error` answers with; `-32603` unless a test needs another one. */
+    readonly code?: number
     /** Fail only the first `session/load` this child serves, as a transient read does. */
     readonly errorOnce?: boolean
     readonly replay?: ReadonlyArray<Step>
@@ -1328,7 +1330,7 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
       continue
     }
     if (step.failPrompt !== undefined) {
-      const error = { code: step.failCode ?? -32000, message: step.failPrompt }
+      const error = { code: step.failCode ?? -32603, message: step.failPrompt }
       send(step.failData === undefined ? { id: promptId, error } : { id: promptId, error: { ...error, data: step.failData } })
       continue
     }
@@ -1503,7 +1505,7 @@ async function handle(line: string): Promise<void> {
         // replacement child starts with the retry rather than the same failure.
         const attempt = counter(`load-attempt-${sessionId.replaceAll(/[^A-Za-z0-9_-]/g, "_")}`)
         if (script.load.errorOnce !== true || attempt === 0) {
-          send({ id, error: { code: -32000, message: script.load.error } })
+          send({ id, error: { code: script.load.code ?? -32603, message: script.load.error } })
           if (mcpDelay !== undefined) setTimeout(() => mcpSpawnAll(mcpServers), mcpDelay)
           return
         }
@@ -1555,7 +1557,7 @@ async function handle(line: string): Promise<void> {
       const source = String(params.sessionId)
       const entries = journalEntries(source)
       if (entries.length === 0) {
-        send({ id, error: { code: -32000, message: `Session not found: ${source}` } })
+        send({ id, error: { code: -32603, message: `Session not found: ${source}` } })
         return
       }
       // Vibe 3.2.0's ACP `ForkSessionRequest` has no `messageId`: the router
@@ -1895,7 +1897,7 @@ async function handle(line: string): Promise<void> {
       }
       if (script.hangAccount || reads >= (script.hangAccountAfter ?? Infinity)) return
       if (script.failAccount) {
-        send({ id, error: { code: -32000, message: "account unavailable" } })
+        send({ id, error: { code: -32603, message: "account unavailable" } })
         return
       }
       // Vibe builds the view from the session's *active* model, so a per-model

@@ -134,6 +134,12 @@ interface RequiredPermission {
   readonly label?: string
 }
 
+/**
+ * Vibe's `UnauthenticatedError` (`vibe/acp/exceptions.py`), ACP's `auth_required`: the code
+ * of every sign-in and API key refusal, however its message words it.
+ */
+export const UNAUTHENTICATED = -32000
+
 class AuthError extends Error {
   constructor(message: string) {
     super(message)
@@ -767,18 +773,6 @@ export function rawFailureMessage(error: unknown): string | undefined {
 }
 
 /**
- * Whether a child failure is the sign-in state itself (§3.11). Vibe 3.2.8 refuses an
- * unauthenticated request with "Sign in to Mistral to continue." (`vibe/acp/exceptions.py`
- * spells the state, not any auth word this classification used to look for), and the CLI
- * prints the same state as "Your Mistral sign-in has expired." on stderr. `text` is what
- * is read — the message and, where the caller has one, the child's own words beside it —
- * never the code: the code surviving is what admission reads.
- */
-export function isAuthRefusal(text: string): boolean {
-  return /missing api key|not signed in|unauthorized|credential|sign in to mistral|sign-in has expired/i.test(text)
-}
-
-/**
  * Every failure that reaches the user carries the method, a sanitised message and
  * (for setup problems) the one action that fixes it. Raw child output stays in the
  * bounded tail and never becomes the message itself.
@@ -787,11 +781,14 @@ function translate(method: string, error: unknown, stderr = ""): Error {
   const value = error as { code?: number; message?: string; data?: unknown }
   const raw = typeof value?.message === "string" ? value.message : typeof error === "string" ? error : undefined
   const text = sanitize(value?.message ?? error, 600)
-  if (isAuthRefusal(stderr.length === 0 ? text : `${text} ${stderr}`)) {
-    return new AuthError(
+  // The child's stderr is a log tail and takes no part: a sign-in word in it says nothing
+  // about why this request failed.
+  if (value?.code === UNAUTHENTICATED || /missing api key|not signed in|unauthorized|credential/i.test(text)) {
+    const refusal = new AuthError(
       `Mistral Vibe is not signed in (${text}). Run the official setup once, then retry: ` +
         "`vibe --setup` (or `vibe` and /login). This provider never reads or copies credentials.",
     )
+    return value?.code === undefined ? refusal : Object.assign(refusal, { code: value.code })
   }
   const suffix = text.length === 0 ? "" : `: ${text}`
   const detail = stderr.length === 0 ? "" : ` [stderr: ${stderr}]`
