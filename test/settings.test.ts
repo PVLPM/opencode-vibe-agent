@@ -64,6 +64,7 @@ describe("a settings file", () => {
       toolMode: "vibe",
       bridgeBinary: "/usr/local/bin/node",
       allowPayg: true,
+      paidUsageWarning: false,
       idleTimeout: 5,
       thinking: "low",
       thinkingByModel: { "deepseek-v4-1-flash-1017": "max" },
@@ -79,6 +80,7 @@ describe("a settings file", () => {
     expect(parsed.settings.bridgeBinary).toBe("/usr/local/bin/node")
     // The billing switch (§5) is a setting like the rest now that it has a meaning.
     expect(parsed.settings.allowPayg).toBe(true)
+    expect(parsed.settings.paidUsageWarning).toBe(false)
     // Minutes, kept as written: `0` and `false` are the off switch (§3.1).
     expect(parsed.settings.idleTimeout).toBe(5)
     // The level `Default` selects (§3.2), and the per-model overrides of it.
@@ -286,7 +288,7 @@ describe("what outranks what", () => {
     expect(file.warnings).toEqual(['"env" must be an object of variable names to string values, so it is ignored'])
   })
 
-  test.each(["containment", "allowPayg", "thinking", "thinkingByModel", "env"])(
+  test.each(["containment", "allowPayg", "paidUsageWarning", "thinking", "thinkingByModel", "env"])(
     "`%s` is read from the file alone",
     (key) => {
       // A cloned project's `opencode.json` can set plugin options, so a value that relaxes
@@ -299,6 +301,7 @@ describe("what outranks what", () => {
       })
       expect(resolved.settings.containment).toBeUndefined()
       expect(resolved.settings.allowPayg).toBeUndefined()
+      expect(resolved.settings.paidUsageWarning).toBeUndefined()
       expect(resolved.settings.thinking).toBeUndefined()
       expect(resolved.settings.thinkingByModel).toBeUndefined()
       expect(resolved.settings.env).toBeUndefined()

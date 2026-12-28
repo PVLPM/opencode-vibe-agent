@@ -131,8 +131,9 @@ cite it as `ARCHITECTURE §x.y`; if you change a rule, change the section and ke
 
 Two rules carry most of the design and are not negotiable by refactoring:
 
-- **Fail closed on credentials, billing and containment.** A budget view that cannot be read is not evidence that
-  pay-as-you-go is off, and a child that cannot be contained is never started.
+- **Fail closed on the user's billing limit and on containment.** `allowPayg: false` refuses when there is no usage
+  figure to apply it to, and a child that cannot be contained is never started. No account, plan or key is refused: Vibe
+  answers for its own credential.
 - **Nothing is presented as enforced that is not enforced.** Operations Vibe performs without asking never reach
   OpenCode's permission rules. Where a guarantee does not exist, the README says so.
 

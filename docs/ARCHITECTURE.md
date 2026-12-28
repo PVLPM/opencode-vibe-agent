@@ -34,8 +34,8 @@ The plugin does the integration OpenCode cannot do itself: provider registration
 relay, streaming, usage, cancellation, the tool bridge and process cleanup. Optional Vibe configuration stays with the
 user, through Vibe's own mechanisms.
 
-Out of scope: enforced read-only roles (§4.5), importing or syncing Vibe configuration, `generate` requests (§3.3),
-organisation-managed deployments (§5), and the ACP client's filesystem and terminal capabilities (§3.1).
+Out of scope: enforced read-only roles (§4.5), importing or syncing Vibe configuration, `generate` requests (§3.3), and
+the ACP client's filesystem and terminal capabilities (§3.1).
 
 ## 2. Principles
 
@@ -45,7 +45,7 @@ organisation-managed deployments (§5), and the ACP client's filesystem and term
    grant.
 3. OpenCode evaluates every approval request Vibe sends (§4). Nothing is presented as enforced that is not enforced, and
    what bypasses OpenCode is documented at setup.
-4. Fail closed only for credentials and billing (§5) and containment (§3.5). Everything else fails softly, with an
+4. Fail closed only for the user's own billing limit (§5) and containment (§3.5). Everything else fails softly, with an
    explanation. `containment: "taskkill"` is the one opt-out: it exists only on Windows and gives up the guarantee that
    a crashed host takes the process tree with it.
 5. No second permission engine, no agent harness, no dormant flags or modes.
@@ -86,8 +86,7 @@ organisation-managed deployments (§5), and the ACP client's filesystem and term
 - The child uses the user's own Vibe home (`~/.vibe` or `VIBE_HOME`). The plugin generates no home, tool policy or trust
   store.
 - Its environment is OpenCode's, then the settings file's `env` (§3.12), then the variables `"opencode"` mode sets
-  (§4.6), minus `MISTRAL_API_KEY`. Vibe selects the credential itself, possibly from its own `.env`, and §5 checks what
-  it selected.
+  (§4.6). Vibe selects the credential itself, exactly as it would in a terminal, `MISTRAL_API_KEY` included (§5).
 - `clientCapabilities` advertises no filesystem or terminal. The only capability advertised is `elicitation.form`, when
   the child can show a form in OpenCode's question dock (§4.7).
 
@@ -622,7 +621,7 @@ A server plugin has no surface of its own, so the server part registers an RPC t
 - The file is `vibe-agent.json` in OpenCode's global config directory: `OPENCODE_CONFIG_DIR` when set, even if empty,
   otherwise `<XDG_CONFIG_HOME|~/.config>/opencode`. Windows uses the same rule, not `%APPDATA%`.
 - A missing file means defaults. An unreadable one raises a warning that says so.
-- Every setting except the five below also works as a plugin option in `opencode.json`, and the file wins.
+- Every setting except the six below also works as a plugin option in `opencode.json`, and the file wins.
 
 These are read from the file only, because a cloned project's `opencode.json` can set plugin options. The same key there
 is ignored with a warning:
@@ -631,6 +630,7 @@ is ignored with a warning:
 | --- | --- |
 | `containment` | gives up kill-on-close (§3.5) |
 | `allowPayg` | can spend money (§5) |
+| `paidUsageWarning` | would silence a billing warning (§5) |
 | `env` | can point Vibe at another home, configuration or endpoint |
 | `thinking`, `thinkingByModel` | a project would override the user's own preference |
 
@@ -640,7 +640,7 @@ Accepted values:
 | --- | --- |
 | `binary`, `bridgeBinary` | a non-empty string |
 | `args` | an array of non-empty strings |
-| `prestart`, `allowPayg` | a boolean |
+| `prestart`, `allowPayg`, `paidUsageWarning` | a boolean |
 | `containment` | `"job"` or `"taskkill"` |
 | `toolMode` | `"opencode"` or `"vibe"` |
 | `hostTools` | an array of tool names, or `null` |
@@ -711,7 +711,7 @@ decide.
 
 The per-model option `mode` can be set per agent: `ask` (default), `accept-edits` (edits inside the workspace),
 `smart-approve` (a Vibe utility model decides first) or `auto-approve` (everything). `smart-approve` may use another
-provider and credential, outside §5's check.
+provider and credential, which §5's account read does not describe.
 
 ### 4.5 Roles
 
@@ -931,30 +931,44 @@ own question form, so there is no second interface.
 
 ## 5. Credentials and billing
 
-#### Checks before a prompt
+#### Accounts
 
 - Authentication stays in Vibe. The plugin never reads, stores or forwards a credential, identifies itself honestly to
-  Vibe, and has no paid-API fallback.
-- Before the first prompt of a Vibe session, and after a model change, the plugin reads `identity/read` and
-  `account/read`. Everything here must hold, and anything missing, malformed or unknown refuses the prompt:
-  - the identity has an id;
-  - the account status is `ready`;
-  - the plan kind is `chat`, and the plan is not `Team`, which is organisation-managed;
-  - the API key view is absent or has the scope `vibe`;
-  - the budget view has a `paygEnabled` that is a literal boolean.
-- A workspace or organisation in the identity is not a refusal, because personal accounts report them too.
+  Vibe, and has no paid-API fallback of its own.
+- The plugin is a bridge: it accepts whatever Vibe accepts. No plan, key scope, account status or identity refuses a
+  turn. Vibe runs it or raises its own error, and a credential error is answered with the way to sign in. Spending is
+  controlled in Mistral's admin dashboard.
+- Vibe takes `MISTRAL_API_KEY` from its environment before `~/.vibe/.env` and the key `vibe --setup` stores
+  (`vibe/utils/api_keys.py`, `api_key_sources`), so a variable in the host's environment selects the credential.
 
 #### Allowance
 
+- Before the first prompt of a Vibe session, and after a model change, the plugin reads `account/read`. A read that
+  fails or does not answer within 10 seconds leaves no reading, and the turn runs. An abort during the read cancels the
+  turn.
+- Only the budget view of a `ready` account on a `chat` plan is a usage figure. Vibe reports `budget: null` to an
+  organisation member without the `see_org_inference_usage` permission, for a plan with no budget and when its billing
+  read fails, and runs the turn itself. A field that is absent or of another type is left out of the reading, and Mistral
+  enforces the allowance.
+- The read before a prompt starts a new reading. After it, a reading without a usage figure leaves an earlier one in
+  place, unless the answer names another plan or `allowPayg` is `false`: that limit only ever uses the last answer.
 - `paygEnabled` is followed, not refused: a top-up the owner switched on is billed by Mistral once the subscription
   allowance is spent.
 - `budget.usagePercentage` and `budget.resetAt` are read again after every answered turn. The first reading at or past
   100% with the top-up on raises one notice per allowance period. Without a reset date, it is raised once per plugin
   generation.
+- A `ready` account on an `api` plan raises one warning per plugin generation: turns may be billed at API rates. It is not
+  raised under `allowPayg: false`, which refuses those turns. A model that is not on Mistral is answered `unavailable` and
+  raises nothing.
+- `paidUsageWarning: false` silences both notices. It never changes what is refused.
 - `allowPayg: false` refuses a turn while the last reading is at or past 100%, and names the setting and the reset day.
-  A reading whose reset day has passed is refreshed first, and if that fails the refusal stands.
-- That reading comes from the end of the previous turn, so one turn per period can cross the limit. The setting is
-  documented as an early refusal, not a guarantee.
+  A reading whose reset day has passed is refreshed first.
+- `allowPayg: false` also refuses while there is no usage figure, because the limit cannot be applied: on an API plan,
+  whose refusal says every turn is billed, and after a failed or empty read. A later turn reads the account again before
+  refusing.
+- The reading comes from the end of the previous turn, so one turn per period can cross the limit, and one turn can run
+  after the account changes. A compaction is not a turn, and the limit is not applied to it. The setting is documented as
+  an early refusal, not a guarantee.
 - With the top-up off, Mistral refuses an exhausted turn itself. The plugin replaces `You're out of Vibe allowance.`
   with a sentence that names the dashboard switch and the reset day. It matches the sentence because the plain rate
   limit has the same code, `-31001`.

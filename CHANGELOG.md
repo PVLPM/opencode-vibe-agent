@@ -10,6 +10,16 @@ All notable changes to this project are documented here. The format follows
 
 - **The README is a short introduction.** Settings, usage and troubleshooting moved to `docs/CONFIGURATION.md`,
   `docs/USAGE.md` and `docs/TROUBLESHOOTING.md`, which ship in the package.
+- **A `MISTRAL_API_KEY` in your environment now reaches Vibe, and may lead to API billing.** Vibe uses it instead of
+  your `vibe --setup` sign-in, whether it comes from OpenCode's environment or the `env` setting, and a key for an API plan
+  is billed at API rates. To keep using your subscription, unset the variable before starting OpenCode, remove it from the
+  `env` setting and from `~/.vibe/.env`. `"allowPayg": false` also refuses turns on an API plan.
+- **The plugin accepts whatever account Vibe accepts.** It no longer refuses a plan, key scope or account status, and no
+  longer checks your identity; Vibe reports its own errors. Set spending limits in Mistral's admin dashboard. When Vibe
+  runs on an API plan you get one warning, which `"paidUsageWarning": false` in `vibe-agent.json` turns off along with the
+  used-up allowance warning.
+- **`"allowPayg": false` refuses when there is no usage figure**, which includes API plans, models that are not on
+  Mistral and account reads that fail.
 
 ### Fixed
 
@@ -17,6 +27,8 @@ All notable changes to this project are documented here. The format follows
   `config.toml`, and on Windows Vibe cannot replace it while another process is using it. The plugin now sends the
   choice again, up to four more times within about a second. A `config.toml` that stays unwritable, such as a read-only
   one, is refused as before.
+- **Team plan accounts can use the plugin**, including an organisation member without permission to see usage, for whom
+  Vibe reports none: Mistral enforces the allowance.
 
 ## [0.5.3] — 2026-12-25
 

@@ -284,6 +284,10 @@ export interface SessionOptions {
    * the account, which is what Mistral does anyway.
    */
   readonly allowPayg?: boolean
+  /** The `paidUsageWarning` setting (§5): `false` silences both paid-use notices; refusals are unaffected. */
+  readonly paidUsageWarning?: boolean
+  /** A test seam in the same way as `cancelSettleMs`: absent is `ACCOUNT_READ_MS`. */
+  readonly accountReadMs?: number
   /**
    * The Mistral API price list, for the sessions whose runtime reports no charge of its own
    * (§3.6). Absent prices nothing, so a session's spend stays unmeasured rather than being
@@ -1132,6 +1136,9 @@ function seenOf(keys: ReadonlyArray<string>): Seen {
   return { count: keys.length, hash: hash(keys) }
 }
 
+/** One JSON value, as a stored row carries it. */
+type Json = typeof Schema.Json.Type
+
 /**
  * One stored row as a comparable string, keys sorted: a host may hand a row back with its keys in
  * another order, and that is the same row (§3.1). No row and an empty answer read the same.
@@ -1514,9 +1521,10 @@ function refusedLine(message: string): NoticeOptions {
   return { line: message.replace(/^vibe-agent: /, "") }
 }
 
+/** The one plan kind whose budget view is a usage figure (§5). */
 const SUBSCRIPTION_PLAN = "chat"
-const VIBE_KEY_SCOPE = "vibe"
-const ORGANISATION_PLAN_TITLE = "Team"
+/** The plan kind that is billed per turn at API rates, which is what the warning is about (§5). */
+const API_PLAN = "api"
 
 /**
  * What one `account/read` answer says about the allowance (§5): the share of the subscription
@@ -1531,36 +1539,31 @@ interface Balance {
   reset?: string
   /** `budget.paygEnabled`: whether usage past the allowance is billed to the top-up. */
   payg?: boolean
+  /** The plan kind of a `ready` account that is not on a subscription, which has no allowance here. */
+  otherPlan?: string
 }
 
 /**
- * The `budget` view decoded at the wire boundary, which is where §5 reads it: a number, an ISO
- * 8601 timestamp or `null`, and the top-up's setting, each optional because Vibe omits what a
- * plan has no figure for (`vibe/app_server/models.py:127-130`). Decoding rather than probing is
- * what makes a shape this build does not know *no reading* instead of a guess.
- *
- * `paygEnabled` is decoded on its own, because the one answer §5 refuses is a setting that is
- * not a literal boolean and the refusal names the value it did send (`PAYG_SETTING`).
+ * The `budget` view decoded at the wire boundary, which is where §5 reads it. Each field is
+ * decoded on its own in `readingOf`, so one of another type does not cost the others.
  */
 const BUDGET_VIEW = Schema.Struct({
-  usagePercentage: Schema.optional(Schema.NullOr(Schema.Number)),
-  resetAt: Schema.optional(Schema.NullOr(Schema.String)),
+  usagePercentage: Schema.optional(Schema.Json),
+  resetAt: Schema.optional(Schema.Json),
   paygEnabled: Schema.optional(Schema.Json),
 })
 
-/** The only two answers §5 acts on for the top-up: a literal `true` or a literal `false`. */
-const PAYG_SETTING = Schema.Literals([true, false])
-
 type BudgetView = typeof BUDGET_VIEW.Type
 
-/** The reading one decoded budget view states, with the top-up setting it carried. */
-function readingOf(view: BudgetView, payg: boolean | undefined): Balance {
+/** The reading one budget view states: a number, an ISO timestamp and a literal boolean (§5). */
+function readingOf(view: BudgetView): Balance {
   const balance: Balance = {}
-  const usage = view.usagePercentage ?? undefined
+  const usage = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.Number)(view.usagePercentage))
   if (usage !== undefined && Number.isFinite(usage)) balance.usage = usage
-  const reset = view.resetAt ?? undefined
+  const reset = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.String)(view.resetAt))
   // An ISO 8601 timestamp's calendar day is the part a user is told; anything else is no date.
   if (reset !== undefined && /^\d{4}-\d{2}-\d{2}/.test(reset)) balance.reset = reset.slice(0, 10)
+  const payg = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.Boolean)(view.paygEnabled))
   if (payg !== undefined) balance.payg = payg
   return balance
 }
@@ -1575,14 +1578,6 @@ function resetPassed(balance: Balance | undefined): boolean {
   return reset !== undefined && reset < new Date().toISOString().slice(0, 10)
 }
 
-/** One JSON value as Vibe's answer carried it, which is what a refusal has to name. */
-type Json = typeof Schema.Json.Type
-
-/** How a refusal names the setting Vibe sent instead of a boolean: `absent`, `null` or the value. */
-function namedSetting(value: Json | undefined): string {
-  return value === undefined ? "absent" : JSON.stringify(value)
-}
-
 /**
  * Vibe's usage-limit sentence (`vibe/acp/exceptions.py:124-137`). Its code (`-31001`) is shared
  * with the plain rate limit, whose sentence is `Rate limit exceeded …`, and the client keeps the
@@ -1591,101 +1586,21 @@ function namedSetting(value: Json | undefined): string {
 const OUT_OF_ALLOWANCE = /out of vibe allowance/i
 
 /**
- * The identity answer of §5: an account with an id. Every Mistral account reports a
- * workspace and an organisation, personal ones included (a live probe confirmed
- * it), so their presence is not a managed-deployment signal; the organisation
- * plan is refused in `decideAllowance` instead.
+ * What one `account/read` answer says about the allowance, as data (§5). Nothing is refused here:
+ * Vibe runs the turn or raises its own error. Only a `ready` chat account's budget view is a
+ * usage figure. Vibe answers `budget: null` to an organisation member without the permission to
+ * read usage, to a plan with no budget and to a billing read that failed; any other status
+ * (`vibe/app_server/_account.py:402-421`) states nothing.
  */
-export function requireIdentity(identity: Record<string, unknown>): void {
-  if (typeof identity.id !== "string" || identity.id.length === 0) {
-    throw new Refused("vibe-agent: Vibe's identity/read answer carries no identity, so the request is refused")
-  }
-}
-
-/**
- * The allowance gate of §5, as data: `status` `ready` (Vibe answers it only for its
- * own inference backend, `vibe/app_server/_account.py:402-421`), plan kind `chat`,
- * a Vibe-scoped or absent `apiKey`, and a budget view whose `paygEnabled` is a literal
- * boolean. Everything else fails closed before any prompt.
- *
- * The top-up's own value is followed, never refused: it is the account owner's setting, and
- * the allowance a turn draws on is theirs to choose (§5). What is refused is an answer the
- * plugin cannot read — no budget view, or a `paygEnabled` that is not a boolean — because
- * neither says which allowance the next turn spends, and following the account means reading
- * it. `allowPayg` is what refuses on the figure itself, which is the session's business.
- */
-export function decideAllowance(account: Record<string, unknown>): Balance {
-  if (account.status !== "ready") {
-    throw new Refused(
-      `vibe-agent: Vibe reports the account status ` +
-        `${typeof account.status === "string" ? `\`${account.status}\`` : "as unknown"} for the selected model, ` +
-        "so the request is refused before any inference. Vibe answers `unavailable` when the selected model's " +
-        "provider is not its Mistral inference backend, when no Mistral provider is configured, or when the " +
-        "account read failed; `unauthorized` and `missing_key` mean the credential was rejected or absent.",
-    )
-  }
+export function balanceOf(account: Record<string, unknown>): Balance {
+  if (account.status !== "ready") return {}
   const plan = account.plan
   const kind = plan && typeof plan === "object" ? (plan as Record<string, unknown>).kind : undefined
-  if (kind !== SUBSCRIPTION_PLAN) {
-    throw new Refused(
-      `vibe-agent: Vibe reports the plan kind ${typeof kind === "string" ? `\`${kind}\`` : "as missing"}, ` +
-        "but only the subscription chat plan (plan kind `chat`) on Vibe's official sign-in may run here. " +
-        "An API plan, Mistral Code or an unknown plan is billed to an allowance this provider never uses. " +
-        "Sign in with `vibe --setup` on a Vibe subscription account and retry.",
-    )
-  }
-  // Vibe names the chat plans Free, Pro, Student and Team (`_account.py:74-79`);
-  // Team is the organisation-managed plan, outside this provider's local scope.
-  const title = (plan as Record<string, unknown>).title
-  if (title === ORGANISATION_PLAN_TITLE) {
-    throw new Refused(
-      "vibe-agent: Vibe reports the Team plan, an organisation-managed deployment. This provider supports " +
-        "local, non-managed deployments only, so the request is refused.",
-    )
-  }
-  const apiKey = account.apiKey
-  if (apiKey !== undefined && apiKey !== null) {
-    const scope = typeof apiKey === "object" ? (apiKey as Record<string, unknown>).scope : undefined
-    if (scope !== VIBE_KEY_SCOPE) {
-      throw new Refused(
-        `vibe-agent: Vibe reports an API key with the scope ` +
-          `${typeof scope === "string" ? `\`${scope}\`` : "missing"}, so the request is refused. ` +
-          "Only a Vibe-scoped key (scope `vibe`) — what the official `vibe --setup` sign-in stores — or Vibe's " +
-          "own user token may run here; a workspace key or a Mistral Code key draws on another allowance.",
-      )
-    }
-  }
-  const budget = account.budget
-  if (!budget || typeof budget !== "object") {
-    throw new Refused(
-      "vibe-agent: Vibe could not read a budget view for this account, so which allowance a turn draws on " +
-        "cannot be established, and this provider refuses to run without it. Check the account at " +
-        "admin.mistral.ai, then retry. The account answer carried no budget view, which is what Vibe reports " +
-        "when its billing read fails or exceeds its grace period, and also when the plan has no Vibe budget to " +
-        "report.",
-    )
-  }
-  const view = Option.getOrUndefined(Schema.decodeUnknownOption(BUDGET_VIEW)(budget))
-  if (view === undefined) {
-    throw new Refused(
-      "vibe-agent: Vibe's budget view is a shape this build cannot read, so which allowance a turn draws on " +
-        "cannot be established, and this provider refuses to run without it. Upgrade the plugin, or check " +
-        "the account at admin.mistral.ai and retry.",
-    )
-  }
-  const payg = Option.getOrUndefined(Schema.decodeUnknownOption(PAYG_SETTING)(view.paygEnabled))
-  if (payg === undefined) {
-    throw new Refused(
-      "vibe-agent: Vibe reports no pay-as-you-go setting on this Mistral account " +
-        `(budget.paygEnabled is ${namedSetting(view.paygEnabled)}), and only a literal boolean says whether ` +
-        "usage past the allowance is billed. This provider follows the account's own setting and cannot " +
-        "follow one it cannot read, so the request is refused. Set the top-up's state for Vibe at " +
-        "admin.mistral.ai and retry.",
-    )
-  }
-  return readingOf(view, payg)
+  if (typeof kind !== "string") return {}
+  if (kind !== SUBSCRIPTION_PLAN) return { otherPlan: kind }
+  // A view that is absent, or no object, reads as one that states nothing.
+  return readingOf(Option.getOrElse(Schema.decodeUnknownOption(BUDGET_VIEW)(account.budget), () => ({})))
 }
-
 
 /** The one notice a spent allowance earns with the top-up on, once per period (§5). */
 const SPENT_NOTICE = "Your Vibe allowance is used up; turns are now paid from your top-up credit."
@@ -1701,6 +1616,32 @@ function paygOff(reset: string | undefined): string {
     (reset === undefined ? "Remove that setting." : `Remove that setting, or wait for the reset on ${reset}.`)
   )
 }
+
+/**
+ * What `allowPayg: false` refuses with when no reading carries a usage figure (§5): the limit
+ * cannot be applied to a figure Vibe does not report.
+ */
+const PAYG_OFF_UNREADABLE =
+  "vibe-agent: Vibe reports no usage for this account or model, so the `allowPayg: false` limit in vibe-agent.json " +
+  "cannot be applied. The read may have failed, so try sending the message again. If your sign-in was rejected, run " +
+  "`vibe --setup`. If your organisation hides usage, or the model is not on Mistral, turns run only without that setting."
+
+/** What `allowPayg: false` refuses with on an API plan (§5), which has no allowance to stop at. */
+const PAYG_OFF_API =
+  "vibe-agent: Vibe is using a Mistral API plan, which has no allowance to measure and bills every turn, so " +
+  "`allowPayg: false` in vibe-agent.json refuses it. Remove that setting to run the turn."
+
+/** The one warning a paid API plan earns per plugin generation (§5). */
+const API_NOTICE =
+  "Vibe is using a Mistral API plan, so turns may be billed at API rates, not to a Vibe subscription. " +
+  'Set "paidUsageWarning": false in vibe-agent.json to turn this warning off.'
+
+/**
+ * How long one account read may take. Vibe bounds its own network calls at a few seconds, but not
+ * the reads around them, so a reply that never comes is given up on rather than holding a turn.
+ * The read after a turn holds that turn's stream open, which is why this is short.
+ */
+const ACCOUNT_READ_MS = 10_000
 
 /**
  * What Vibe's usage-limit error is translated into (§5): the error says the allowance is out
@@ -1726,6 +1667,8 @@ export class Sessions {
    * notices the current period once more, which is the only reading a fresh process can have.
    */
   private readonly spentPeriods = new Set<string>()
+  /** Whether the API plan warning was raised (§5): once per plugin generation. */
+  private apiNoticed = false
   /** Sessions that were deleted: nothing may spawn for them again. */
   private readonly closed = new Set<string>()
   /**
@@ -3951,18 +3894,21 @@ export class Sessions {
       // very load carried, before any setting is written and before anything is sent.
       if (entry.unverified !== undefined) await this.confirm(entry, plan.all)
       const options = await this.control(client, entry, live, input)
-      await this.allowance(client, entry, live, input.model, options)
-      // A reading whose reset day has passed belongs to a period that is over (§5): with
-      // `allowPayg: false` the guard would refuse on it for the rest of the session, because
-      // a refused turn never runs and so never earns the read that follows it. Re-read first;
-      // a read that fails keeps the old reading, and the guard then refuses on it — the
-      // fail-closed side.
-      if (this.options.allowPayg === false && resetPassed(entry.balance)) await this.follow(client, entry, live)
+      const gated = await this.allowance(client, entry, live, input.model, options)
+      // With `allowPayg: false` the guard refuses on a reading whose reset day has passed, and on
+      // one with no usage figure (§5). A refused turn earns no follow read, so either would hold for
+      // the rest of the session: read again first. A figure the gate has just failed to get is not
+      // asked for twice in one turn.
+      const missing = !gated && entry.balance?.usage === undefined
+      if (this.options.allowPayg === false && (missing || resetPassed(entry.balance))) {
+        await this.follow(client, entry, live)
+      }
       // The allowance the gate read is what `allowPayg: false` refuses on (§5): after the
       // settings above are written and before anything is sent, so a refused turn dispatches
       // no prompt and leaves no more trace than the gate's own refusal does.
-      this.guard(entry)
+      // A turn stopped during that read is over, and has no refusal to report.
       if (live.fenced.value) return
+      this.guard(entry)
       // The mirror of the host's own compaction (§3.3): Vibe compacts the session before
       // this prompt, so what answers is a session that survives the checkpoint instead of
       // one rebuilding its context from the host's summary.
@@ -5087,9 +5033,10 @@ export class Sessions {
   }
 
   /**
-   * The §5 gate: the two whoami extensions before the first prompt of each Vibe
-   * session and after any effective model change. It runs after the model
-   * selection, so the account answer describes the session's active model.
+   * The account read before the first prompt of each Vibe session and after any effective model
+   * change (§5). It runs after the model selection, so the answer describes the session's active
+   * model. It refuses nothing: a read that fails leaves no usage figure, which only
+   * `allowPayg: false` acts on. Answers whether it read the account on this call.
    */
   private async allowance(
     client: AcpClient,
@@ -5097,41 +5044,29 @@ export class Sessions {
     live: Live,
     model: string,
     options: ReadonlyArray<ConfigOption>,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const effective = option(options, "model")?.currentValue
     const key = typeof effective === "string" && effective.length > 0 ? effective : model
-    if (entry.checkedModel === key) return
-    const sessionId = entry.vibeSessionId ?? ""
+    if (entry.checkedModel === key) return false
+    // An earlier figure is dropped first: it may be another account's, and `allowPayg: false`
+    // must not pass on it.
+    entry.balance = undefined
     try {
-      // The two reads answer different questions — who the account is, and what allowance the
-      // session's active model runs on — so neither waits for the other (§5). They are issued
-      // together, and the identity is still required before the account answer is read, so a
-      // failure reads the same down either route. The account's rejection is taken here rather
-      // than left to the eventual await, so a turn refused on the identity does not leave one
-      // behind as an unhandled rejection.
-      const identity = client.readIdentity(sessionId)
-      const account = client.readAccount(sessionId)
-      void account.catch(() => {})
-      requireIdentity(await identity)
-      // What this turn draws on, kept for the guard and for the read that follows the turn (§5):
-      // the gate answered a question about the credential and the plan, and it hands back the
-      // allowance it read on the way, so one answer serves both.
-      this.record(entry, decideAllowance(await account))
+      this.record(entry, balanceOf(await this.readAccount(client, entry.vibeSessionId ?? "")))
       this.note("allowance.checked", { sessionID: entry.sessionID, model: key })
     } catch (error) {
       if (live.fenced.value) throw cancelled()
-      // Every refusal here is §5's fail-closed gate, so each one is an error a user has to
-      // act on: reported through `notify` before it travels, because the stream error is the
-      // only other reading and a toast is the one that reaches a session they are not in.
-      if (error instanceof Refused) {
-        this.options.notify?.("error", error.message, refusedLine(error.message))
-        throw error
-      }
-      throw this.refuse(
-        `vibe-agent: the credential check failed, so the request is refused (${sanitize(error, 400)})`,
-      )
+      this.note("allowance.unread", { sessionID: entry.sessionID, reason: sanitize(error, 400) })
     }
     entry.checkedModel = key
+    return true
+  }
+
+  /** One `account/read`, bounded by `ACCOUNT_READ_MS`. */
+  private async readAccount(client: AcpClient, sessionId: string): Promise<Record<string, unknown>> {
+    const read = client.readAccount(sessionId)
+    if (await settles(read, this.options.accountReadMs ?? ACCOUNT_READ_MS)) return read
+    throw new Error("vibe-acp did not answer _account/read in time")
   }
 
   /**
@@ -5139,10 +5074,25 @@ export class Sessions {
    * readings go through here — the gate's, and the one after a turn — so a session that opens
    * past the allowance is noticed as well as one that crosses it, and the notice itself stays
    * once per period.
+   *
+   * Under `allowPayg: false` the last answer is the one that counts, so the limit never passes on
+   * a figure that may be another account's. Otherwise a reading with no usage figure and no other
+   * plan leaves the earlier one, whose reset day `explained` still names.
    */
   private record(entry: Entry, balance: Balance): void {
+    const silent = balance.usage === undefined && balance.otherPlan === undefined
+    if (silent && entry.balance?.usage !== undefined && this.options.allowPayg !== false) return
     entry.balance = balance
+    if (this.options.paidUsageWarning === false) return
+    this.apiNotice(balance)
     this.spentNotice(balance)
+  }
+
+  /** The API plan warning. `allowPayg: false` refuses those turns, so there is no bill to warn of. */
+  private apiNotice(balance: Balance): void {
+    if (balance.otherPlan !== API_PLAN || this.apiNoticed || this.options.allowPayg === false) return
+    this.apiNoticed = true
+    this.options.notify?.("warning", API_NOTICE)
   }
 
   /**
@@ -5162,15 +5112,18 @@ export class Sessions {
 
   /**
    * `allowPayg: false` (§5): the turn is refused before anything is sent while the last reading
-   * of the account says the allowance is spent. That reading is the previous turn's follow read
-   * — or the re-read a passed reset day earns — so a turn admitted just under 100% can still
-   * cross it: at most one per period. The refusal names the setting and the reset day instead of
-   * promising a bound it cannot keep.
+   * of the account says the allowance is spent, or while the last read gave no usage figure — an
+   * API plan and a failed read included. That reading is the previous turn's follow read, or the
+   * re-read before this guard, so a turn admitted just under 100% can still cross it, once per
+   * period. The refusal names the setting and the reset day instead of promising a bound it
+   * cannot keep.
    */
   private guard(entry: Entry): void {
     if (this.options.allowPayg !== false) return
     const balance = entry.balance
-    if (balance?.usage === undefined || balance.usage < 100) return
+    if (balance?.otherPlan === API_PLAN) throw this.refuse(PAYG_OFF_API)
+    if (balance?.usage === undefined) throw this.refuse(PAYG_OFF_UNREADABLE)
+    if (balance.usage < 100) return
     throw this.refuse(paygOff(balance.reset))
   }
 
@@ -5178,19 +5131,17 @@ export class Sessions {
    * The account again, after a turn that dispatched a prompt (§5): what a turn spent is only
    * visible in the allowance afterwards, so this is the reading that notices the allowance
    * running out, and it is the one the next turn's guard reads. Best-effort by design — a fenced
-   * turn, a child that is gone or a read that failed leaves the previous reading in place, and
-   * nothing about the turn fails on a read that could not happen (§2.4).
+   * turn, a child that is gone or a read that failed never fails the turn (§2.4). A failed read
+   * leaves the previous reading, except under `allowPayg: false`, where the next turn reads again.
    */
   private async follow(client: AcpClient, entry: Entry, live: Live): Promise<void> {
     if (live.fenced.value) return
     const sessionId = entry.vibeSessionId
     if (sessionId === undefined) return
     try {
-      // The same decode and the same checks the gate runs: an account that no longer passes §5
-      // is no reading to follow, and the previous one stands.
-      this.record(entry, decideAllowance(await client.readAccount(sessionId)))
+      this.record(entry, balanceOf(await this.readAccount(client, sessionId)))
     } catch {
-      // The last reading stands. Mistral is the one that refuses a turn this build did not.
+      if (this.options.allowPayg === false) entry.balance = undefined
     }
   }
 
