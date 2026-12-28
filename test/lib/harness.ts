@@ -248,6 +248,10 @@ export interface HarnessOptions {
    * the key does.
    */
   readonly allowPayg?: boolean
+  /** `paidUsageWarning` from `vibe-agent.json` (§5): `false` silences both paid-use notices. */
+  readonly paidUsageWarning?: boolean
+  /** How long an account read may take, for the hung-read cases. */
+  readonly accountReadMs?: number
   /**
    * How long a session may sit idle before its child is retired (ARCHITECTURE §3.1), in
    * milliseconds as the setting resolves to. Absent or `0` never retires, so a case that
@@ -362,7 +366,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
   // Every refusal this part reports, in the shape the plugin's notifier is handed: the level,
   // the sentence a surface shows, and the line override when there is one.
   const notified: Notified[] = []
-  // The user's own environment, plus the one variable the scrub must drop — and, in
+  // The user's own environment, plus a `MISTRAL_API_KEY` Vibe is handed as is — and, in
   // `"opencode"` mode, the levers activation would add, so a case can read what the child got
   // (ARCHITECTURE §4.6). A case that passes `env` is read as written.
   const env: NodeJS.ProcessEnv =
@@ -408,6 +412,8 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     ...(options.forms === undefined ? undefined : { forms: formSourceOf(options.forms) }),
     ...(options.elicitationTimeoutMs === undefined ? undefined : { elicitationTimeoutMs: options.elicitationTimeoutMs }),
     ...(options.allowPayg === undefined ? undefined : { allowPayg: options.allowPayg }),
+    ...(options.paidUsageWarning === undefined ? undefined : { paidUsageWarning: options.paidUsageWarning }),
+    ...(options.accountReadMs === undefined ? undefined : { accountReadMs: options.accountReadMs }),
     ...(options.idleTimeoutMs === undefined ? undefined : { idleTimeoutMs: options.idleTimeoutMs }),
     notify: (level, message, overrides) => {
       // One entry per refusal: the level and sentence a surface shows, and the line when it

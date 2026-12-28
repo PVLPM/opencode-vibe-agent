@@ -78,5 +78,5 @@ from two OpenCode processes.
 | `--keep` | keeps the run directory after a clean run; a failed run always keeps it |
 | `--out <dir>`, `--port <n>` | where runs go, and the first of the two server ports |
 
-It exits 1 when a check fails. The plugin copy answers Vibe's identity and account reads itself, so sign-in and the
+It exits 1 when a check fails. The plugin copy answers Vibe's account read itself, so sign-in and the
 allowance check are not tested, and neither are real answers, tool calls or background results.

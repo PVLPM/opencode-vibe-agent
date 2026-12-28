@@ -26,7 +26,8 @@ An unknown key or a value of the wrong type is ignored with a warning, and the r
 | `hostTools` | every tool OpenCode offers | A list of the OpenCode tools to pass to Vibe. See [Limiting the tools](#limiting-the-tools). |
 | `thinking` † | the model's strongest level | The reasoning level used when you pick `Default`. `null` keeps the level set in Vibe. |
 | `thinkingByModel` † | none | The same, per model id: `{ "zai-glm-5-3-flash": "low" }`. |
-| `allowPayg` † | follows your account | `false` refuses a turn once the Vibe allowance is spent, even with pay-as-you-go on. |
+| `allowPayg` † | follows your account | `false` refuses a turn once the Vibe allowance is spent, even with pay-as-you-go on, and when there is no usage figure, as on an API plan. |
+| `paidUsageWarning` † | `true` | `false` turns off the two paid-use warnings: Vibe is on an API plan, and the allowance is used up and turns are paid from top-up credit. It never changes what is refused. |
 | `idleTimeout` | `5` | Minutes before an idle session's `vibe-acp` process is stopped. `0` or `false` keeps it running. |
 | `prestart` | `true` | Keeps one `vibe-acp` process ready so the first message starts faster. |
 | `binary` | found automatically | Absolute path to `vibe-acp`. |
@@ -75,7 +76,8 @@ so add the ones Vibe needs:
 
 - Values must be strings. One invalid entry causes the whole `env` setting to be ignored.
 - `PATH` replaces the inherited value.
-- `MISTRAL_API_KEY` is always removed.
+- `MISTRAL_API_KEY` reaches Vibe, whether it comes from here or from OpenCode's environment. Vibe then uses it instead
+  of the `vibe --setup` sign-in; see [Accounts and billing](#accounts-and-billing).
 - In `"opencode"` mode, the variables that turn off Vibe's own tools take precedence.
 - `env` does not affect how the plugin finds `vibe-acp`. Use `binary` for that.
 
@@ -166,14 +168,24 @@ It is set per model in `opencode.json`, and every agent using the model gets it:
 }
 ```
 
-## Account checks
+## Accounts and billing
 
-Before a session's first prompt, and after a model change, the plugin asks Vibe which account and credential it is using.
-It sends the prompt only if all of these hold:
+The plugin accepts whatever account and credential Vibe accepts: any plan, any key scope. Vibe runs the turn or reports its
+own error, and spending limits are set in Mistral's admin dashboard.
 
-- the account is on a Vibe plan, free tier included, and not the Team plan
-- the selected model runs on Vibe's own backend
-- the credential is the one Vibe's sign-in stores
-- the pay-as-you-go setting can be read
+Which credential Vibe uses when it has several:
 
-If pay-as-you-go is on and a turn goes past the allowance, you get one warning per allowance period.
+1. `MISTRAL_API_KEY` in its environment, from OpenCode's environment or the `env` setting
+2. `MISTRAL_API_KEY` in `~/.vibe/.env`
+3. the key `vibe --setup` stored in the system keyring
+
+So a variable left in your shell replaces your subscription sign-in. This is the order for API keys. Vibe's opt-in browser
+sign-in is used instead of a key in `~/.vibe/.env`, and can be set to ignore the shell variable too.
+
+Before a session's first prompt, after a model change and after each turn, the plugin asks Vibe which plan it is on and
+how much of the allowance is used. When the plan is an API plan you get one warning; when pay-as-you-go is on and a turn
+went past the allowance, one warning per allowance period. `paidUsageWarning: false` turns both off.
+
+`allowPayg: false` refuses a turn when the allowance is spent, and when there is no usage figure to apply it to: on an API
+plan, on a model that does not run on Mistral, when Vibe reports no usage for your account, and when the account cannot be
+read. It does not cover compaction, which also uses the model.

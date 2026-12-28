@@ -18,8 +18,8 @@
 //   POSIX   — the child is spawned detached, so its pid is its process group id
 //             and the whole group is signalled even after the root exited.
 //
-// The child environment is the user's own, minus `MISTRAL_API_KEY` (ARCHITECTURE §3.1):
-// Vibe selects its credential itself, and §5 checks what it selected.
+// The child environment is the user's own (ARCHITECTURE §3.1): Vibe selects its credential
+// from it exactly as it would in a terminal.
 
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process"
 import { statSync } from "node:fs"
@@ -205,22 +205,6 @@ function exitObservationMs(remaining: number): number {
   return Math.max(remaining, EXIT_OBSERVATION_MS)
 }
 
-/**
- * The child environment (ARCHITECTURE §3.1): the user's own, minus `MISTRAL_API_KEY`.
- * Vibe still selects the credential itself — it may load its own home `.env` —
- * and §5 checks what it selected, so this is a scrub, not a guarantee. Dropping
- * a name is not reading a secret: no value is ever inspected here.
- */
-function childEnv(base: NodeJS.ProcessEnv): Record<string, string> {
-  const env: Record<string, string> = {}
-  for (const [key, value] of Object.entries(base)) {
-    if (value === undefined) continue
-    if (key.toUpperCase() === "MISTRAL_API_KEY") continue
-    env[key] = value
-  }
-  return env
-}
-
 export interface Spawned {
   readonly child: ChildProcess
   readonly job?: Job
@@ -306,7 +290,8 @@ export function spawn(input: SpawnInput, seam: SpawnSeam = {}): Spawned {
   }
   const child = nodeSpawn(input.binary, [...(input.args ?? [])], {
     cwd: input.cwd,
-    env: childEnv(input.env),
+    // Node and Bun both leave a variable whose value is `undefined` out of the child.
+    env: input.env,
     stdio: ["pipe", "pipe", "pipe"],
     shell: false,
     windowsHide: true,

@@ -38,7 +38,7 @@ function input(args: string[]): SpawnInput {
       PATH: process.env.PATH ?? "",
       SYSTEMROOT: process.env.SYSTEMROOT ?? "",
       // Each child the suite starts inherits the run root, so nothing can write to the
-      // machine's own temp directory by accident; `childEnv` drops an unset name.
+      // machine's own temp directory by accident; an unset name is left out of the child.
       TMPDIR: process.env.TMPDIR,
       TEMP: process.env.TEMP,
       TMP: process.env.TMP,
