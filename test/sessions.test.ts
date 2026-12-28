@@ -390,6 +390,36 @@ describe("delivery accounting", () => {
     await h.dispose()
   })
 
+  test("an unauthenticated reopen names the sign-in, not a fresh session", async () => {
+    // Vibe 3.2.8 answers an unauthenticated `session/load` with UNAUTHENTICATED and this
+    // message (`vibe/acp/exceptions.py`). The reopen is not about the journal, so the
+    // refusal must name the one thing that fixes it — the sign-in — rather than sending
+    // the user to start over, and it must carry no recovery cause a reseed would take.
+    const h = harness(
+      {
+        turns: [[{ text: "a" }, { exit: 1 }], [{ text: "b" }]],
+        load: { error: "Sign in to Mistral to continue.", code: -32000 },
+      },
+      { storage: new MemoryStorage() },
+    )
+    try {
+      await h.settle({ prompt: userPrompt("one") })
+      const refused = await h.settle({ prompt: conversation("one", "two") })
+      // SAFETY: a refused turn is an `Error`, which is what the refusal carries.
+      const message = String((refused.error as Error).message)
+      expect(message).toContain("Mistral Vibe is not signed in")
+      // Said once: the refusal arrives already carrying the guidance.
+      expect(message.match(/not signed in/g)).toHaveLength(1)
+      expect(message.match(/`vibe --setup`/g)).toHaveLength(1)
+      expect(message).not.toContain("Start a new OpenCode session")
+      // No reseed ran behind the refusal: the load was refused and nothing was opened after it.
+      expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
+      expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+    } finally {
+      await h.dispose()
+    }
+  }, 30_000)
+
   test("a teardown that never finishes reports the refusal and leaves no in-flight marker", async () => {
     const { h, storage } = await afterCrash({ refusals: "always" })
 
@@ -3545,7 +3575,8 @@ describe("session control", () => {
   const denied = { configId: "model", value: "test-model", message: SAVE_DENIED }
 
   test("a save that fails once is sent again and the turn runs on the chosen model", async () => {
-    const h = harness({ turns: [[{ text: "a" }]], refuseConfig: { ...denied, times: 1 } })
+    // The log line stands for any child that has printed a sign-in word before the save.
+    const h = harness({ turns: [[{ text: "a" }]], refuseConfig: { ...denied, times: 1, stderr: "401 Unauthorized" } })
     await driveTurn(h.sessions, { prompt: userPrompt("one") })
     expect(writes(h, "model")).toEqual(["test-model", "test-model"])
     expect(selections(h)).toContain("model:test-model")

@@ -47,6 +47,7 @@ import {
   AcpClient,
   levelId,
   rawFailureMessage,
+  UNAUTHENTICATED,
   type ConfigOption,
   type PermissionAnswer,
   type PermissionRequest,
@@ -7200,9 +7201,15 @@ function loadFailure(sessionId: string, error: unknown): ReopenRefused {
   if (raw !== undefined && raw.includes("cannot be reconfigured after session creation")) {
     return new ReopenRefused(message, text, "poison")
   }
+  const code = (error as { code?: unknown } | undefined)?.code
+  // A sign-in refusal is not about the journal, and a new session would be refused too. The
+  // error already says what to run.
+  if (code === UNAUTHENTICATED && error instanceof Error) {
+    const refused = `vibe-agent: the saved Vibe session ${sessionId} could not be reopened. ${error.message}`
+    return new ReopenRefused(refused, text)
+  }
   // Read from the code and Vibe's own message only: `text` also carries the child's stderr, and
   // a word there such as "locked" must not replace a session nobody else holds.
-  const code = (error as { code?: unknown } | undefined)?.code
   if (code === SESSION_OPEN_ELSEWHERE || (raw !== undefined && HELD_ELSEWHERE.test(raw))) {
     return new ReopenRefused(
       `vibe-agent: the Vibe session ${sessionId} is owned by another live process (${text}). Close the other ` +

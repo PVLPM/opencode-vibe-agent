@@ -134,6 +134,12 @@ interface RequiredPermission {
   readonly label?: string
 }
 
+/**
+ * Vibe's `UnauthenticatedError` (`vibe/acp/exceptions.py`), ACP's `auth_required`: the code
+ * of every sign-in and API key refusal, however its message words it.
+ */
+export const UNAUTHENTICATED = -32000
+
 class AuthError extends Error {
   constructor(message: string) {
     super(message)
@@ -775,11 +781,14 @@ function translate(method: string, error: unknown, stderr = ""): Error {
   const value = error as { code?: number; message?: string; data?: unknown }
   const raw = typeof value?.message === "string" ? value.message : typeof error === "string" ? error : undefined
   const text = sanitize(value?.message ?? error, 600)
-  if (/missing api key|not signed in|unauthorized|credential/i.test(text)) {
-    return new AuthError(
+  // The child's stderr is a log tail and takes no part: a sign-in word in it says nothing
+  // about why this request failed.
+  if (value?.code === UNAUTHENTICATED || /missing api key|not signed in|unauthorized|credential/i.test(text)) {
+    const refusal = new AuthError(
       `Mistral Vibe is not signed in (${text}). Run the official setup once, then retry: ` +
         "`vibe --setup` (or `vibe` and /login). This provider never reads or copies credentials.",
     )
+    return value?.code === undefined ? refusal : Object.assign(refusal, { code: value.code })
   }
   const suffix = text.length === 0 ? "" : `: ${text}`
   const detail = stderr.length === 0 ? "" : ` [stderr: ${stderr}]`

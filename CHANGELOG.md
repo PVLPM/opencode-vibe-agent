@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A sign-in refusal from Vibe now tells you to run `vibe --setup` (#103).** Vibe 3.2.8 and newer can answer "Sign in
+  to Mistral to continue.", which the plugin passed on without saying how to sign in, and a saved session that could not
+  be reopened for that reason told you to start a new OpenCode session. The plugin now recognises the refusal by Vibe's
+  error code.
+
+### Thanks
+
+@br4vesirrobin for reporting the refusal and writing the fix (#103).
+
 ## [0.5.4] — 2026-12-28
 
 ### Changed
