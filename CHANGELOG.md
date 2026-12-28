@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.4] — 2026-12-28
+
 ### Changed
 
 - **The README is a short introduction.** Settings, usage and troubleshooting moved to `docs/CONFIGURATION.md`,
@@ -29,6 +31,10 @@ All notable changes to this project are documented here. The format follows
   one, is refused as before.
 - **Team plan accounts can use the plugin**, including an organisation member without permission to see usage, for whom
   Vibe reports none: Mistral enforces the allowance.
+
+### Thanks
+
+The Reddit user who reported that the Team plan was refused, for the report.
 
 ## [0.5.3] — 2026-12-25
 
