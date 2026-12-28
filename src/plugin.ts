@@ -358,6 +358,8 @@ export default Plugin.define({
         // The billing switch (§5), from the file alone: `false` refuses a turn while the
         // account's allowance is spent, and a missing key follows the account.
         allowPayg: merged.settings.allowPayg ?? true,
+        // Whether paid use is warned about (§5), from the file alone like the switch above.
+        paidUsageWarning: merged.settings.paidUsageWarning ?? true,
         // What a session is measured at when the runtime reports no charge of its own (§3.6).
         prices: { price: (modelID) => prices.price(modelID) },
         // How long a session may have nothing to do before its child is retired (§3.1),

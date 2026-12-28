@@ -11,6 +11,10 @@ the model any message to get the command that fixes it, then restart OpenCode. I
 **`Model unavailable`.** On a first start, wait a few seconds for discovery and send the message again. If Vibe has gained a
 model since, run `/vibe-refresh-models`.
 
+**Turns are billed to an API plan, or a warning says Vibe uses one.** A `MISTRAL_API_KEY` in OpenCode's environment, the
+`env` setting or `~/.vibe/.env` takes the place of your `vibe --setup` sign-in. Remove it and restart OpenCode. See
+[Accounts and billing](CONFIGURATION.md#accounts-and-billing).
+
 **"Sign in to Mistral", but `vibe` works in your shell.** OpenCode may not have the variables your shell sets, such as
 `VIBE_TOKEN_STORE`. Add them under [`env`](CONFIGURATION.md#environment-variables).
 
@@ -79,7 +83,6 @@ By design:
 - In `"vibe"` mode, operations Vibe does not ask about [bypass OpenCode's rules](USAGE.md#permissions-in-vibe-mode).
 - A message sent mid-turn cancels the turn.
 - If `vibe-acp` crashes, the turn fails and is not retried.
-- The plugin refuses the organisation-managed Team plan.
 
 ## Stored files
 

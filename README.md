@@ -19,7 +19,7 @@ instead.
 - OpenCode 2.4.2 or later. Desktop notifications need 2.6.0.
 - `vibe-acp` 3.2.2 or later, which comes with `mistral-vibe`. The plugin never downloads it; the steps below install it with
   [uv](https://docs.astral.sh/uv/).
-- A Vibe account, free tier included. The organisation-managed Team plan is not supported.
+- A Vibe account, free tier and the Team plan included.
 - Node.js on `PATH`, to run the process that connects Vibe to OpenCode's tools. Another JavaScript runtime works through
   [`bridgeBinary`](docs/CONFIGURATION.md#settings).
 
@@ -101,10 +101,23 @@ Usage counts against your Vibe allowance. Past the allowance, the plugin follows
 is on, Mistral bills you for the extra usage; if it is off, Mistral refuses the request.
 
 To stop at the allowance even with pay-as-you-go on, set `"allowPayg": false` in `vibe-agent.json`. One turn per allowance
-period can still go over, because the plugin learns that the allowance is spent only after the turn that spends it.
+period can still go over, because the plugin learns that the allowance is spent only after the turn that spends it. The
+limit does not cover compaction, which also uses the model.
 
-The plugin does not read or store your credential. It removes `MISTRAL_API_KEY` from Vibe's environment, and refuses to send
-a prompt if it cannot confirm that Vibe is running on a Vibe plan.
+The plugin accepts whatever account and credential Vibe accepts, and Vibe answers for them. Spending limits are set in
+Mistral's admin dashboard, at admin.mistral.ai.
+
+Vibe reads `MISTRAL_API_KEY` from the environment OpenCode was started with, or from the
+[`env`](docs/CONFIGURATION.md#environment-variables) setting, and uses it instead of the sign-in from `vibe --setup`. A key
+for an API plan is billed per turn at API rates. To use your subscription, remove the variable before you start OpenCode,
+and from `~/.vibe/.env` if you put it there. When Vibe reports an API plan, you get one warning; `"paidUsageWarning": false`
+turns it off.
+
+With `"allowPayg": false`, a turn is refused when there is no usage figure to apply the limit to: on an API plan, when
+Vibe reports no usage (for example to a member of an organisation plan who lacks permission to see it), or when the
+account cannot be read.
+
+The plugin does not read or store your credential.
 
 ## Side effects
 
