@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.5] — 2026-12-28
+
 ### Fixed
 
 - **A sign-in refusal from Vibe now tells you to run `vibe --setup` (#103).** Vibe 3.2.8 and newer can answer "Sign in
