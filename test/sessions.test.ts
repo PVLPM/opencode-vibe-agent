@@ -38,7 +38,6 @@ import {
   userPrompt,
   waitFor,
   type Harness,
-  type LogEntry,
 } from "./lib/harness.ts"
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/provider"
 
@@ -716,7 +715,7 @@ describe("a command prompt", () => {
 
   test("a command as a session's first message stays inside the seed it opens", async () => {
     // The first prompt carries the system seed in front of the user's text, so it cannot
-    // open with a command. README "Vibe commands" says so; this is what keeps that true.
+    // open with a command. docs/USAGE.md "Commands" says so; this is what keeps that true.
     const h = harness({ turns: [[{ text: "a" }]] })
     await driveTurn(h.sessions, { prompt: userPrompt("/usage") })
 
@@ -3347,6 +3346,12 @@ describe("A12 utility routing", () => {
   }
 })
 
+/** Two models, for the cases that move a session from one to the other. */
+const SWITCHABLE_MODELS = [
+  { id: "test-model", name: "Test", thinking: ["low"] },
+  { id: "other", name: "Other", thinking: ["low"] },
+]
+
 describe("session control", () => {
   test("the child runs in the session directory OpenCode reports", async () => {
     const h = harness({ turns: [[{ text: "a" }]] })
@@ -3355,11 +3360,11 @@ describe("session control", () => {
     await h.dispose()
   })
 
-  test("the child receives the user's environment minus MISTRAL_API_KEY", async () => {
+  test("the child receives the user's environment, MISTRAL_API_KEY included", async () => {
     const h = harness({ turns: [[{ text: "a" }]] })
     await driveTurn(h.sessions, { prompt: userPrompt("one") })
     const env = h.childEnv()
-    expect(env.MISTRAL_API_KEY).toBeNull()
+    expect(env.MISTRAL_API_KEY).toBe("set")
     expect(env.PATH).toBe("set")
     await h.dispose()
   })
@@ -3664,10 +3669,7 @@ describe("session control", () => {
 
   test("an unsolicited profile switch is re-applied on the next turn, and the gate re-read", async () => {
     const h = harness({
-      models: [
-        { id: "test-model", name: "Test", thinking: ["low"] },
-        { id: "other", name: "Other", thinking: ["low"] },
-      ],
+      models: SWITCHABLE_MODELS,
       turns: [
         // Vibe moves itself off this provider's selection while the turn runs.
         [{ text: "a" }, { profile: { model: "other", mode: "auto-approve" } }],
@@ -3686,17 +3688,15 @@ describe("session control", () => {
     expect(writes(h, "model")).toEqual(["test-model", "test-model"])
     expect(writes(h, "mode")).toEqual(["ask", "ask"])
     // The effective model may have changed under the attestation, so the gate re-reads it, and
-    // that turn's own follow read follows: four account reads, and the identity still twice.
+    // that turn's own follow read follows: four account reads.
     expect(h.entries("recv").filter((entry) => entry.method === "_account/read")).toHaveLength(4)
-    expect(h.entries("recv").filter((entry) => entry.method === "_identity/read")).toHaveLength(2)
     await h.dispose()
   })
 
-  test("the credential gate uses the `_`-prefixed extension wire names", async () => {
+  test("the account read uses the `_`-prefixed extension wire name", async () => {
     const h = harness({ turns: [[{ text: "a" }]] })
     await driveTurn(h.sessions, { prompt: userPrompt("one") })
     const methods = h.entries("recv").map((entry) => entry.method)
-    expect(methods).toContain("_identity/read")
     expect(methods).toContain("_account/read")
     // A bare name is not an extension method on the wire, and the fake logs any
     // method it does not implement: nothing was sent that way.
@@ -3704,28 +3704,16 @@ describe("session control", () => {
     await h.dispose()
   })
 
-  test("an effective model change re-reads the credential gate", async () => {
+  test("an effective model change re-reads the account", async () => {
     const h = harness({
-      models: [
-        { id: "test-model", name: "Test", thinking: ["low"] },
-        { id: "other", name: "Other", thinking: ["low"] },
-      ],
+      models: SWITCHABLE_MODELS,
       turns: [[{ text: "a" }], [{ text: "b" }]],
     })
     await driveTurn(h.sessions, { prompt: userPrompt("one") })
     await driveTurn(h.sessions, { prompt: conversation("one", "two"), model: "other" })
-    // The order, not only the count: a gate asks both questions together before each prompt it
-    // has not checked yet, and the turn's own follow read asks the account alone (§5).
-    const gateRead = (entry: LogEntry): boolean =>
-      entry.method === "_identity/read" || entry.method === "_account/read"
-    expect(h.entries("recv").filter(gateRead).map((entry) => entry.method)).toEqual([
-      "_identity/read",
-      "_account/read",
-      "_account/read",
-      "_identity/read",
-      "_account/read",
-      "_account/read",
-    ])
+    // A gate read before each prompt on a model it has not read yet, and a follow read after it (§5).
+    const reads = h.entries("recv").filter((entry) => entry.method === "_account/read")
+    expect(reads.map((entry) => entry.model)).toEqual(["test-model", "test-model", "other", "other"])
     await h.dispose()
   })
 })

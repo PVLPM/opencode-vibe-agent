@@ -271,7 +271,7 @@ describe("A2 discovery", () => {
     expect(discoveries(f.stateDir)).toBe(2)
   })
 
-  test("the child is the user's own environment minus MISTRAL_API_KEY", async () => {
+  test("the child is the user's own environment, MISTRAL_API_KEY included", async () => {
     const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
     await discover({
       binary: process.execPath,
@@ -280,7 +280,7 @@ describe("A2 discovery", () => {
     })
     const raw = readFileSync(join(f.stateDir, "child-env.json"), "utf8")
     const env = JSON.parse(raw) as Record<string, string | null>
-    expect(env.MISTRAL_API_KEY).toBeNull()
+    expect(env.MISTRAL_API_KEY).toBe("set")
     // The user's own home is kept: this provider writes no configuration.
     expect(env.VIBE_HOME).toBe("set")
     // Nothing else about the environment is ever recorded: the fake's fixed list, and this

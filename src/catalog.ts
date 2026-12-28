@@ -222,8 +222,8 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
   let failure: unknown
   let found: Discovery | undefined
   let restore: string | undefined
-  // Vibe persists every model a config write names into the user's own configuration
-  // (`vibe/acp/agent.py:1594-1602`, upstream mistral-vibe#1704), so a model made current to read
+  // Before 3.2.5 Vibe persists every model a config write names into the user's own configuration
+  // (mistral-vibe#1704), so a model made current to read
   // its levels is the user's setting changed. The restore is armed before the switch is sent
   // because the runtime writes before it answers. A host that stops discovery first is the one
   // exit that cannot hold: `onAbort` closes this connection, and a teardown must not wait.
@@ -310,7 +310,7 @@ function option(options: readonly ConfigOption[], id: string): ConfigOption | un
  *
  * The mechanism decides, not the operator's Windows option: on POSIX `spawn` ignores
  * `containment` and the child is spawned detached, so its process group is the owner
- * (`runtime/process.ts`, README). Windows is a Job Object whose kill-on-close remains
+ * (`runtime/process.ts`). Windows is a Job Object whose kill-on-close remains
  * in effect, or `containment: "taskkill"`, which has none — that is the cost the opt-in
  * documents (ARCHITECTURE §3.5). Claiming kill-on-close there would present as enforced
  * something the operator traded away (`AGENTS.md`).

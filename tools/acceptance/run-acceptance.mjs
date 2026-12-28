@@ -5,9 +5,7 @@
 // plugin build that follows the POC contract (env surface POC_*, file mailbox,
 // plugin.log/acp-frames under <POC_BRIDGE_ROOT>/logs/<POC_BRIDGE_RUN>).
 //
-// The mode that materialized a 3.1.5 vibe-acp from a cached python venv is retired: this build
-// requires vibe-acp 3.2.2 or newer, so a 3.1.5 compatibility smoke tests a runtime this
-// release refuses. Pass --vibe-acp to choose the binary; nothing here downloads or builds one.
+// Pass --vibe-acp to choose the binary, 3.2.2 or newer; nothing here downloads or builds one.
 //
 // No live model ever runs: the child provider is the plugin's scripted one, the rig's stub MCP
 // client stands in for Vibe's model choosing the subagent tool, and the real vibe-acp session
@@ -19,11 +17,9 @@
 //           into the run directory (never built in place), loaded via the opencode.json
 //           `plugins` entry with hostTools:["subagent"] and bridgeBinary = the real node.exe,
 //           and its own src/bridge.mjs is the bridge. The ACP runtime is the repo's own
-//           deterministic test fake (test/fake/agent.ts run under bun), which passes the
-//           plugin's section-5 allowance gate; pass --vibe-acp <exe> to run the REAL vibe-acp
-//           instead — its _account/read answers status "unavailable" for a dead-endpoint
-//           provider, so the gate refuses every Vibe session and the scenario cannot run
-//           (that refusal is the honest result, reported per check).
+//           deterministic test fake (test/fake/agent.ts run under bun); pass --vibe-acp <exe>
+//           to run the REAL vibe-acp instead. Under the dead-endpoint isolation it has no
+//           model to answer with, and each check reports what it saw.
 //
 // Usage:
 //   node run-acceptance.mjs --plugin-dir <dir> --bridge <bridge.mjs> --model <providerID/modelID> \
@@ -560,9 +556,8 @@ async function runRealTarget(args) {
   if (!fs.existsSync(path.join(pluginSrc, "plugin.ts"))) throw new Error(`--plugin-root has no src/plugin.ts: ${pluginRoot}`)
   if (!fs.existsSync(path.join(pluginSrc, "bridge.mjs"))) throw new Error(`--plugin-root has no src/bridge.mjs: ${pluginRoot}`)
   if (!fs.existsSync(path.join(pluginRoot, "node_modules"))) throw new Error(`--plugin-root has no node_modules (install deps first): ${pluginRoot}`)
-  // The ACP runtime: the real vibe-acp when --vibe-acp is given (the plugin's section-5
-  // gate will refuse its sessions under the dead-endpoint isolation — reported, not hidden),
-  // otherwise the repo's own deterministic test fake run under bun.
+  // The ACP runtime: the real vibe-acp when --vibe-acp is given (it has no model to answer
+  // with under the dead-endpoint isolation — reported, not hidden), otherwise the repo's own deterministic test fake run under bun.
   const realAcp = args.vibeAcp ? WIN(path.resolve(args.vibeAcp)) : null
   const bun = args.bun ? WIN(path.resolve(args.bun)) : firstExisting(BUN_CANDIDATES)
   const fakeAgent = args.fakeAgent ? WIN(path.resolve(args.fakeAgent)) : path.join(pluginRoot, "test", "fake", "agent.ts")
@@ -1374,7 +1369,7 @@ async function runRealTarget(args) {
       summary: { passed, failed, skipped },
       infra,
       isolation,
-      acpRuntime: { kind: realAcp ? "real vibe-acp" : "repo test fake", exe: WIN(pluginBinary), args: pluginArgs ?? [], note: realAcp ? "the section-5 allowance gate refuses dead-endpoint sessions; see the run evidence" : "the repo's own deterministic ACP agent; the delegation comes from its scripted turn" },
+      acpRuntime: { kind: realAcp ? "real vibe-acp" : "repo test fake", exe: WIN(pluginBinary), args: pluginArgs ?? [], note: realAcp ? "no model answers under the dead-endpoint isolation; see the run evidence" : "the repo's own deterministic ACP agent; the delegation comes from its scripted turn" },
       manualLegs: [
         { id: "M1", leg: "a live model choosing the subagent tool", instead: "the repo's deterministic test fake runs the scripted DELEGATE_TURN: it announces the call, asks permission and sends the tools/call to the real bridge.mjs it spawned from the plugin's descriptor — no live inference" },
         { id: "M2", leg: "the wake turn's continuation text", instead: "the wake turn IS delivered to the ACP runtime with the block verbatim; its scripted answer is not asserted" },

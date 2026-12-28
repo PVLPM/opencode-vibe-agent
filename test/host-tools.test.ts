@@ -2589,7 +2589,7 @@ describe("a native Vibe call in the opencode tool mode", () => {
     await h.dispose()
   })
 
-  // Vibe keeps these two whatever the environment says (spike Q1), and they are the route to
+  // Vibe keeps these two whatever the environment says (§4.6), and they are the route to
   // the bridged tools, so they render as they always did.
   test("an ask for a stray tool is refused without reaching the user, and the turn stops", async () => {
     const h = harness(

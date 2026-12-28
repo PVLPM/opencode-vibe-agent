@@ -47,6 +47,7 @@ const SETTINGS_KEYS: ReadonlySet<string> = new Set([
   "toolMode",
   "bridgeBinary",
   "allowPayg",
+  "paidUsageWarning",
   "idleTimeout",
   "thinking",
   "thinkingByModel",
@@ -68,6 +69,7 @@ interface Draft {
   toolMode?: ToolMode
   bridgeBinary?: string
   allowPayg?: boolean
+  paidUsageWarning?: boolean
   /** Minutes a child may sit idle before it is retired; `0` or `false` is never (§3.1). */
   idleTimeout?: number | false
   /**
@@ -229,6 +231,16 @@ export function parseSettings(text: string): ParsedSettings {
         }
         // The billing switch (§5), read here so a repository cannot set it (§3.12).
         draft.allowPayg = value
+        break
+      }
+      case "paidUsageWarning": {
+        const value = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.Boolean)(raw))
+        if (value === undefined) {
+          warnings.push('"paidUsageWarning" must be true or false, so it is ignored')
+          break
+        }
+        // Read here alone, so a repository cannot silence a billing warning (§3.12).
+        draft.paidUsageWarning = value
         break
       }
       case "idleTimeout": {
@@ -471,7 +483,7 @@ export function resolveOptions(input: ResolveInput): ResolvedOptions {
  * `thinking` (§3.2) is here for a smaller reason — the level a project picks would silently
  * overrule the user's own in every session opened inside it.
  */
-const FILE_ONLY = ["containment", "allowPayg", "thinking", "thinkingByModel", "env"] as const
+const FILE_ONLY = ["containment", "allowPayg", "paidUsageWarning", "thinking", "thinkingByModel", "env"] as const
 
 /** The one sentence a file-only option in `opencode.json` earns. */
 function ignoredOption(key: string, path: string): string {

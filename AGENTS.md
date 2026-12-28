@@ -103,8 +103,9 @@ test describes, change the test in the same commit and say why in the message.
 
 ## Invariants worth repeating
 
-- Fail closed only where the design requires it: credentials and billing (§5) and containment (§3.5). Everywhere else a
-  soft failure with an explanation is the intended behaviour (§2.4).
+- Fail closed only where the design requires it: the user's `allowPayg: false` limit (§5) and containment (§3.5). No
+  account, plan or key is refused (§5). Everywhere else a soft failure with an explanation is the intended behaviour
+  (§2.4).
 - Refusals cross the MCP boundary as `isError` results, never as JSON-RPC errors (§4.6).
 - In `"vibe"` mode no deadline in this plugin bounds a parked host-tool call: Vibe's fixed 60 s MCP bound is the only
   clock, and abandonment fails the park closed. In `"opencode"` mode a call with no result at 45 s is answered as still

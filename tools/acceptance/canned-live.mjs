@@ -4,9 +4,8 @@
 // provider is the server in this file. That server records every request, so a scenario asserts
 // what Vibe sent to the model: a message undone in OpenCode has to be absent from it.
 //
-// The plugin runs from a copy that differs from the source in one place: `readIdentity` and
-// `readAccount` are answered here, because a throwaway profile has no account for the check in
-// ARCHITECTURE §5 to read. Sign-in, allowance, real answers, tool calls and background results
+// The plugin runs from a copy that differs from the source in one place: `readAccount` is
+// answered here, because a throwaway profile has no account for ARCHITECTURE §5 to read. Sign-in, allowance, real answers, tool calls and background results
 // are outside what a run shows.
 //
 //   node tools/acceptance/canned-live.mjs --vibe-acp <vibe-acp> --opencode <opencode> \
@@ -119,11 +118,9 @@ const account = {
   budget: { usagePercentage: 1, resetAt: "2099-01-01T00:00:00Z", paygEnabled: false },
 }
 let client = fs.readFileSync(clientFile, "utf8")
-for (const [method, answer] of [["_identity/read", { id: "canned" }], ["_account/read", account]]) {
-  const call = `return this.request("${method}", { sessionId })`
-  if (client.split(call).length !== 2) throw new Error(`the account patch no longer fits: ${call}`)
-  client = client.replace(call, `return ${JSON.stringify(answer)}`)
-}
+const call = 'return this.request("_account/read", { sessionId })'
+if (client.split(call).length !== 2) throw new Error(`the account patch no longer fits: ${call}`)
+client = client.replace(call, `return ${JSON.stringify(account)}`)
 fs.writeFileSync(clientFile, client)
 
 const vibeHome = at("vibe-home")

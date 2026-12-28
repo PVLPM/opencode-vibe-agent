@@ -1,8 +1,8 @@
 // The ACP client: one `vibe-acp` child, one ACP connection (ARCHITECTURE §3.1).
 //
 // Thin on purpose. It knows how to start a contained child, speak the ACP
-// methods this adapter uses plus Vibe's `_identity/read` and `_account/read`
-// extensions, hear its `_session/retrying` one, and answer
+// methods this adapter uses plus Vibe's `_account/read`
+// extension, hear its `_session/retrying` one, and answer
 // `session/request_permission` and `elicitation/create` through callbacks the
 // session owns. It decides nothing: no tool is enabled here, no permission is
 // granted here, and no capability is advertised that would let Vibe act through
@@ -590,14 +590,9 @@ export class AcpClient {
   }
 
   /**
-   * `_identity/read`: the official extension, called before the first prompt (§5).
+   * `_account/read`: the official extension, called before the first prompt and after a turn (§5).
    * The `_` is ACP's extension prefix, not part of the name Vibe matches.
    */
-  async readIdentity(sessionId: string): Promise<Record<string, unknown>> {
-    return this.request("_identity/read", { sessionId })
-  }
-
-  /** `_account/read`: the official extension, called before the first prompt (§5). */
   async readAccount(sessionId: string): Promise<Record<string, unknown>> {
     return this.request("_account/read", { sessionId })
   }

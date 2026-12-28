@@ -122,7 +122,7 @@ export const VIBE_COMMANDS: ReadonlyArray<{ name: string; description: string }>
 ]
 
 /**
- * The plugin's own command, beside Vibe's (README "Vibe commands").
+ * The plugin's own command, beside Vibe's (docs/USAGE.md "Commands").
  *
  * It is not one of `VIBE_COMMANDS`: nothing is submitted to Vibe, so it runs whichever model a
  * session is on — the model a request just failed for included — and answers with what the same
@@ -180,12 +180,11 @@ export function isToolMode(value: unknown): value is ToolMode | undefined {
 
 /**
  * The Vibe tools `"opencode"` mode still lets the model call: its own discovery and programmatic
- * routes, which have no OpenCode equivalent, so denying them would guard nothing (the spike in
- * `docs/spikes/0.5.0-native-mode.md`, Q1). A bridged tool is reached from inside a
- * `run_typescript` program, by its `mcp_opencode_host.<tool>` name on `tools`, and never as a
- * top-level call, which the 0.5.1 live runs on 3.2.3 and 3.2.4 refused (2026-12-17); the 0.5.0
- * spike's `q5-program` looked otherwise only because ACP announced the call nested inside its
- * program under the inner tool's name, and no run has shown a top-level call that ran (Q3).
+ * routes, which have no OpenCode equivalent, so denying them would guard nothing
+ * (ARCHITECTURE §4.6). A bridged tool is reached from inside a `run_typescript` program, by its
+ * `mcp_opencode_host.<tool>` name on `tools`, and never as a top-level call, which Vibe refuses
+ * (mistral-vibe#2037). ACP announces the nested call under the inner tool's name alone, so on
+ * the wire it can look like a top-level one.
  *
  * The names are the exact `_meta.tool_name` values of a `tool_call`, a denial or a success alike,
  * so anything else under that key is a tool this mode switched off. `self.sleep` and `self.wait`
@@ -206,8 +205,8 @@ const BRIDGE_NAME = BRIDGE_SERVER.replaceAll(/[^A-Za-z0-9_]/g, "_")
 export const BRIDGE_PREFIX = `mcp_${BRIDGE_NAME}`
 
 /**
- * The child environment `"opencode"` mode sets on `vibe-acp` (the spike in
- * `docs/spikes/0.5.0-native-mode.md`, Q1 and Q2): the six levers measured there, and nothing else.
+ * The child environment `"opencode"` mode sets on `vibe-acp` (ARCHITECTURE §4.6): these six
+ * variables and nothing else.
  * It is merged over the user's own environment, so their `VIBE_*` variables are left alone in
  * `"vibe"` mode.
  *
@@ -482,8 +481,7 @@ export const VIBE_IDENTITY =
  * The skill tail follows the same call form, taking the catalogue's `<id>`: the bridged `skill` is
  * reached inside a `run_typescript` program like every other bridged tool. That form holds in both
  * modes, because `model_access: 'programmatic'` belongs to the server rather than to the
- * environment fence (`docs/upstream/acp-mcp-model-access.md`), which the live sessions on 3.2.4
- * showed in `"opencode"` mode and in `"vibe"` mode alike.
+ * environment fence (mistral-vibe#2037).
  *
  * The prefix is derived from the server name, so a renamed bridge cannot leave the note
  * naming tools that do not exist.
@@ -528,7 +526,7 @@ function listed(names: Iterable<string>, conjunction?: string): string {
 
 /**
  * The Vibe builtins that stay in the model's own tool list in this mode, where every call is denied
- * (`docs/spikes/0.5.0-native-mode.md`, Q1). Named because the note has to say what that list is
+ * (mistral-vibe#1552). Named because the note has to say what that list is
  * worth: it is the list a call comes from, and every one of these fails. The meta tools complete
  * it and are not denied, since denying them would guard nothing (`OPENCODE_META_TOOLS`).
  */
