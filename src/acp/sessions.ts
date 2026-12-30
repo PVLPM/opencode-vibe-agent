@@ -363,6 +363,8 @@ export interface SessionOptions {
   readonly toolEventWaitMs?: number
   /** `PARALLEL_GRACE_MS`, as a test seam like `cancelSettleMs`. */
   readonly parallelGraceMs?: number
+  /** `SHELL_FOREGROUND_MS`, as a test seam like `cancelSettleMs`. */
+  readonly shellForegroundMs?: number
   /**
    * How long a turn waits for the bridge's hello once a session opens (§4.6);
    * absent uses `BRIDGE_HELLO_GRACE_MS`. A test seam in the same way as `cancelSettleMs`.
@@ -397,6 +399,13 @@ const CANCEL_SETTLE_MS = 5_000
  * injection takes up to ~1.9 s, so 45 s keeps a 15 s margin.
  */
 const BACKGROUND_AFTER_MS = 45_000
+
+/**
+ * The longest a `shell` call of its own stays in the foreground (§4.6): OpenCode then moves the
+ * command to its background, which settles the call and lets the step end. Under
+ * `BACKGROUND_AFTER_MS`, so the move comes before the plugin's own answer.
+ */
+const SHELL_FOREGROUND_MS = 40_000
 
 /**
  * How long a `parallel` reply waits, after the first result, for the calls that finish just
@@ -1049,7 +1058,11 @@ interface Park {
   asking?: boolean
   /** Set on a call of a `parallel` list. */
   member?: Member
-  /** The background command this call of a list started: its end is the call's result. */
+  /** A `shell` call whose command OpenCode can run on without it: `background` is in the host's schema. */
+  detachable?: boolean
+  /** Its input was changed here so that the command goes to the background: a start is not its result. */
+  converted?: boolean
+  /** The background command this call started: OpenCode reports its end. */
   shellID?: string
   /** Whether the user declined that request, which is what makes a failure a decline. */
   declined?: boolean
@@ -1093,10 +1106,6 @@ interface Batch {
 interface Member {
   readonly batch: Batch
   readonly index: number
-  /** A `shell` call whose host schema has `background`: its command goes on without the reply. */
-  readonly detachable: boolean
-  /** Handed over with `background: true` here, so the start is not its result. */
-  readonly converted: boolean
 }
 
 /** What one of the host's tool events says became of a call. */
@@ -1186,6 +1195,9 @@ function hasMedia(content: RequestContent): boolean {
 /** A string value, decoded rather than probed. */
 const isString: (value: unknown) => value is string = Schema.is(Schema.String)
 
+/** A number, decoded rather than probed. */
+const isNumber = Schema.is(Schema.Number)
+
 /** A JSON object: not `null`, not an array. */
 const isRecord = Schema.is(Schema.Record(Schema.String, Schema.Unknown))
 
@@ -1208,7 +1220,7 @@ function unfinished(park: Park): string {
       `message with id="${park.shellID}". ${next}`
     )
   }
-  if (park.member?.detachable === true) {
+  if (park.member !== undefined && park.detachable === true) {
     const state = park.asking === true ? "is waiting for the user's approval and has not run yet" : "is still starting"
     return `\`${park.tool}\` ${state}. Do not call it again. Its result arrives later as a message. ${next}`
   }
@@ -6017,7 +6029,32 @@ export class Sessions {
       this.parallel(sessionID, call, transport, live)
       return
     }
-    this.handOver([this.park(sessionID, call, transport, live)], live)
+    this.handOver([this.single(sessionID, call, transport, live)], live)
+  }
+
+  /**
+   * One call of its own. A foreground `shell` call is handed over with a `timeout` of at most
+   * `SHELL_FOREGROUND_MS`, after which OpenCode moves the command to the background (§4.6). With
+   * `background: true` or `persistent: true` a `timeout` stops the command, so it stays as written.
+   */
+  private single(sessionID: string, call: BridgeCall, transport: BridgeTransport, live: Live): Park {
+    const schema = this.advertised(sessionID).find((tool) => tool.name === "shell")?.inputSchema
+    const { input } = call
+    const moves =
+      call.tool === "shell" &&
+      hasField(schema, "timeout") &&
+      hasField(schema, "background") &&
+      isRecord(input) &&
+      input.background !== true &&
+      !(hasField(schema, "persistent") && input.persistent === true)
+    if (!moves) return this.park(sessionID, call, transport, live)
+    const limit = this.options.shellForegroundMs ?? SHELL_FOREGROUND_MS
+    // OpenCode reads an absent or zero timeout as its own default of two minutes.
+    const timeout = isNumber(input.timeout) && input.timeout > 0 ? Math.min(input.timeout, limit) : limit
+    const park = this.park(sessionID, { ...call, input: { ...input, timeout } }, transport, live)
+    park.detachable = true
+    park.converted = true
+    return park
   }
 
   private refuseCall(
@@ -6077,7 +6114,7 @@ export class Sessions {
         converted && isRecord(listed.input) ? { ...listed.input, timeout: undefined, background: true } : listed.input
       const member = { rpcId: `${call.rpcId}#${index}`, tool: listed.tool, input }
       const park = this.park(sessionID, member, { ...transport, reply }, live)
-      park.member = { batch, index, detachable, converted }
+      Object.assign(park, { member: { batch, index }, detachable, converted })
       batch.parks.push(park)
     }
     this.handOver(batch.parks, live)
@@ -6104,7 +6141,7 @@ export class Sessions {
   /** The grace is over: whatever can go on without the reply is reported as not finished. */
   private expire(batch: Batch): void {
     const open = batch.parks.filter((park) => batch.slots[park.member!.index] === undefined)
-    if (open.some((park) => !park.member!.detachable)) return
+    if (open.some((park) => !park.detachable)) return
     for (const park of open) this.background(park)
   }
 
@@ -6173,7 +6210,7 @@ export class Sessions {
     park.state = "answered"
   }
 
-  /** A command of a list is now OpenCode's background job: only its completion is its result. */
+  /** The command of a call is now OpenCode's background job: only its completion is its result. */
   private detached(park: Park, shellID: string): void {
     park.asking = false
     // The list was answered without it, so OpenCode's own message will report it.
@@ -6183,6 +6220,12 @@ export class Sessions {
       return
     }
     park.shellID = shellID
+    // A call of its own has no list to hold: Vibe is told at once, and OpenCode reports the end.
+    if (park.member === undefined) {
+      this.background(park)
+      this.maybeClose(park.sessionID)
+      return
+    }
     const early = this.completions.get(park.sessionID)?.get(shellID)
     if (early !== undefined) this.complete(park, early)
   }
@@ -6563,10 +6606,10 @@ export class Sessions {
     const park = this.parkOf(data.sessionID, data.toolCallId)
     if (park === undefined) return
     this.stopAck(park)
-    const shellID = park.member?.detachable === true && data.error === undefined
+    const shellID = park.detachable === true && data.error === undefined
         ? Option.getOrUndefined(decodeRunningShell(data.metadata))?.shellID
         : undefined
-    if (shellID !== undefined && (park.member?.converted === true || park.state === "background")) {
+    if (shellID !== undefined && (park.converted === true || park.state === "background")) {
       this.detached(park, shellID)
       return
     }

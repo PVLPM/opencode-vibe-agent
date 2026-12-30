@@ -49,6 +49,9 @@ All notable changes to this project are documented here. The format follows
   `persistent: true`.
 - **`parallel` accepts a tool name written with its `mcp_opencode_host.` prefix.** An entry with arguments beside
   `input` is now refused instead of running without them.
+- **A long shell command no longer holds up the session.** A foreground command still running after 40 seconds moves
+  to OpenCode's background, and its result arrives as a new message. Before, your next prompt and other late results
+  waited until it ended.
 - **Built and tested against the OpenCode 2.7.0 packages.** OpenCode 2.4.2 is still the oldest supported version.
 - `docs/TROUBLESHOOTING.md` explains that error, and why a subagent can have more or fewer tools than you expect (#108).
 

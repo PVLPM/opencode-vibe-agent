@@ -843,6 +843,37 @@ return await tools.mcp_opencode_host.shell({ command: ${JSON.stringify(sleeper("
       await sleep(5_000)
     }
   },
+  // A foreground command past the 45 s answer, and a prompt the user sends while it still runs.
+  async "single-slow"(a) {
+    const marks = path.join(run, "single-marks.log")
+    const script = path.join(run, "single.cjs")
+    fs.writeFileSync(
+      script,
+      `const fs = require("node:fs")
+const mark = (what) => fs.appendFileSync(${JSON.stringify(marks)}, what + " " + Date.now() + "\\n")
+mark("start")
+setTimeout(() => { mark("end"); console.log("slept-single") }, 60000)
+`,
+    )
+    programs.set("SS-1", `async function main() {\n  return await tools.mcp_opencode_host.shell({ command: ${JSON.stringify(`node ${slash(script)}`)} })\n}`)
+    const session = await create(a, "single-slow")
+    const model = watched("SS-1")
+    await send(a, session, "SS-1")
+    await sleep(50_000)
+    const sent = Date.now()
+    await send(a, session, "SS-2")
+    await until(() => model.first("SS-2") && model.first("slept-single"), "the prompt and the result", 200_000)
+    await sleep(10_000)
+    const at = Object.fromEntries(fs.readFileSync(marks, "utf8").trim().split("\n").map((line) => line.split(" ")))
+    const since = (time) => `${((time - model.asked) / 1000).toFixed(1)} s`
+    const early = model.first("Still running") ?? model.first("still running")
+    console.log(`NOTE SS command started ${since(at.start)}, ended ${since(Number(at.end))}`)
+    console.log(`NOTE SS early answer reached the model ${early ? since(early.at) : "never"}: ${early ? model.last().match(/[^"]{0,120}[Ss]till running[^"]{0,260}/)?.[0] : ""}`)
+    console.log(`NOTE SS the prompt sent at ${since(sent)} reached the model ${since(model.first("SS-2").at)}, ${model.first("SS-2").at < Number(at.end) ? "BEFORE" : "AFTER"} the command ended`)
+    console.log(`NOTE SS the result reached the model ${since(model.first("slept-single").at)}`)
+    check("SS: the result reached the model once", model.copies("slept-single") === 1, model.last())
+    check("SS: the command ran once", fs.readFileSync(marks, "utf8").match(/^start /gm)?.length === 1, at)
+  },
   async "two-compact"(a, b) {
     const session = await create(a, "two-compact")
     await turn(a, session, "W-1")

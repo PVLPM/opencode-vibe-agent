@@ -24,6 +24,11 @@ instead.
 
 Vibe limits each call to an OpenCode tool to 60 seconds.
 
+A shell command that is still running after 40 seconds moves to OpenCode's background: the step ends, the model carries
+on, and the command's result arrives as a new message. The model's `timeout` on such a call is lowered to 40 seconds,
+which moves the command and does not stop it. A command the model started with `background: true` or `persistent: true`
+is left as written.
+
 A call still running after 45 seconds, or still waiting for your approval, continues in OpenCode while
 Vibe ends its turn. The result arrives as a new message and the model carries on from there. A call that Vibe itself
 gives up on, after its 60 seconds, is handled the same way. Reloading the plugin or closing the session loses the result,

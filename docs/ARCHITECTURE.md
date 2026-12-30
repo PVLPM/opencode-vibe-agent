@@ -903,6 +903,12 @@ Removed in 0.6.0.
 
 - Vibe abandons an MCP call after 60 s ([mistral-vibe#1692](https://github.com/mistralai/mistral-vibe/issues/1692)).
 - OpenCode's prompts are left to the user.
+- A single `shell` call whose schema has `timeout` and `background`, and that sets neither `background: true` nor
+  `persistent: true`, is handed to OpenCode with `timeout` of at most 40 s (`SHELL_FOREGROUND_MS`); an absent or zero
+  value means 120 s to the host, so it is replaced too. At the timeout OpenCode moves the command to its background,
+  which settles the call and lets the step end, so OpenCode can deliver messages again. Vibe is told the command is
+  still running under its `shellID`, and OpenCode's own message is its one result. The 40 s count from the command's
+  start: after a late approval the 45 s answer below comes first, and the later move is not passed on as a result.
 - A call with no result after 45 s (`BACKGROUND_AFTER_MS`, one clock per call) is answered as still running in
   OpenCode, and the model is told to end its turn. The result arrives later as a wake (§3.9). The number leaves a 15 s margin before Vibe's own
   limit, measured at 60.08 s from the start of the call. Parking the call takes up to 1.9 s of that.

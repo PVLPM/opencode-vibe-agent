@@ -4701,6 +4701,124 @@ describe("the hybrid park", () => {
   const pending = (h: Harness, ...shellIDs: string[]) =>
     h.sessions.wakeIdsFor(SESSION, shellIDs.map((shellID) => `msg_${shellID}`))
 
+  // ------------------------------------------------------------ a single `shell` call
+
+  /** A hybrid session with one `shell` call of its own on its open stream. */
+  async function single(input: ShellInput, rig: ShellRig = {}) {
+    const synthetic = new MemorySynthetic()
+    const h = harness(
+      {
+        turns: [
+          [
+            { call: { id: "c", tool: `${BRIDGE_PREFIX}.shell`, input } },
+            { permission: { id: "c" } },
+            { mcpCallAsync: { tool: "shell", input } },
+            ...(rig.after ?? [{ gate: "never" }]),
+          ],
+        ],
+      },
+      {
+        hostTools: [],
+        synthetic: synthetic.synthetic,
+        backgroundAfterMs: rig.bound ?? 30_000,
+        toolEventWaitMs: 30_000,
+        cancelSettleMs: 300,
+      },
+    )
+    await h.ready()
+    const turn1 = h.driveLive({ prompt: userPrompt("delegate this"), tools: [shellTool(...(rig.fields ?? FIELDS))] })
+    const call = await waitFor(() => toolCalls(turn1.parts).find((part) => HOST_CALL.test(part.toolCallId)))
+    h.sessions.toolCalled({ sessionID: SESSION, toolCallId: call.toolCallId })
+    // SAFETY: the input the plugin handed OpenCode, as JSON.
+    return { h, synthetic, turn1, toolCallId: call.toolCallId, given: JSON.parse(call.input) as ShellInput }
+  }
+
+  const answeredWith = (h: Harness, value: string) => async () =>
+    expect(await listResult(h)).toEqual({ content: [note(value)] })
+
+  test.each([
+    ["none", {}],
+    ["a shorter one", { timeout: 5_000 }],
+    ["a longer one", { timeout: 600_000 }],
+    // The host reads 0 as its default of 120 s on a foreground call.
+    ["zero", { timeout: 0 }],
+    ["`background: false`", { background: false }],
+  ])("a single shell call with %s is handed over with a timeout of at most 40 s", async (what, extra) => {
+    const { h, given } = await single({ command: "a", ...extra })
+    try {
+      expect(given).toEqual({ command: "a", ...extra, timeout: what === "a shorter one" ? 5_000 : 40_000 })
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test.each([
+    ["`background: true`", { command: "a", background: true, timeout: 600_000 }, FIELDS],
+    ["`persistent: true`", { command: "a", persistent: true }, [...FIELDS, "persistent"]],
+    ["no `background` in the schema", { command: "a", timeout: 600_000 }, ["command", "timeout"]],
+    ["no `timeout` in the schema", { command: "a" }, ["command", "background"]],
+  ])("a single shell call with %s is handed over as written", async (_, input, fields) => {
+    const { h, given } = await single(input, { fields })
+    try {
+      expect(given).toEqual(input)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a single command that ends in time answers with its own result", async () => {
+    const { h, toolCallId } = await single({ command: "a" })
+    try {
+      h.sessions.toolSettled({
+        sessionID: SESSION,
+        toolCallId,
+        content: [{ type: "text", text: "done" }],
+        metadata: { status: "exited", truncated: false },
+      })
+      await answeredWith(h, "done")()
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a single command OpenCode moved to the background is answered as running, and reports once", async () => {
+    const { h, synthetic, toolCallId } = await single({ command: "a" })
+    try {
+      started(h, toolCallId, "sh_1")
+      await answeredWith(h, stillInBackground("sh_1"))()
+      completed(h, "sh_1", "slept")
+      expect(h.entries("mcp-result")).toHaveLength(1)
+      // OpenCode's own message carries the result: the plugin posts none.
+      expect(synthetic.calls).toEqual([])
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a move after the plugin's own answer is not delivered as the result", async () => {
+    const { h, synthetic, toolCallId } = await single({ command: "a" }, { bound: 300 })
+    try {
+      await waitFor(() => h.entries("mcp-result")[0])
+      started(h, toolCallId, "sh_1")
+      completed(h, "sh_1", "slept")
+      expect(h.entries("mcp-result")).toHaveLength(1)
+      expect(synthetic.calls).toEqual([])
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a user stop before the move fails a single shell call closed", async () => {
+    const { h, toolCallId } = await single({ command: "a" })
+    try {
+      h.sessions.toolSettled({ sessionID: SESSION, toolCallId, error: { type: "aborted", message: "interrupted" } })
+      expect((await listResult(h)).isError).toBe(true)
+      expect(await abandonedWith(h, "stopped in OpenCode")).toContain("was stopped")
+    } finally {
+      await h.dispose()
+    }
+  })
+
   test("a `parallel` shell call is handed over in the background, with no timeout of its own", async () => {
     const { h, inputs } = await shells(
       {},
@@ -4715,27 +4833,6 @@ describe("the hybrid park", () => {
         { command: "timed", background: true },
         { command: "attached", background: true },
         { command: "detached", background: true, timeout: 600_000 },
-      ])
-    } finally {
-      await h.dispose()
-    }
-  })
-
-  test("a shell call outside `parallel` keeps its input", async () => {
-    const steps = [
-      { call: { id: "one", tool: `${BRIDGE_PREFIX}.shell`, input: {} } },
-      { permission: { id: "one" } },
-      { mcpCallAsync: { tool: "shell", input: { command: "slow", timeout: 600_000 } } },
-      { gate: "never" },
-    ]
-    const h = harness({ turns: [steps] }, { hostTools: [], toolEventWaitMs: 30_000, cancelSettleMs: 300 })
-    await h.ready()
-    try {
-      const turn = h.driveLive({ prompt: userPrompt("run"), tools: [shellTool(...FIELDS)] })
-      await waitFor(() => (toolCalls(turn.parts).length > 0 ? true : undefined))
-      // SAFETY: compared whole against the expected input on the next line.
-      expect(toolCalls(turn.parts).map((part) => JSON.parse(part.input) as ShellInput)).toEqual([
-        { command: "slow", timeout: 600_000 },
       ])
     } finally {
       await h.dispose()

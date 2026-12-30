@@ -44,6 +44,8 @@ Its result arrives later as a message. Do not run the call again. Do not sleep o
 
 ## Slow commands and servers
 
+A `shell` command still running after 40 s moves to the background by itself. Its result arrives later as a message.
+
 A slow command that ends, such as a build or a test run:
 
 ```ts

@@ -226,6 +226,7 @@ export interface HarnessOptions {
   readonly toolEventWaitMs?: number
   /** How long a `parallel` reply waits for more results after the first (§4.6). */
   readonly parallelGraceMs?: number
+  readonly shellForegroundMs?: number
   /**
    * OpenCode's form surface; absent leaves elicitation off and `question` bridged. A
    * bridge is wrapped into a source that answers with it; a source is used as given,
@@ -390,6 +391,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     // unless the case names a wait.
     toolEventWaitMs: options.toolEventWaitMs ?? 0,
     ...(options.parallelGraceMs === undefined ? undefined : { parallelGraceMs: options.parallelGraceMs }),
+    ...(options.shellForegroundMs === undefined ? undefined : { shellForegroundMs: options.shellForegroundMs }),
     ...(options.bridgeHelloGraceMs === undefined ? undefined : { bridgeHelloGraceMs: options.bridgeHelloGraceMs }),
     ...(options.forms === undefined ? undefined : { forms: formSourceOf(options.forms) }),
     ...(options.elicitationTimeoutMs === undefined ? undefined : { elicitationTimeoutMs: options.elicitationTimeoutMs }),
