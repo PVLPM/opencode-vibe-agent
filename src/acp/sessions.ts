@@ -1143,7 +1143,9 @@ function eventBlocks(content: Outcome["content"]): BridgeBlock[] {
   return (content ?? []).map((part) => {
     const head = part.type === "file" ? DATA_URI.exec(part.uri ?? "")?.[0] : undefined
     const image = head === undefined ? undefined : imageBlock(part.mime ?? "", part.uri!.slice(head.length))
-    return image ?? { type: "text", text: eventTexts([part])[0]! }
+    if (image !== undefined) return image
+    if (part.type !== "file") return { type: "text", text: eventTexts([part])[0]! }
+    return { type: "text", text: `[attachment: ${attachmentLabel({ type: "file", mediaType: part.mime })}]` }
   })
 }
 
@@ -6665,10 +6667,13 @@ export class Sessions {
           (other) => other !== park && other.sessionID === park.sessionID,
         )
         const open = live?.step.has(park) === true
-        // Beside a backgrounded call no continuation is due, so even a partial event answers.
+        // Beside a backgrounded call no continuation is due, so even a partial event answers. A
+        // listed call fills its slot from whatever its event holds: a failure or a file kept for
+        // the continuation would hold the whole reply back.
+        const whole = park.member !== undefined || textOnly(data)
         const fromEvent =
           others.some((other) => other.state === "background") ||
-          (textOnly(data) && (open || others.some((other) => this.running(other))))
+          (whole && (open || others.some((other) => this.running(other))))
         if (fromEvent) this.answer(park, data)
         else {
           park.outcome = data

@@ -5324,6 +5324,79 @@ describe("the hybrid park", () => {
     }
   })
 
+  /** A failed tool event, with the error type OpenCode gives a refusal by rule or a broken call. */
+  function failed(h: Harness, toolCallId: string, message: string, type = "tool.execution"): void {
+    h.sessions.toolSettled({ sessionID: SESSION, toolCallId, error: { type, message } })
+  }
+
+  // A command still running means OpenCode owes no continuation, so only the event can fill the slot.
+  for (const { name, settle, expected } of [
+    {
+      name: "a failure",
+      settle: (h: Harness, id: string) => failed(h, id, "File not found"),
+      expected: ["read", "error", note("File not found")] as const,
+    },
+    {
+      name: "a refusal by a deny rule",
+      settle: (h: Harness, id: string) => failed(h, id, "Permission denied: read", "permission.rejected"),
+      expected: ["read", "error", note("Permission denied: read")] as const,
+    },
+    {
+      name: "an image",
+      settle: (h: Harness, id: string) =>
+        h.sessions.toolSettled({ sessionID: SESSION, toolCallId: id, content: [PNG] }),
+      expected: ["read", "completed", image] as const,
+    },
+    {
+      name: "a file Vibe cannot take",
+      settle: (h: Harness, id: string) =>
+        h.sessions.toolSettled({
+          sessionID: SESSION,
+          toolCallId: id,
+          content: [{ type: "file", mime: "application/pdf", uri: "data:application/pdf;base64,aGVsbG8=" }],
+        }),
+      expected: ["read", "completed", note("[attachment: application/pdf]")] as const,
+    },
+  ]) {
+    test(`${name} beside a running command is in the reply after the grace`, async () => {
+      const { h, id } = await shells({ grace: 200 }, { tool: "read", input: { filePath: "f" } }, sh("long"))
+      try {
+        const from = Date.now()
+        settle(h, id.f!)
+        started(h, id.long!, "sh_long")
+        const [tool, status, block] = expected
+        expect((await listResult(h)).content).toEqual([
+          note(`[1/2] ${tool}: ${status}`),
+          block,
+          note("[2/2] shell: running"),
+          note(stillInBackground("sh_long")),
+        ])
+        expect(Date.now() - from).toBeGreaterThanOrEqual(150)
+      } finally {
+        await h.dispose()
+      }
+    })
+  }
+
+  test("a failure beside a finished and a running command is in the reply after the grace", async () => {
+    const { h, id } = await shells({ grace: 200 }, { tool: "read", input: { filePath: "f" } }, sh("quick"), sh("long"))
+    try {
+      failed(h, id.f!, "File not found")
+      started(h, id.quick!, "sh_q")
+      completed(h, "sh_q", "out-q")
+      started(h, id.long!, "sh_long")
+      expect((await listResult(h)).content).toEqual(
+        listed(
+          ["read", "error", "File not found"],
+          ["shell", "completed", envelope("sh_q", "out-q")],
+          ["shell", "running", stillInBackground("sh_long")],
+        ),
+      )
+    } finally {
+      await h.dispose()
+    }
+  })
+
   test("a call that cannot go to the background holds the reply until it settles", async () => {
     const { h, id } = await shells({ grace: 10 }, sh("A"), { tool: "read", input: { filePath: "f" } })
     try {

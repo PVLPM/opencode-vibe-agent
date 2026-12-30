@@ -849,9 +849,10 @@ Further rules:
 - The stream ends with `tool-calls` when no call it carries is still running and no native call is open. It also ends
   then when Vibe's turn finishes with calls still in the background.
 - While the stream is open, or a sibling is still running, a text result is taken from `session.tool.success` and
-  answers Vibe at once. A failure or a result with a file waits for the continuation, which carries it whole. Beside a
-  backgrounded sibling the continuation is not due, so those are answered from the event. An image the event carries
-  as a `data:` URI stays an image, and any other file reads `[file omitted]`.
+  answers Vibe at once. A failure or a result with a file waits for the continuation, which carries it whole. A call
+  listed in `parallel` is answered from the event whatever it holds, and so is a call beside a backgrounded sibling,
+  where the continuation is not due. An image the event carries as a `data:` URI stays an image; any other file is named
+  `[attachment: <media type>]`, as the continuation names it.
 - The host publishes a declined ask and a dismissed `question` only after the stream ends, so a rejection and a
   `question` call end it at once. So does a call with no event within 5 s (`TOOL_EVENT_WAIT_MS`): a host that reports
   nothing gets one stream per step, resolved by the continuation.
