@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.1] — 2026-12-31
+
 ### Fixed
 
 - **A login inside a URL no longer reaches an error message or the log (#116).** `https://user:password@host` was
