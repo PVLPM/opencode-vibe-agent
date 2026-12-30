@@ -6859,14 +6859,25 @@ export class Sessions {
    * arrived. The result is late: it is discarded, never replayed, and no
    * prompt is sent for it. What a detached turn produced after its own stream
    * ended is replayed here, because this request is the next stream that carries
-   * it and the finish below is the only one it gets (§4.6).
+   * it and the finish below is the only one it gets (§4.6). A user message the
+   * request also carries and Vibe has not been given is an ordinary turn's.
    */
-  private discardLate(input: RunInput, ids: ReadonlyArray<string>): void {
+  private async discardLate(input: RunInput, ids: ReadonlyArray<string>): Promise<void> {
     for (const toolCallId of ids) {
       this.note("park.late_result", { sessionID: input.sessionID, toolCallId, state: "retired" })
     }
-    this.flush(input, this.entries.get(input.sessionID))
+    const entry = this.entries.get(input.sessionID)
+    this.flush(input, entry)
+    if (this.owes(entry, this.rendered(input, entry))) {
+      return this.serialised(input.sessionID, () => this.turn(input))
+    }
     input.emit({ type: "finish", reason: "stop", raw: "abandoned" })
+  }
+
+  /** Whether the request carries a user message Vibe has not been given (§3.4, §4.6). */
+  private owes(entry: Entry | undefined, rendered: ReturnType<typeof transcript>): boolean {
+    const seen = entry?.seen
+    return seen !== undefined && rendered.users.length > seen.count && extendsDelivered(seen, rendered.keys)
   }
 
   /**
@@ -6905,10 +6916,11 @@ export class Sessions {
         // The turn is over, and what it owes is this request's to report: a violation that
         // landed after its stream closed would otherwise be lost (D4).
         if (live?.violation !== undefined) throw live.violation
-        if (await this.settleCarriers(entry, this.rendered(input, entry), input)) return
-        // A late result is answered with nothing; a request that met a detached turn's
-        // leftovers is an ordinary turn of its own, now that they have been replayed.
-        if (parks.length > 0) {
+        const rendered = this.rendered(input, entry)
+        if (await this.settleCarriers(entry, rendered, input)) return
+        // A late result alone is answered with nothing; a request that met a detached turn's
+        // leftovers, or that brings a new message, is an ordinary turn of its own.
+        if (parks.length > 0 && !this.owes(entry, rendered)) {
           input.emit({ type: "finish", reason: "stop", raw: "abandoned" })
           return
         }
@@ -6957,9 +6969,13 @@ export class Sessions {
       // the stream before the reply it runs for. The park hand-off is not the turn's
       // finish and must still leave immediately, or the host never runs the call.
       let end: TurnEvent | undefined
+      let handedOff = false
       const emit = (event: TurnEvent) => {
         if (event.type === "finish" && event.raw !== "tool-calls") end = event
-        else input.emit(event)
+        else {
+          handedOff ||= event.type === "finish"
+          input.emit(event)
+        }
       }
       live.emit = emit
       live.detached = false
@@ -6975,10 +6991,11 @@ export class Sessions {
         if (end !== undefined) input.emit(end)
         throw live.violation
       }
-      // Every continuation awaits the same turn. A later host call closed this
-      // request's stream if it handed off the sink (ARCHITECTURE §4.6). Only the
-      // current stream can settle notices or deliver a replayed steer and its reply.
-      if (live.emit !== emit) return
+      // Every continuation awaits the same turn. A `tool-calls` finish, at a host call or at the
+      // turn's end, closed this request's stream (ARCHITECTURE §4.6): only an open one can
+      // settle notices or deliver a steer and its reply. The continuation that stream's calls
+      // bring carries them otherwise.
+      if (handedOff) return
       const rendered = this.rendered(input, entry)
       if (await this.settleCarriers(entry, rendered, input)) return
       // A steer the host promoted into the running turn arrives as a user message
@@ -6986,11 +7003,7 @@ export class Sessions {
       // settled, so the undelivered message is sent now, in this same request —
       // queueing it behind the finished turn would leave the parked call to its
       // own MCP cap and abandon it with a "nothing ran" answer after it ran.
-      if (
-        entry?.seen !== undefined &&
-        rendered.users.length > entry.seen.count &&
-        extendsDelivered(entry.seen, rendered.keys)
-      ) {
+      if (this.owes(entry, rendered)) {
         await this.serialised(input.sessionID, () => this.turn(input))
       } else if (end !== undefined) input.emit(end)
     } finally {

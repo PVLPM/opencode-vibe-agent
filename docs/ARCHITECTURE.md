@@ -831,7 +831,8 @@ Further rules:
 - The tool messages of the last step are read, and only when the last one answers a known call, because OpenCode
   replays earlier results in every request.
 - A user message in the same request, such as a steer or loaded instructions, is sent to Vibe after the running turn
-  settles. Only the continuation that still owns the stream sends it.
+  settles. Only a continuation whose stream is still open sends it. A stream that ended with `tool-calls`, at a call or
+  at the turn's end, leaves the message to the continuation those calls bring, even when that turn is already over.
 - A second call, or one made while an earlier one is still running, is not refused.
 - Refusals and denials cross MCP as `isError: true` results. Vibe drops the text of a JSON-RPC error.
 - A result for a call that is no longer parked is discarded. A tool that may have run is never run again.

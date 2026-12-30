@@ -3876,6 +3876,57 @@ describe("the hybrid park", () => {
     }
   })
 
+  test("a message sent while a later call outlives its stream is answered by that call's continuation", async () => {
+    // Call A, then a message M in the request that carries A's result; while answering, Vibe
+    // calls B, which is still running at the bound, and ends its turn.
+    const first = [
+      { call: { id: "A", tool: BRIDGED, input: input("A") } },
+      { permission: { id: "A" } },
+      { mcpCall: { tool: "subagent", input: input("A") } },
+      { gate: "attached" },
+      { call: { id: "B", tool: BRIDGED, input: input("B") } },
+      { permission: { id: "B" } },
+      { mcpCall: { tool: "subagent", input: input("B") } },
+    ]
+    const answer = [...sent("C"), { gate: "answered" }, { text: "answer to M" }]
+    const { h, synthetic, turn1, id } = await parallel({ script: { turns: [first, answer] }, bound: 300 }, "A")
+    try {
+      succeeded(h, id.A!, "out-A")
+      await closed(turn1)
+      const steered = [...stepResults([[id.A!, said("out-A")]]), ...userPrompt("M: and this")]
+      const turn2 = h.driveLive({ prompt: steered })
+      await waitFor(() => (h.events.some((event) => event.event === "turn.continuation") ? true : undefined))
+      h.open("attached")
+      const second = (await waitFor(() => emitted(turn2).B)) as string
+      h.sessions.toolCalled({ sessionID: SESSION, toolCallId: second })
+      await turn2.done
+      // The stream ended at B, so M waits for the stream that carries B's result.
+      expect(ended(turn2)).toEqual(["tool-calls"])
+      expect(h.prompts()).toHaveLength(1)
+
+      succeeded(h, second, "out-B")
+      const turn3 = h.driveLive({
+        prompt: [...steered, ...stepResults([[second, said("out-B")]]).slice(1)],
+      })
+      const third = (await waitFor(() => emitted(turn3).C)) as string
+      h.sessions.toolCalled({ sessionID: SESSION, toolCallId: third })
+      expect(h.prompts()).toHaveLength(2)
+      expect(h.prompts()[1]).toContain("M: and this")
+      // M's own call runs: its result reaches Vibe, and the answer reaches this stream.
+      succeeded(h, third, "out-C")
+      expect((await resultFor(h, "C")).content).toEqual([{ type: "text", text: "out-C" }])
+      await closed(turn3)
+      h.open("answered")
+      const turn4 = await h.settle({ prompt: stepResults([[third, said("out-C")]]) })
+      expect(text(turn4.parts)).toBe("answer to M")
+      // B's late result went back once, as its own message.
+      expect(synthetic.calls.map((call) => call.text)).toEqual([backgroundResult("completed", second, "out-B")])
+      expect(h.prompts()).toHaveLength(2)
+    } finally {
+      await h.dispose()
+    }
+  })
+
   test("a fast call returns while a slow one is still running", async () => {
     const { h, turn1, id } = await parallel(
       { script: { turns: [[...sent("slow", "fast"), { gate: "never" }]] }, cancelSettleMs: 300 },
