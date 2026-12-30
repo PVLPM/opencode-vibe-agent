@@ -668,45 +668,27 @@ switched off, and the request Vibe sends before a bridged call is answered by th
 
 A request Vibe sends about anything else is relayed:
 
-- Each `session/request_permission` is matched to its `tool_call` by session and `toolCallId`, and relayed to OpenCode's
-  `ctx.permission.assert` with the effective agent and session. OpenCode applies its rules and saved approvals and shows
-  its own prompt.
-- A call from a Vibe sub-agent is not announced to the client, so its request carries the invocation itself. The session
-  check still applies.
+- Each `session/request_permission` is matched to its `tool_call` by session and `toolCallId`. A call from a Vibe
+  sub-agent is not announced to the client, so its request names the tool itself; the session check still applies.
+- A request for one of Vibe's own tools, announced or not, is refused without reaching OpenCode, and the turn ends with
+  an error (§4.6). The relay therefore serves only the meta tools Vibe keeps.
+- Such a request goes to OpenCode's `ctx.permission.assert` with the effective agent and session. OpenCode applies its
+  rules and saved approvals and shows its own prompt.
 - The answer to Vibe is `allow_once` on allow, the reject option on a denial or decline, and cancelled on an abort.
   "Always" is stored by OpenCode as a project rule, never by Vibe.
 
-A request for one of Vibe's own tools whose call was announced is refused without reaching OpenCode (§4.6). The relay
-therefore serves `search_tool_functions`, `run_typescript` and unannounced requests.
-
 ### 4.2 Relay
 
-| Vibe tool | OpenCode action | Resource |
-| --- | --- | --- |
-| `write_file`, `edit` | `edit` | path |
-| `read_file` | `read` | path |
-| `bash`, `git_bash`, `powershell`, `process.start` | `shell` | command |
-| `grep` | `grep` | pattern |
-| `web_fetch` | `webfetch` | URL |
-| `web_search` | `websearch` | query |
-| any other | `vibe` | tool name |
+The OpenCode action is `vibe` and the resource is the tool name, which "Always" saves as shown.
 
-- A path outside the session directory, or a scope Vibe marks `outside_directory`, is checked as `external_directory`
-  first.
-- Resources are the call's own values, never Vibe's wider session patterns. Paths use forward slashes and are relative
-  inside the session directory.
-- A request is refused when a known action has no resource, the call is unknown or was already asked about, or the
-  request names another session or tool.
-- "Always" saves exactly the resource shown. A resource containing `*` or `?` saves nothing, because OpenCode would read
-  it as a wildcard. An `external_directory` glob is saved as shown.
+A request is refused when the call is unknown or was already asked about, or when it names another session or tool.
 
 ### 4.3 What OpenCode does and does not decide
 
 OpenCode's rules decide every bridged call, which goes through OpenCode's own tool and its permission check.
 
-For a request Vibe sends, OpenCode decides on the resources it states. It does not repeat its own tools' checks, such as
-shell parsing or redirect checks. It never sees an operation Vibe performs without asking, which needs one of Vibe's own
-tools to have been put back by an agent profile or an organisation's configuration (§4.6).
+A request Vibe sends is decided on the tool's name alone. OpenCode never sees an operation Vibe performs without asking,
+which needs one of Vibe's own tools to have been put back by an agent profile or an organisation's configuration (§4.6).
 
 ### 4.4 Approval mode
 

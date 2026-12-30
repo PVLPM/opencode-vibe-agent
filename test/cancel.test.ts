@@ -31,11 +31,11 @@ import {
 const WINDOWS = process.platform === "win32"
 
 /**
- * One turn that announces a `bash` call and asks permission for it, then answers. Both
+ * One turn that asks permission for a call Vibe did not announce, then answers. Both
  * cases that hold an ask open script it, one to abort it and one to steer over it.
  */
 const ASKING_TURN = [
-  { permission: { id: "c1", tool: "bash", input: { command: "rm -rf build" } } },
+  { permission: { id: "c1", tool: "run_typescript", input: { code: "1" } } },
   { text: "done" },
 ]
 

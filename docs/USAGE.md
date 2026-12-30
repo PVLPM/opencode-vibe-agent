@@ -56,21 +56,9 @@ current turn.
 
 OpenCode runs the tools, and your rules apply as they do with any provider.
 
-Vibe itself can still ask for permission, for example when a layer above the plugin puts one of its tools back. The plugin
-passes such a request to OpenCode, which allows it, denies it or asks you:
-
-| Vibe tool | OpenCode permission |
-| --- | --- |
-| `write_file`, `edit` | `edit` |
-| `bash`, `git_bash`, `powershell`, `process.start` | `shell` |
-| `read_file` | `read` |
-| `grep` | `grep` |
-| `web_fetch` | `webfetch` |
-| `web_search` | `websearch` |
-| anything outside the project directory | `external_directory`, checked first |
-| any other tool | `vibe`, with the tool name as the resource |
-
-"Always allow" saves a rule for that exact path or command in your OpenCode project. It never changes Vibe's configuration.
+Vibe's own tools are switched off. If a layer above the plugin puts one back and Vibe asks to run it, the plugin refuses
+and the turn ends with an error. The tools Vibe keeps for finding and calling OpenCode's tools are the exception: when
+Vibe asks about one, OpenCode decides under the `vibe` permission, with the tool name as the resource.
 
 ## Skills, MCP servers and instructions
 

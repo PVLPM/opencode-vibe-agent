@@ -14,6 +14,8 @@ All notable changes to this project are documented here. The format follows
   - set up the skills and MCP servers you used in Vibe in OpenCode;
   - check your OpenCode permission rules, which now decide every file, shell and web call;
   - if you set `hostTools`, note that the list is the model's whole tool set, so add every tool it needs or delete it.
+- **Asking about one of Vibe's own tools.** A request from a Vibe sub-agent, which it does not announce, used to be
+  put to OpenCode's rules. It is now refused like an announced one.
 
 ### Added
 

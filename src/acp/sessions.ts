@@ -66,7 +66,7 @@ import {
   type BridgeTool,
   type BridgeTransport,
 } from "./bridge.ts"
-import { answer, decide, map, saveFor, type AnnouncedCall, type Assert, type AssertRequest } from "./permission.ts"
+import { answer, decide, map, type AnnouncedCall, type Assert, type AssertRequest } from "./permission.ts"
 import { answerOf, mapElicitation } from "./elicitation.ts"
 import type { FormBridge, FormSource, FormSurface } from "./forms.ts"
 import { instructionSources } from "../model/instructions.ts"
@@ -5791,7 +5791,7 @@ export class Sessions {
   // --------------------------------------------------------------- permissions
 
   /**
-   * One ask, relayed to OpenCode's own actions and asserted through the public
+   * One ask, admitted for a bridged tool and otherwise asserted through the public
    * Effect entry, with the session's effective agent. Anything unmapped or
    * mismatched is answered cancelled; a granted request is `allow_once`, a denied
    * one is `reject_once`, and a plain rejection also stops the step.
@@ -5799,7 +5799,7 @@ export class Sessions {
   private async permission(entry: Entry, request: PermissionRequest): Promise<PermissionAnswer> {
     const live = entry.live
     if (!live || live.closing.value || live.fenced.value) return "cancelled"
-    const bare = { request, acpSessionId: entry.vibeSessionId ?? "", calls: live.calls, location: entry.cwd }
+    const bare = { request, acpSessionId: entry.vibeSessionId ?? "", calls: live.calls }
     const bridge = this.bridge
     const mapping =
       bridge === undefined
@@ -5815,12 +5815,13 @@ export class Sessions {
     if (call) call.consumed = true
     // A native tool asking is the configuration error a call that ran is, one step
     // earlier: nothing about it may reach the user's approval flow, and the turn
-    // stops here rather than at the call's terminal update (D4, §4.6). The announcement is
-    // what names the tool, so a bridged or meta call never lands here.
-    if (call !== undefined && this.isStray(call.tool)) {
-      this.note("permission.stray", { sessionID: entry.sessionID, tool: call.tool })
-      if (live.violation === undefined) live.violation = this.refuse(strayAsked(call.tool))
-      void this.fence(live, `native ${call.tool} asked`)
+    // stops here rather than at the call's terminal update (D4, §4.6). The announcement
+    // names the tool, or the request itself does when nothing announced it.
+    const tool = call?.tool ?? (mapping.kind === "assert" ? mapping.tool : undefined)
+    if (tool !== undefined && this.isStray(tool)) {
+      this.note("permission.stray", { sessionID: entry.sessionID, tool })
+      if (live.violation === undefined) live.violation = this.refuse(strayAsked(tool))
+      void this.fence(live, `native ${tool} asked`)
       return answer(request.options, "rejected")
     }
     if (mapping.kind === "refuse") {
@@ -5838,20 +5839,17 @@ export class Sessions {
     }
     // No `source` is sent: the host uses it to attribute a rejection to the
     // OpenCode tool call that asked, and no such id reaches a provider.
-    const asserts: AssertRequest[] = mapping.checks.map((check) => {
-      // `save` only decides whether the host's prompt offers "always" and what
-      // that answer persists; the answer to Vibe stays `allow_once` below.
-      const save = saveFor(check)
-      return {
-        sessionID: entry.sessionID,
-        agent: live.agent,
-        action: check.action,
-        resources: [...check.resources],
-        ...(save === undefined ? {} : { save: [...save] }),
-        metadata: { provider: "vibe-agent", tool: mapping.tool },
-      }
-    })
-    const outcome = await decide(this.options.assert, asserts, live.fibers)
+    // `save` only decides what the host's "always" persists; the answer to Vibe stays
+    // `allow_once` below.
+    const asserted: AssertRequest = {
+      sessionID: entry.sessionID,
+      agent: live.agent,
+      action: "vibe",
+      resources: [mapping.tool],
+      save: [mapping.tool],
+      metadata: { provider: "vibe-agent", tool: mapping.tool },
+    }
+    const outcome = await decide(this.options.assert, asserted, live.fibers)
     // A steer or a fence that landed while this decision ran closes the turn, and a grant
     // must not reach a runtime nobody is waiting for: the ask is answered `cancelled` even
     // though the assertion itself allowed (§3.5, §4.6).
