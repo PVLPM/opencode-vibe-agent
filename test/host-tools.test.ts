@@ -30,6 +30,7 @@ import { Effect } from "effect"
 
 import {
   AGENT_HEADER,
+  BRIDGE_PREFIX,
   BRIDGE_SERVER,
   DEFAULT_TOOL_MODE,
   decideHostTools,
@@ -3678,6 +3679,12 @@ describe("the hybrid park", () => {
     readonly bare?: boolean
     /** The host's pending-permission surface, for a case that reads what the dock answered. */
     readonly watch?: MemoryPermissionWatch
+    /**
+     * How long an emitted call waits for the host's first tool event. 0, the default here, is a
+     * host that publishes none: the stream ends at the call. The parallel cases below publish
+     * the events and name a long wait.
+     */
+    readonly eventWait?: number
   }
 
   /** A hybrid session whose first bridged call is already parked. */
@@ -3694,6 +3701,7 @@ describe("the hybrid park", () => {
       toolMode: "opencode",
       ...(rig.bare === true ? undefined : { synthetic: synthetic.synthetic }),
       backgroundAfterMs: rig.bound ?? 5_000,
+      toolEventWaitMs: rig.eventWait ?? 0,
       ...(rig.watch === undefined ? undefined : { permissionWatch: rig.watch }),
       // Only the case that measures a fence names a settle bound; the rest take the default.
       ...(rig.cancelSettleMs === undefined ? undefined : { cancelSettleMs: rig.cancelSettleMs }),
@@ -3913,26 +3921,24 @@ describe("the hybrid park", () => {
     }
   }, 30_000)
 
-  test("a new bridged call while one is backgrounded is refused, naming the running call", async () => {
+  test("a new bridged call while one is backgrounded starts beside it", async () => {
     const { h, turn1, toolCallId } = await hybrid({
       script: { turns: [STEPS] },
       tools: ["subagent", "todowrite"],
       passed: [...PASSED],
-      bound: 100,
+      bound: 1_000,
     })
     try {
-      await waitFor(() => (h.entries("mcp-result").length > 1 ? true : undefined))
+      await waitFor(() => (h.entries("mcp-result").length > 0 ? true : undefined))
       expect(mcpResult(h, 0).content[0]!.text).toBe(stillRunning("subagent", toolCallId))
-      const refused = mcpResult(h, 1)
-      expect(refused.isError).toBe(true)
-      expect(refused.content[0]!.text).toBe(
-        `vibe-agent: subagent (${toolCallId}) is still running in OpenCode, and OpenCode runs one step at a time, so this ` +
-          `todowrite call was not started. End your turn; ${toolCallId}'s result will arrive as a message, then call ` +
-          "todowrite again.",
-      )
-      // The refusal is not a park: the call that is running keeps the registry.
-      expect(h.sessions.parkCount).toBe(1)
+      // The stream ended at the first call here, so the second waits for the next request.
+      await waitFor(() => h.events.find((event) => event.event === "park.waiting" && event.data?.tool === "todowrite"))
+      expect(h.sessions.parkCount).toBe(2)
+      expect(h.events.some((event) => event.event === "park.refused")).toBe(false)
+      const next = answers(h, toolCallId, "slow")
+      expect(await parked(next)).not.toBe(toolCallId)
       await turn1.done
+      await next.done
     } finally {
       await h.dispose()
     }
@@ -4217,6 +4223,471 @@ describe("the hybrid park", () => {
           "plugin was given no synthetic surface), so Vibe will not see it. OpenCode's own tool call still shows it.",
       })
       expect(h.sessions.parkCount).toBe(0)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  // ------------------------------------------------------------ several calls at once
+
+  /** One call's input, distinct per name so its result can be told from a sibling's. */
+  const input = (name: string) => ({ agent: "general", prompt: name })
+
+  /** The calls Vibe sends without waiting for one another, announced and admitted in order. */
+  const sent = (...names: string[]) =>
+    names.flatMap((name) => [
+      { call: { id: name, tool: BRIDGED, input: input(name) } },
+      { permission: { id: name } },
+      { mcpCallAsync: { tool: "subagent", input: input(name) } },
+    ])
+
+  /** The host tool-calls a stream carries, call id by the name in its input. */
+  function emitted(turn: LiveTurn): Record<string, string> {
+    // SAFETY: every host call these cases send carries `input(name)`, which has a `prompt`.
+    return Object.fromEntries(
+      toolCalls(turn.parts)
+        .filter((part) => HOST_CALL.test(part.toolCallId))
+        .map((part) => [(JSON.parse(part.input) as { prompt: string }).prompt, part.toolCallId]),
+    )
+  }
+
+  /** A hybrid session whose named calls are all on its open stream, with the host's events flowing. */
+  async function parallel(rig: Rig, ...names: string[]) {
+    const synthetic = new MemorySynthetic()
+    const h = harness(rig.script, {
+      hostTools: ["subagent", ...(rig.tools ?? [])],
+      toolMode: "opencode",
+      synthetic: synthetic.synthetic,
+      backgroundAfterMs: rig.bound ?? 30_000,
+      toolEventWaitMs: rig.eventWait ?? 30_000,
+      ...(rig.cancelSettleMs === undefined ? undefined : { cancelSettleMs: rig.cancelSettleMs }),
+    })
+    await h.ready()
+    const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
+    await waitFor(() => (names.every((name) => name in emitted(turn1)) ? true : undefined))
+    const id = emitted(turn1)
+    // OpenCode publishes `session.tool.called` as it reads each call off the open stream.
+    for (const name of names) h.sessions.toolCalled({ sessionID: SESSION, toolCallId: id[name]! })
+    return { h, synthetic, turn1, id }
+  }
+
+  function succeeded(h: Harness, toolCallId: string, value: string): void {
+    h.sessions.toolSettled({ sessionID: SESSION, toolCallId, content: [{ type: "text", text: value }] })
+  }
+
+  /** The MCP result Vibe got for the call of that name, once it has one. */
+  async function resultFor(h: Harness, name: string) {
+    const entry = await waitFor(() =>
+      // SAFETY: the fake logs the input it sent, which these cases build with `input(name)`.
+      h.entries("mcp-result").find((candidate) => (candidate.input as { prompt: string }).prompt === name),
+    )
+    // SAFETY: an MCP `tools/call` result as the bridge writes it.
+    return entry.result as { content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>; isError?: boolean }
+  }
+
+  /** What OpenCode sends once a step's tools ended: one tool message per result. */
+  function stepResults(
+    results: ReadonlyArray<readonly [toolCallId: string, output: LanguageModelV3ToolResultOutput]>,
+  ): LanguageModelV3Prompt {
+    return [
+      ...userPrompt("delegate this"),
+      {
+        role: "assistant",
+        content: results.map(([toolCallId]) => ({
+          type: "tool-call" as const,
+          toolCallId,
+          toolName: "subagent",
+          input: SUBAGENT_INPUT,
+        })),
+      },
+      ...results.map(([toolCallId, output]) => ({
+        role: "tool" as const,
+        content: [{ type: "tool-result" as const, toolCallId, toolName: "subagent", output }],
+      })),
+    ]
+  }
+
+  const said = (value: string) => ({ type: "text" as const, value })
+  /** The stream ended: the harness's `done` only resolves when the whole turn does. */
+  const closed = (turn: LiveTurn) => waitFor(() => (ended(turn).length > 0 ? true : undefined))
+  const ended = (turn: LiveTurn) => parts(turn.parts, "finish").map((part) => part.finishReason.unified)
+
+  test("three calls run at once and each result returns to its own call, in any order", async () => {
+    const { h, turn1, id } = await parallel(
+      { script: { turns: [[...sent("A", "B", "C"), { gate: "answered" }, { text: "sum" }]] } },
+      "A",
+      "B",
+      "C",
+    )
+    try {
+      expect(ended(turn1)).toEqual([])
+      for (const name of ["C", "A", "B"]) succeeded(h, id[name]!, `out-${name}`)
+      for (const name of ["A", "B", "C"]) {
+        expect((await resultFor(h, name)).content).toEqual([{ type: "text", text: `out-${name}` }])
+      }
+      // The step's last result closes its stream.
+      await closed(turn1)
+      expect(ended(turn1)).toEqual(["tool-calls"])
+      // The continuation repeats all three results: none is delivered again, and nothing is prompted.
+      const next = h.driveLive({ prompt: stepResults(["A", "B", "C"].map((name) => [id[name]!, said(`out-${name}`)])) })
+      h.open("answered")
+      const settled = await next.done
+      expect(text(settled.parts)).toBe("sum")
+      expect(ended(next)).toEqual(["stop"])
+      expect(h.entries("mcp-result")).toHaveLength(3)
+      expect(h.prompts()).toHaveLength(1)
+      expect(h.sessions.parkCount).toBe(0)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a fast call returns while a slow one is still running", async () => {
+    const { h, turn1, id } = await parallel(
+      { script: { turns: [[...sent("slow", "fast"), { gate: "never" }]] }, cancelSettleMs: 300 },
+      "slow",
+      "fast",
+    )
+    try {
+      succeeded(h, id.fast!, "quick")
+      expect((await resultFor(h, "fast")).content).toEqual([{ type: "text", text: "quick" }])
+      expect(h.entries("mcp-result")).toHaveLength(1)
+      expect(ended(turn1)).toEqual([])
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("one call backgrounds while its sibling completes and a later one starts on the same stream", async () => {
+    const { h, turn1, id } = await parallel(
+      {
+        script: { turns: [[...sent("slow", "fast"), { gate: "more" }, ...sent("late"), { gate: "end" }]] },
+        bound: 300,
+      },
+      "slow",
+      "fast",
+    )
+    try {
+      succeeded(h, id.fast!, "quick")
+      expect((await resultFor(h, "slow")).content[0]!.text).toBe(stillRunning("subagent", id.slow!))
+      h.open("more")
+      await waitFor(() => emitted(turn1).late)
+      succeeded(h, emitted(turn1).late!, "later")
+      expect((await resultFor(h, "late")).content).toEqual([{ type: "text", text: "later" }])
+      expect(ended(turn1)).toEqual([])
+      // Vibe's turn ends with a call still in the background, which closes the stream.
+      h.open("end")
+      await turn1.done
+      expect(ended(turn1)).toEqual(["tool-calls"])
+      expect(h.sessions.parkCount).toBe(1)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("two backgrounded calls wake once each, and the step's continuation repeats neither", async () => {
+    const { h, synthetic, turn1, id } = await parallel(
+      { script: { turns: [[...sent("A", "B"), { gate: "end" }]] }, bound: 100 },
+      "A",
+      "B",
+    )
+    try {
+      await resultFor(h, "A")
+      await resultFor(h, "B")
+      expect(ended(turn1)).toEqual([])
+      h.open("end")
+      await turn1.done
+      expect(ended(turn1)).toEqual(["tool-calls"])
+      succeeded(h, id.B!, "out-B")
+      succeeded(h, id.A!, "out-A")
+      await waitFor(() => (synthetic.calls.length > 1 ? true : undefined))
+      expect(synthetic.calls.map((call) => call.text)).toEqual([
+        backgroundResult("completed", id.B!, "out-B"),
+        backgroundResult("completed", id.A!, "out-A"),
+      ])
+      const next = await h.settle({ prompt: stepResults([[id.A!, said("out-A")], [id.B!, said("out-B")]]) })
+      expect(next.error).toBeUndefined()
+      expect(finish(next.parts)?.finishReason.unified).toBe("stop")
+      expect(synthetic.calls).toHaveLength(2)
+      expect(h.entries("mcp-result")).toHaveLength(2)
+      expect(h.prompts()).toHaveLength(1)
+      expect(h.sessions.parkCount).toBe(0)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a backgrounded call that finishes while Vibe works on closes the step, and its continuation attaches", async () => {
+    const { h, synthetic, turn1, id } = await parallel(
+      { script: { turns: [[...sent("A"), { gate: "more" }, { text: "tail" }]] }, bound: 100 },
+      "A",
+    )
+    try {
+      await resultFor(h, "A")
+      succeeded(h, id.A!, "out-A")
+      await closed(turn1)
+      expect(ended(turn1)).toEqual(["tool-calls"])
+      const next = h.driveLive({ prompt: stepResults([[id.A!, said("out-A")]]) })
+      h.open("more")
+      expect(text((await next.done).parts)).toBe("tail")
+      expect(synthetic.calls).toHaveLength(1)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a turn that finished before the continuation hands it the rest, with no prompt", async () => {
+    const { h, turn1, id } = await parallel({ script: { turns: [[...sent("A"), { gate: "go" }, { text: "tail" }]] } }, "A")
+    try {
+      succeeded(h, id.A!, "out-A")
+      await closed(turn1)
+      h.open("go")
+      await waitFor(() => h.events.find((event) => event.event === "turn.ended"))
+      const next = await h.settle({ prompt: stepResults([[id.A!, said("out-A")]]) })
+      expect(next.error).toBeUndefined()
+      expect(text(next.parts)).toBe("tail")
+      expect(h.prompts()).toHaveLength(1)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a decline closes the step at once, answers the declined call, and reports its siblings as stopped by it", async () => {
+    const { h, synthetic, turn1, id } = await parallel(
+      { script: { turns: [[...sent("A", "B", "C"), { gate: "go" }, { text: "sum" }]] } },
+      "A",
+      "B",
+      "C",
+    )
+    try {
+      await h.sessions.permissionAsked({ sessionID: SESSION, action: "subagent", requestID: "per_B", toolCallId: id.B! })
+      h.sessions.permissionReplied({ sessionID: SESSION, requestID: "per_B", reply: "reject" })
+      // OpenCode publishes the failures only after the stream ends, so the reply closes it.
+      await closed(turn1)
+      expect(ended(turn1)).toEqual(["tool-calls"])
+      for (const name of ["B", "A", "C"]) {
+        h.sessions.toolSettled({
+          sessionID: SESSION,
+          toolCallId: id[name]!,
+          error: { type: "aborted", message: "Tool execution interrupted" },
+        })
+      }
+      expect((await resultFor(h, "B")).content).toEqual([{ type: "text", text: "rejected by the user" }])
+      for (const name of ["A", "C"]) {
+        const result = await resultFor(h, name)
+        expect(result.isError).toBe(true)
+        expect(result.content[0]!.text).toBe(
+          `vibe-agent: subagent (${id[name]}) was stopped because the user declined another call of the same step; ` +
+            "it may have partly run.",
+        )
+      }
+      expect(h.events.some((event) => event.event === "turn.fenced")).toBe(false)
+      await waitFor(() => (synthetic.calls.length > 0 ? true : undefined))
+      expect(synthetic.calls.map((call) => call.text)).toEqual([carrier("subagent", id.B!)])
+      h.open("go")
+      const next = await h.settle({ prompt: conversation("delegate this", carrier("subagent", id.B!)) })
+      expect(text(next.parts)).toBe("sum")
+      expect(h.prompts()).toHaveLength(1)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a user stop with several calls in flight fails them all closed and fences the turn", async () => {
+    const { h, turn1, id } = await parallel(
+      { script: { turns: [[...sent("A", "B"), { gate: "never" }]] }, cancelSettleMs: 300 },
+      "A",
+      "B",
+    )
+    try {
+      stopped(h, id.A!)
+      await turn1.done
+      expect(h.events.filter((event) => event.event === "park.abandoned")).toHaveLength(2)
+      expect(h.events.filter((event) => event.event === "turn.fenced")).toHaveLength(1)
+      expect(h.sessions.parkCount).toBe(0)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("Vibe cancelling one of several calls leaves the turn and its siblings alone", async () => {
+    const { h, synthetic, turn1, id } = await parallel(
+      { script: { turns: [[...sent("A", "B"), { gate: "cancel" }, { mcpCancel: input("A") }, { gate: "never" }]] }, cancelSettleMs: 300 },
+      "A",
+      "B",
+    )
+    try {
+      h.open("cancel")
+      await waitFor(() => h.events.find((event) => event.event === "park.cancelled"))
+      expect(h.events.some((event) => event.event === "turn.fenced")).toBe(false)
+      succeeded(h, id.B!, "out-B")
+      expect((await resultFor(h, "B")).content).toEqual([{ type: "text", text: "out-B" }])
+      // OpenCode still runs the cancelled call, so its outcome arrives as a wake.
+      succeeded(h, id.A!, "out-A")
+      await waitFor(() => (synthetic.calls.length > 0 ? true : undefined))
+      expect(synthetic.calls[0]!.text).toBe(backgroundResult("completed", id.A!, "out-A"))
+      await turn1.done
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("an image or a failure is left to the continuation, which delivers it whole", async () => {
+    const { h, turn1, id } = await parallel(
+      { script: { turns: [[...sent("img", "bad"), { gate: "never" }]] }, cancelSettleMs: 300 },
+      "img",
+      "bad",
+    )
+    try {
+      h.sessions.toolSettled({
+        sessionID: SESSION,
+        toolCallId: id.img!,
+        content: [{ type: "file", text: undefined }],
+      })
+      expect(h.entries("mcp-result")).toHaveLength(0)
+      h.sessions.toolSettled({ sessionID: SESSION, toolCallId: id.bad!, error: { type: "tool.execution", message: "no" } })
+      await closed(turn1)
+      expect(ended(turn1)).toEqual(["tool-calls"])
+      expect(h.entries("mcp-result")).toHaveLength(0)
+      h.driveLive({
+        prompt: stepResults([
+          [id.img!, { type: "content", value: [{ type: "image-data", data: "aGVsbG8=", mediaType: "image/png" }] }],
+          [id.bad!, { type: "error-text", value: "no" }],
+        ]),
+      })
+      expect((await resultFor(h, "img")).content).toEqual([{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }])
+      expect(await resultFor(h, "bad")).toEqual({ content: [{ type: "text", text: "no" }], isError: true })
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a result only the continuation could carry is answered from the event when a background sibling holds the step", async () => {
+    const { h, id } = await parallel(
+      { script: { turns: [[...sent("slow"), { gate: "more" }, ...sent("bad"), { gate: "never" }]] }, bound: 300, cancelSettleMs: 300 },
+      "slow",
+    )
+    try {
+      await resultFor(h, "slow")
+      h.open("more")
+      const turn = await waitFor(() => h.events.filter((event) => event.event === "park.injected")[1])
+      h.sessions.toolSettled({
+        sessionID: SESSION,
+        toolCallId: String(turn.data?.toolCallId),
+        error: { type: "tool.execution", message: "No such file" },
+      })
+      expect(await resultFor(h, "bad")).toEqual({ content: [{ type: "text", text: "No such file" }], isError: true })
+      expect(id.slow).toBeDefined()
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a host that publishes no tool events gets the stream closed, and the continuation resolves every call", async () => {
+    const h = harness(
+      { turns: [[...sent("A", "B"), { gate: "go" }, { text: "sum" }]] },
+      { hostTools: ["subagent"], toolMode: "opencode", toolEventWaitMs: 500 },
+    )
+    await h.ready()
+    try {
+      const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
+      await closed(turn1)
+      expect(ended(turn1)).toEqual(["tool-calls"])
+      const id = emitted(turn1)
+      expect(Object.keys(id)).toEqual(["A", "B"])
+      h.open("go")
+      const next = await h.settle({ prompt: stepResults([[id.A!, said("out-A")], [id.B!, said("out-B")]]) })
+      for (const name of ["A", "B"]) {
+        expect((await resultFor(h, name)).content).toEqual([{ type: "text", text: `out-${name}` }])
+      }
+      expect(text(next.parts)).toBe("sum")
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("calls made while a native call is open are all injected when it settles", async () => {
+    const h = harness(
+      {
+        turns: [
+          [
+            { call: { id: "meta", tool: "search_tool_functions", input: {} } },
+            ...sent("A", "B"),
+            { gate: "native" },
+            { update: { id: "meta", status: "completed", text: "found" } },
+            { gate: "never" },
+          ],
+        ],
+      },
+      { hostTools: ["subagent"], toolMode: "opencode", toolEventWaitMs: 30_000, cancelSettleMs: 300 },
+    )
+    await h.ready()
+    try {
+      const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
+      await waitFor(() => (h.sessions.parkCount === 2 ? true : undefined))
+      expect(emitted(turn1)).toEqual({})
+      h.open("native")
+      await waitFor(() => (Object.keys(emitted(turn1)).length === 2 ? true : undefined))
+      expect(ended(turn1)).toEqual([])
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a step with two calls reports its usage once, on the stream that closes it", async () => {
+    const { h, turn1, id } = await parallel(
+      {
+        script: {
+          usages: [{ inputTokens: 3_000, outputTokens: 80 }],
+          turns: [
+            [
+              { usage: { promptTokens: 1_000, completionTokens: 50, used: 1_050 } },
+              ...sent("A", "B"),
+              { usage: { promptTokens: 3_000, completionTokens: 80, used: 2_030 } },
+              { gate: "go" },
+            ],
+          ],
+        },
+      },
+      "A",
+      "B",
+    )
+    try {
+      succeeded(h, id.A!, "a")
+      succeeded(h, id.B!, "b")
+      await closed(turn1)
+      h.open("go")
+      const next = await h.settle({ prompt: stepResults([[id.A!, said("a")], [id.B!, said("b")]]) })
+      const output = [...parts(turn1.parts, "finish"), ...parts(next.parts, "finish")]
+        .map((part) => part.usage.outputTokens.total ?? 0)
+        .reduce((sum, value) => sum + value, 0)
+      expect(output).toBe(80)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a bridged question ends the stream at once: its dismissal is published only after the stream ends", async () => {
+    const h = harness(
+      {
+        turns: [
+          [
+            { call: { id: "q", tool: `${BRIDGE_PREFIX}.question`, input: {} } },
+            { permission: { id: "q" } },
+            { mcpCall: { tool: "question", input: {} } },
+          ],
+        ],
+      },
+      { hostTools: [], toolMode: "opencode", toolEventWaitMs: 30_000, cancelSettleMs: 300 },
+    )
+    await h.ready()
+    try {
+      const turn1 = h.driveLive({
+        prompt: userPrompt("ask"),
+        tools: [{ type: "function", name: "question", inputSchema: { type: "object" } }],
+      })
+      await closed(turn1)
+      expect(ended(turn1)).toEqual(["tool-calls"])
     } finally {
       await h.dispose()
     }

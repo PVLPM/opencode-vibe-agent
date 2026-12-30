@@ -17,6 +17,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **A call to an OpenCode tool is no longer refused while another one is still running (#107).** In `"opencode"` mode the
+  model could not start a tool while an earlier call was waiting for approval or still running. Each call now has its
+  own 45 s limit, and results come back as their own messages. A text result also returns to Vibe as soon as OpenCode
+  publishes it. Vibe still sends the calls of one program one after another.
 - **Built and tested against the OpenCode 2.7.0 packages.** OpenCode 2.4.2 is still the oldest supported version.
 - `docs/TROUBLESHOOTING.md` explains that error, and why a subagent can have more or fewer tools than you expect (#108).
 

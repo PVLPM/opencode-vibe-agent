@@ -41,8 +41,8 @@ change. Set the rule to `allow`:
 Vibe limits each call to an OpenCode tool to 60 seconds.
 
 In `"opencode"` mode, a call still running after 45 seconds, or still waiting for your approval, continues in OpenCode while
-Vibe ends its turn. The result arrives as a new message and the model carries on from there. Only one such call can run at a
-time. Reloading the plugin or closing the session loses the result, with a warning.
+Vibe ends its turn. The result arrives as a new message and the model carries on from there. The model can start other
+tools while such a call is running. Vibe itself sends the calls of one program one after another. Reloading the plugin or closing the session loses the result, with a warning.
 
 In `"vibe"` mode, an OpenCode tool that takes longer than 60 seconds fails.
 

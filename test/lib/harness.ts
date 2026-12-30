@@ -232,6 +232,8 @@ export interface HarnessOptions {
   readonly synthetic?: SyntheticSurface
   /** How long a bridged call waits for its result before it is backgrounded (§4.6). */
   readonly backgroundAfterMs?: number
+  /** How long an emitted host call waits for the host's first tool event (§4.6). */
+  readonly toolEventWaitMs?: number
   /**
    * OpenCode's form surface; absent leaves elicitation off and `question` bridged. A
    * bridge is wrapped into a source that answers with it; a source is used as given,
@@ -408,6 +410,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     ...(options.permissionWatch === undefined ? undefined : { permissionWatch: options.permissionWatch }),
     ...(options.synthetic === undefined ? undefined : { synthetic: options.synthetic }),
     ...(options.backgroundAfterMs === undefined ? undefined : { backgroundAfterMs: options.backgroundAfterMs }),
+    ...(options.toolEventWaitMs === undefined ? undefined : { toolEventWaitMs: options.toolEventWaitMs }),
     ...(options.bridgeHelloGraceMs === undefined ? undefined : { bridgeHelloGraceMs: options.bridgeHelloGraceMs }),
     ...(options.forms === undefined ? undefined : { forms: formSourceOf(options.forms) }),
     ...(options.elicitationTimeoutMs === undefined ? undefined : { elicitationTimeoutMs: options.elicitationTimeoutMs }),
