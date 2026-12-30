@@ -5,11 +5,12 @@
 // what Vibe sent to the model: a message undone in OpenCode has to be absent from it.
 //
 // The plugin runs from a copy that differs from the source in one place: `readAccount` is
-// answered here, because a throwaway profile has no account for ARCHITECTURE §5 to read. Sign-in, allowance, real answers, tool calls and background results
-// are outside what a run shows.
+// answered here, because a throwaway profile has no account for ARCHITECTURE §5 to read. Sign-in, allowance, real answers and background results
+// are outside what a run shows. `parallel` has the canned model write one program that awaits three of OpenCode's
+// shell calls together; it reports whether they overlapped, which Vibe's stdio MCP client decides, and does not assert it.
 //
 //   node tools/acceptance/canned-live.mjs --vibe-acp <vibe-acp> --opencode <opencode> \
-//     [--plugin-root <worktree>] [--only undo,two] [--out <dir>] [--port 4810] [--keep]
+//     [--plugin-root <worktree>] [--only undo,parallel] [--out <dir>] [--port 4810] [--keep]
 //
 // Exits 1 when a check fails. The run directory is removed after a clean run; a failed run, or
 // `--keep`, leaves it with the model requests, the plugin's log and the servers' output.
@@ -68,6 +69,25 @@ const requests = []
 /** The prompts whose answers wait until they are released, for a turn that has to be caught in flight. */
 const held = new Map()
 
+/** A prompt text to the `run_typescript` program its first model request is answered with. */
+const programs = new Map()
+
+/** The tool call one request is answered with: a scripted program, once, before any tool result. */
+function scripted(body) {
+  const last = body.messages.at(-1)
+  if (last?.role !== "user") return undefined
+  const asked = JSON.stringify(last)
+  const code = [...programs].find(([text]) => asked.includes(text))?.[1]
+  const tool = body.tools?.find((entry) => entry.function.name.endsWith("run_typescript"))?.function
+  if (code === undefined || tool === undefined) return undefined
+  const field = tool.parameters.required?.[0] ?? "code"
+  return {
+    id: "cannedcal",
+    type: "function",
+    function: { name: tool.name, arguments: JSON.stringify({ [field]: code }) },
+  }
+}
+
 const modelServer = http.createServer((request, response) => {
   let received = ""
   request.on("data", (chunk) => (received += chunk))
@@ -82,8 +102,20 @@ const modelServer = http.createServer((request, response) => {
     const asked = JSON.stringify(body.messages.at(-1))
     for (const [text, released] of held) if (asked.includes(text)) await released
     const content = `canned-reply-${index}`
+    const call = scripted(body)
     const answer = { id: `canned-${index}`, created: 1, model: body.model }
     const usage = { prompt_tokens: 1000, completion_tokens: 10, total_tokens: 1010 }
+    if (body.stream && call !== undefined) {
+      response.writeHead(200, { "content-type": "text/event-stream" })
+      const chunk = (choice, extra) =>
+        response.write(
+          `data: ${JSON.stringify({ ...answer, object: "chat.completion.chunk", choices: [choice], ...extra })}\n\n`,
+        )
+      chunk({ index: 0, delta: { role: "assistant", tool_calls: [{ index: 0, ...call }] }, finish_reason: null })
+      chunk({ index: 0, delta: {}, finish_reason: "tool_calls" }, { usage })
+      response.end("data: [DONE]\n\n")
+      return
+    }
     if (!body.stream) {
       const choices = [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }]
       response.writeHead(200, { "content-type": "application/json" })
@@ -413,6 +445,46 @@ const SCENARIOS = {
     await undo(b, session, "V-2")
     await turn(a, session, "V-4")
     checkContext("an undo in one process reaches the other", "V-4", { "V-1": 1, "V-2": 0, "V-3": 0, "V-4": 1 })
+  },
+  async parallel(a) {
+    // Each command records when it started and ended, so an overlap is read off the clock.
+    const marks = path.join(run, "parallel-marks.log")
+    const script = path.join(run, "sleeper.cjs")
+    fs.writeFileSync(
+      script,
+      `const fs = require("node:fs")
+const [name, ms] = process.argv.slice(2)
+const mark = (what) => fs.appendFileSync(${JSON.stringify(marks)}, what + " " + name + " " + Date.now() + "\\n")
+mark("start")
+setTimeout(() => { mark("end"); console.log("slept-" + name) }, Number(ms))
+`,
+    )
+    const calls = [["alpha", 8000], ["bravo", 1000], ["charlie", 3000]]
+    const commands = calls.map(([name, ms]) => `node ${slash(script)} ${name} ${ms}`)
+    programs.set(
+      "P-1",
+      `const results = await Promise.all(${JSON.stringify(commands)}.map((command) =>
+  tools.mcp_opencode_host.shell({ command })))
+console.log(JSON.stringify(results))
+return results`,
+    )
+    const session = await create(a, "parallel")
+    const shown = await turn(a, session, "P-1")
+    const at = {}
+    for (const line of fs.readFileSync(marks, "utf8").trim().split("\n")) {
+      const [what, name, time] = line.split(" ")
+      ;(at[name] ??= {})[what] = Number(time)
+    }
+    const ran = fs.readFileSync(marks, "utf8")
+    check("each bridged call ran exactly once", ran.match(/^start /gm)?.length === 3, ran)
+    const overlap =
+      Math.max(...Object.values(at).map((call) => call.start)) < Math.min(...Object.values(at).map((call) => call.end))
+    console.log(`NOTE the three bridged calls ${overlap ? "overlapped" : "ran one after another"}`)
+    const results = requests.flatMap((entry) => entry.body.messages).filter((message) => message.role === "tool")
+    const answered = JSON.stringify(results.at(-1) ?? "")
+    const order = calls.map(([name]) => answered.indexOf(`slept-${name}`))
+    check("Vibe got each call's own result, in the program's order", order[0] >= 0 && order[0] < order[1] && order[1] < order[2], answered)
+    check("OpenCode shows the turn ending with the model's reply", /canned-reply-\d+/.test(shown), shown)
   },
   async "two-compact"(a, b) {
     const session = await create(a, "two-compact")
