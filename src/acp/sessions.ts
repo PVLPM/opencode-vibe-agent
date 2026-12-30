@@ -6474,7 +6474,8 @@ export class Sessions {
    * `isError` MCP result, the OpenCode step is aborted (so an interrupted
    * native assert withdraws its pending ask instead of leaving a ghost), and
    * any late native result is discarded — the park stays failed, never replayed.
-   * No timer bounds this; Vibe's own 60 s MCP call bound is the only clock.
+   * The turn is fenced before the reply: a reply that completes a `parallel` list
+   * on an open turn would commit completions Vibe never reads.
    */
   private onAbandon(park: Park, reason: string, text?: string): void {
     if (park.state !== "injected" && park.state !== "waiting") return
@@ -6483,6 +6484,8 @@ export class Sessions {
     // The park leaves the registry when it leaves the injected state, resolved
     // or failed, so the map never grows without bound.
     this.drop(park)
+    const entry = this.entries.get(park.sessionID)
+    if (entry?.live && !entry.live.fenced.value) void this.fence(entry.live, `bridged call abandoned (${reason})`)
     const message =
       text ??
       `vibe-agent: \`${park.tool}\` (${park.toolCallId}) was stopped (${reason}) and its result is discarded. ` +
@@ -6493,8 +6496,6 @@ export class Sessions {
       content: [{ type: "text", text: message }],
     })
     this.note("park.abandoned", { sessionID: park.sessionID, toolCallId: park.toolCallId, reason, text: message })
-    const entry = this.entries.get(park.sessionID)
-    if (entry?.live && !entry.live.fenced.value) void this.fence(entry.live, `bridged call abandoned (${reason})`)
   }
 
   /** Fails every still-injected park of one session (or all, when undefined). */
@@ -6992,10 +6993,10 @@ export class Sessions {
         throw live.violation
       }
       // Every continuation awaits the same turn. A `tool-calls` finish, at a host call or at the
-      // turn's end, closed this request's stream (ARCHITECTURE §4.6): only an open one can
-      // settle notices or deliver a steer and its reply. The continuation that stream's calls
-      // bring carries them otherwise.
-      if (handedOff) return
+      // turn's end, closed this request's stream, and a later request takes the sink from an open one
+      // (ARCHITECTURE §4.6). Only the stream still open and current can settle notices or deliver a
+      // steer and its reply; the continuation its calls bring carries them otherwise.
+      if (handedOff || live.emit !== emit) return
       const rendered = this.rendered(input, entry)
       if (await this.settleCarriers(entry, rendered, input)) return
       // A steer the host promoted into the running turn arrives as a user message

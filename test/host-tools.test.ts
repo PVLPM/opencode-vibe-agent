@@ -5130,6 +5130,22 @@ describe("the hybrid park", () => {
     }
   })
 
+  test("a bridge that closes on an open list commits no completion it held", async () => {
+    const after = [{ gate: "drop" }, { mcpKill: true }, { gate: "never" }]
+    const { h, id } = await shells({ after }, sh("A"), { tool: "read", input: { filePath: "f" } })
+    try {
+      started(h, id.A!, "sh_A")
+      completed(h, "sh_A", "out-A")
+      h.open("drop")
+      await waitFor(() => (h.events.some((event) => event.event === "turn.fenced") ? true : undefined))
+      expect(h.sessions.parkCount).toBe(0)
+      // Vibe never read the list, so OpenCode's own message still has to reach it.
+      expect(pending(h, "sh_A")).toEqual(["msg_sh_A"])
+    } finally {
+      await h.dispose()
+    }
+  })
+
   test("a command the model itself backgrounded is answered by its start and never waited for", async () => {
     const { h, id } = await shells({ grace: 10 }, sh("A", { background: true }), sh("B"))
     try {
