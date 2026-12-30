@@ -31,6 +31,12 @@ const BEARER = /\b([A-Za-z0-9_]*(?:bearer|token|key|secret|password))(\s*[:=]\s*
  */
 const KEYED = /\b(?:sk|pk|api[_-]?key)[-_][A-Za-z0-9_-]{8,}/gi
 /**
+ * Keys that name their service in a fixed prefix: AWS, Google, GitHub, GitLab and Slack.
+ * Some are shorter than 32 characters, and in a path a dash or underscore can split them.
+ */
+const SERVICE_KEY =
+  /(?<![A-Za-z0-9])(?:A[KS]IA[A-Z0-9]{16,}|AIza[A-Za-z0-9_-]{20,}|(?:gh[pousr]_|github_pat_|glpat-)[A-Za-z0-9_-]{16,}|xox[a-z]-[A-Za-z0-9-]{10,})/g
+/**
  * The control characters `\s` does not cover: NUL through BEL, VT and FF, ESC through
  * unit separator, and DEL. A string that crossed a process may carry a terminal escape,
  * and a surface that prints it obeys it, so anything that renders text strips this first.
@@ -74,6 +80,7 @@ export function sanitize(value: unknown, limit = DEFAULT_LIMIT): string {
     // After the named rule, so a name beside the value keeps its own rendering, and before
     // the length rule, which then only sees what this one did not already take.
     .replace(KEYED, "[redacted]")
+    .replace(SERVICE_KEY, "[redacted]")
     .replace(TOKEN, "[redacted]")
   return text.length > size ? `${text.slice(0, size)}…` : text
 }
@@ -93,6 +100,7 @@ export function sanitizePreservingPaths(value: unknown, limit = DEFAULT_LIMIT): 
     .replace(URL_USERINFO, "$1[redacted]")
     .replace(BEARER, "$1$2[redacted]")
     .replace(KEYED, "[redacted]")
+    .replace(SERVICE_KEY, "[redacted]")
     .replace(PATH_CANDIDATE, (match) => {
       const index = paths.length
       paths.push(match.replace(BARE_KEY, "$1[redacted]"))

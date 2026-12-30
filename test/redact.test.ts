@@ -129,6 +129,28 @@ describe("sanitizePreservingPaths", () => {
     expect(cleaned).toContain("token [redacted]")
   })
 
+  // Prefix and body are joined here so that no secret scanner takes a line for a real key.
+  test.each([
+    ["AKIA", "IOSFODNN7EXAMPLE"],
+    ["ASIA", "IOSFODNN7EXAMPLE"],
+    ["AIza", "SyA1b2C3d4E5f6G7h8-J9k0L1m2N3o4P5"],
+    ["ghp_", "a1B2c3D4e5F6g7H8i9J0k1L2"],
+    ["github_pat_", "11ABCDE0Y0a1b2c3d4e5_f6g7h8"],
+    ["glpat-", "a1B2c3D4e5F6g7H8i9J0"],
+    ["xoxb-", "123456789012-a1B2c3D4"],
+  ])("a key that starts with %s is redacted whole, in text and in a path", (prefix, body) => {
+    const key = prefix + body
+    expect(sanitize(`refused ${key} here`)).toBe("refused [redacted] here")
+    expect(sanitizePreservingPaths(`denied C:\\cfg\\${key}.txt`)).toBe("denied C:\\cfg\\[redacted].txt")
+  })
+
+  test.each(["ghp_helper failed", "github_pat_rotate failed", "glpat-docs failed", "xoxb-notes failed", "AKIA is a prefix"])(
+    "a short name with such a prefix is left alone: %s",
+    (text) => {
+      expect(sanitize(text)).toBe(text)
+    },
+  )
+
   test("a bare key used as a name inside a path keeps only its first four characters", () => {
     const key = "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z"
     const cleaned = sanitizePreservingPaths(`denied C:\\cfg\\${key}\\a/${key}.txt`)

@@ -10,6 +10,8 @@ All notable changes to this project are documented here. The format follows
 
 - **A login inside a URL no longer reaches an error message or the log (#116).** `https://user:password@host` was
   printed as it was. Everything before the `@` is now `[redacted]`, because a key can also stand in the user's place.
+- **AWS, Google, GitHub, GitLab and Slack keys are redacted by their prefix (#116).** Before, a key shorter than 32
+  characters was shown unless a word such as `token` stood before it.
 - **A failed model discovery names the Windows file it could not open (#116).** A long file name looked like a key and
   was redacted. A name that is one unbroken run of 32 or more letters and digits shows its first four characters.
 
