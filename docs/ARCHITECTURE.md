@@ -888,7 +888,7 @@ the step.
 
 #### Approvals and slow calls in `"vibe"` mode
 
-Removed in 0.6.0.
+0.6.0 removed that mode; the section below is the only behaviour.
 
 #### Approvals and slow calls
 

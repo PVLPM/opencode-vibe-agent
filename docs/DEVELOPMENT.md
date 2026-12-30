@@ -114,7 +114,7 @@ and `resume` — so a case asserts the exact `<background-result kind="tool" id=
 `recorder.fail` makes the host refuse one. `toolEventWaitMs` is 0 unless a case sets it, so a step ends at its call. The
 plugin does not answer an ask: a case drives a decline with `permissionAsked` and then `permissionReplied`
 (`reply: "reject"`), followed by the `aborted` failure the host publishes. `test/host-tools.test.ts`
-(`describe("the hybrid park")`) is the working reference for this path.
+(`describe("a slow bridged call")`) is the working reference for this path.
 
 ### Temporary directories
 

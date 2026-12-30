@@ -3159,12 +3159,12 @@ test("a reloaded plugin does not reuse a host call ID in the same conversation",
 }, 30_000)
 
 /**
- * The hybrid park (`"opencode"` mode, ARCHITECTURE §4.6): a bridged call gets OpenCode's own
+ * A slow bridged call (ARCHITECTURE §4.6): it gets OpenCode's own
  * rules and dock, waits its bound for the result, and — when the result is slower than that —
  * is answered as still running in OpenCode and delivered back as a wake keyed by its own call
  * id. Every case drives the bound through `backgroundAfterMs`, so no case waits 45 s.
  */
-describe("the hybrid park", () => {
+describe("a slow bridged call", () => {
   /**
    * A bridged call Vibe awaits, then the text it writes afterwards. `mcpCall` blocks, as Vibe's
    * own MCP client does, so the bound is what decides whether that text is written before or
