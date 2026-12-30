@@ -129,11 +129,12 @@ describe("sanitizePreservingPaths", () => {
     expect(cleaned).toContain("token [redacted]")
   })
 
-  test("a bare key used as a name inside a path is redacted", () => {
+  test("a bare key used as a name inside a path keeps only its first four characters", () => {
     const key = "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z"
-    expect(sanitizePreservingPaths(`denied C:\\cfg\\${key}\\a/${key}.txt`)).toBe(
-      "denied C:\\cfg\\[redacted]\\a/[redacted].txt",
-    )
+    const cleaned = sanitizePreservingPaths(`denied C:\\cfg\\${key}\\a/${key}.txt`)
+    expect(cleaned).toBe("denied C:\\cfg\\Ab3d[redacted]\\a/Ab3d[redacted].txt")
+    // The discovery line cleans a message that was already cleaned when it was built.
+    expect(sanitizePreservingPaths(cleaned)).toBe(cleaned)
   })
 
   test("keeps a Windows path only up to whitespace and redacts a token after it", () => {
