@@ -3864,9 +3864,8 @@ describe("early acknowledgement", () => {
             {
               backgroundPermission: {
                 id: "c1",
-                scope: ["outside_directory"],
-                tool: "read_file",
-                input: { filePath: "/elsewhere/target.txt" },
+                tool: "run_typescript",
+                input: { code: "1" },
               },
             },
             { afterMs: 60_000 },
