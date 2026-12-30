@@ -6,8 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **The model can run several OpenCode tools at the same time (#107).** In `"opencode"` mode the plugin offers a
+  `parallel` tool that takes a list of calls. OpenCode runs them together, each with its own card and permission rules,
+  and the list is answered in the order given. Where the host's `shell` takes `background`, a shell command in the
+  list runs in OpenCode's background: the reply comes with the first result, and each command still running reports
+  in a message of its own. A user stop does not stop those commands. If the model's program fails, is stopped or runs
+  out of time after the list was answered, the model does not get the results that reply held; they stay in OpenCode.
+
 ### Fixed
 
+- **A tool result is no longer lost when Vibe gives up on the call (#107).** A call that waited behind another could
+  pass Vibe's 60 s limit: the turn stopped, and the command's result never reached the model. In `"opencode"` mode the
+  turn now goes on and the result arrives as a new message.
 - **On OpenCode 2.7.0 the model knows how to read a web page again.** That release replaced the `webfetch` tool with
   `fetch` inside `execute`, and Vibe's own `web_fetch` is off in `"opencode"` mode. The session's opening note now gives
   the call, unless your rules deny `webfetch`.
@@ -17,6 +29,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **A call to an OpenCode tool is no longer refused while another one is still running (#107).** In `"opencode"` mode the
+  model could not start a tool while an earlier call was waiting for approval or still running. Each call now has its
+  own 45 s limit, and results come back as their own messages. A text result also returns to Vibe as soon as OpenCode
+  publishes it.
 - **Built and tested against the OpenCode 2.7.0 packages.** OpenCode 2.4.2 is still the oldest supported version.
 - `docs/TROUBLESHOOTING.md` explains that error, and why a subagent can have more or fewer tools than you expect (#108).
 

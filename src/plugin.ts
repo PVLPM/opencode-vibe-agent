@@ -53,6 +53,7 @@ import {
 import {
   Sessions,
   type CompactAttempt,
+  type EventPart,
   type DirectorySource,
   type ForkBoundary,
   type HistorySource,
@@ -627,11 +628,11 @@ export default Plugin.define({
       if (hostBridge && toolMode === "opencode") {
         yield* Effect.forkScoped(
           ctx.event
-            .subscribe({ types: ["permission.replied", "session.tool.success", "session.tool.failed"] })
+            .subscribe({ types: ["permission.replied", "session.tool.called", "session.tool.success", "session.tool.failed"] })
             .pipe(
               Stream.runForEach((event) =>
                 Effect.promise(async () => {
-                  // SAFETY: the subscription names its three types, so the fields this reads
+                  // SAFETY: the subscription names its four types, so the fields this reads
                   // are the ones each declares, and a missing one is skipped below. `content`
                   // is narrowed to an array first; `error` is trusted as the cast has it.
                   const data = (event as {
@@ -640,7 +641,8 @@ export default Plugin.define({
                       sessionID?: string
                       requestID?: string
                       reply?: string
-                      content?: ReadonlyArray<{ type?: string; text?: string }>
+                      content?: ReadonlyArray<EventPart>
+                      metadata?: unknown
                       error?: { type?: string; message?: string }
                     }
                   }).data
@@ -658,10 +660,15 @@ export default Plugin.define({
                       return
                     }
                     if (data.id === undefined) return
+                    if (event.type === "session.tool.called") {
+                      sessions.toolCalled({ sessionID: data.sessionID, toolCallId: data.id })
+                      return
+                    }
                     sessions.toolSettled({
                       sessionID: data.sessionID,
                       toolCallId: data.id,
                       content: Array.isArray(data.content) ? data.content : undefined,
+                      metadata: data.metadata,
                       error: data.error,
                     })
                   } catch (error) {

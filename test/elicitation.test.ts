@@ -579,7 +579,7 @@ describe("elicitation roundtrip", () => {
     await h.ready()
     await h.drive({ prompt: userPrompt("hello"), tools: [QUESTION_TOOL, ...PASSED_TOOLS] })
     const tools = await waitFor(() => toolsOf(h.entries("mcp-tools")[0]))
-    expect(tools).toEqual(["question", "subagent"])
+    expect(tools).toEqual(["question", "subagent", "parallel"])
     await h.dispose()
   })
 

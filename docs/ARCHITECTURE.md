@@ -763,6 +763,8 @@ how to call the tools.
   ([mistral-vibe#2037](https://github.com/mistralai/mistral-vibe/issues/2037));
 - says that a program has 60 s, so a long shell or subagent call needs its own program;
 - says that a background result arrives as a message;
+- says to run independent calls through `parallel`, and, where `shell`'s schema has `background`, to pass
+  `background: true` for a slow command whose result the next step does not need;
 - says how to read a URL through `fetch` in `execute`, when the host has no `webfetch` tool and `execute`'s description
   offers `fetch`. OpenCode 2.7.0 removed the tool. A rule that denies `webfetch` changes that description, and the note
   then says nothing.
@@ -818,23 +820,89 @@ The mode belongs to the child, because its environment is fixed at spawn. The sp
 2. The bridge forwards the call and the plugin parks it.
 3. The park waits until every native call the step announced has settled, because OpenCode refuses a result for a call
    an earlier step announced.
-4. The plugin emits the call as an ordinary tool call and ends the request's stream with `tool-calls`. The Vibe turn
-   keeps running, detached. Keeping the stream open would deadlock, because OpenCode runs the tool only after the stream
-   closes.
-5. OpenCode runs the tool with its own permission check, and sends a new request that carries the result.
-6. The plugin recognises that request because its last `role: "tool"` message holds the parked call's id. It resolves
-   the park, and the request's stream carries the rest of the turn. No new prompt is sent.
+4. The plugin emits the call as an ordinary tool call. OpenCode starts it as soon as the event arrives, with the stream
+   still open, and sends the next request once the stream has ended and every tool of the step has finished.
+5. `"vibe"` mode ends the stream at the call with `tool-calls`. `"opencode"` mode keeps it open, so that further calls
+   are emitted into it and run beside the first, and ends it as described below. In both, the Vibe turn keeps running,
+   detached, once the stream has ended.
+6. The plugin recognises the request that follows because its last `role: "tool"` message holds the id of a known call.
+   It resolves that step's calls, and the request's stream carries the rest of the turn. No new prompt is sent.
 
 Further rules:
 
-- Only the last tool message is read, because OpenCode replays earlier results in every request.
+- The tool messages of the last step are read, and only when the last one answers a known call, because OpenCode
+  replays earlier results in every request.
 - A user message in the same request, such as a steer or loaded instructions, is sent to Vibe after the running turn
   settles. Only the continuation that still owns the stream sends it.
-- One park may be outstanding per turn. A second bridged call is refused and nothing runs. In `"opencode"` mode that
-  includes a call made while an earlier one, already answered as still running, has not finished.
+- In `"vibe"` mode one park may be outstanding per turn, and a second bridged call is refused and nothing runs.
+  `"opencode"` mode refuses neither a second call nor one made while an earlier one is still running.
 - Refusals and denials cross MCP as `isError: true` results. Vibe drops the text of a JSON-RPC error.
 - A result for a call that is no longer parked is discarded. A tool that may have run is never run again.
-- A closed connection, a cancel, an aborted step, the turn's end or dispose fails the park.
+- A closed connection, an aborted step, the turn's end or dispose fails the park. So does a cancel from Vibe, except as
+  set out for `"opencode"` mode below.
+
+#### Several calls in `"opencode"` mode
+
+- Vibe 3.2.x sends the requests to one stdio MCP server one at a time. A program that awaits several bridged calls
+  together therefore reaches the plugin one call after another, each starting when the one before it is answered, and a
+  queued call's 60 s counts from when it was queued. `parallel`, below, is how calls run at the same time.
+- The stream ends with `tool-calls` when no call it carries is still running and no native call is open. It also ends
+  then when Vibe's turn finishes with calls still in the background.
+- While the stream is open, or a sibling is still running, a text result is taken from `session.tool.success` and
+  answers Vibe at once. A failure or a result with a file waits for the continuation, which carries it whole. A call
+  listed in `parallel` is answered from the event whatever it holds, and so is a call beside a backgrounded sibling,
+  where the continuation is not due. An image the event carries as a `data:` URI stays an image; any other file is named
+  `[attachment: <media type>]`, as the continuation names it.
+- The host publishes a declined ask and a dismissed `question` only after the stream ends, so a rejection and a
+  `question` call end it at once. So does a call with no event within 5 s (`TOOL_EVENT_WAIT_MS`): a host that reports
+  nothing gets one stream per step, resolved by the continuation.
+- A declined ask stops the other running calls of the step. They are answered as stopped by that decline, and the turn
+  continues.
+- A cancel from Vibe (`notifications/cancelled`) on a turn the plugin has not marked as ending is Vibe's 60 s bound.
+  A call OpenCode was already given moves to `background` and the turn goes on; a call not yet emitted is dropped and
+  never runs. The plugin marks a turn it cancels, steers or disposes before it sends `session/cancel`, and a stop or
+  abort fails the parks first, so a cancel that follows one of these is handled as an abandonment.
+
+#### `parallel`
+
+- In `"opencode"` mode the plugin advertises one tool of its own, `parallel({ calls: [{ tool, input }] })`, beside any
+  non-empty set of host tools, a `hostTools` list included: it runs only tools of that set. A host tool named `parallel`
+  takes its place and is an ordinary call.
+- The list needs at least one call, each naming an advertised tool other than `parallel`, with an object or no `input`.
+  Otherwise the whole request is refused with the entry at fault and nothing runs. There is no maximum.
+- Each call is an ordinary park with its own id, card, permission rules and 45 s clock, and all are emitted together.
+- A `shell` call whose schema has `background` is handed over with `background: true` and no `timeout`, which would
+  otherwise stop the command. An input that already sets `background: true` is left as written, and its start is its
+  result.
+- The start of a command handed over this way is not a result. The result is the inbox item OpenCode admits when the
+  command ends, matched by the `shellID` the start reported. It is read at `session.inbox.enqueued`, so the step stays
+  open for it, and one seen before its start is held until the start arrives.
+- The request is answered once every call has a result, or 1 s (`PARALLEL_GRACE_MS`) after the first one, success or
+  failure. A call that cannot go to the background holds the reply past that grace until it settles or its 45 s pass.
+  A host whose `shell` has no `background` therefore gets one reply with every result.
+- Each call is listed in input order as `[n/total] <tool>: completed|error|running|waiting for approval`, followed by
+  its content. The result as a whole is not an error, whatever the calls did.
+- A command listed as `running` is reported by OpenCode's own message, and the plugin posts nothing for it. Any other
+  call listed as unfinished delivers its result later as a wake.
+- A completion carried in the reply is committed as a delivered wake id, and the hash of its text is stored with the
+  session row. OpenCode still puts that item into the session's next request: the plugin leaves it out of the prompt,
+  and a request that brings nothing else starts no turn. The row keeps the newest 256 hashes (`HEARD_LIMIT`).
+- The commit happens when the reply is written. Vibe reports the calls inside a `run_typescript` program and nothing
+  about the program itself, so the plugin cannot tell whether the model saw the reply. A program that fails, is stopped
+  or runs out of its 60 s after the reply does not hand the model what the reply held, and the completion is not sent
+  again. The result stays in OpenCode's transcript.
+- If Vibe cancels the request, the calls still out go to the background. A result already collected from a tool event is
+  posted as a wake, an image in one as `[image omitted]`; a command's completion reaches Vibe as OpenCode's message. A
+  wake is text, so an image that finishes after the reply is also omitted.
+- OpenCode's session interrupt leaves background commands running. After a user stop, such a command still finishes,
+  and its message wakes the session.
+
+#### When a late result arrives
+
+OpenCode takes inbox messages only between steps, and a step lasts until all its tool calls settle. A call this plugin
+answers as still running has not settled. A sibling's result posted meanwhile therefore reaches Vibe only after the
+slowest call of the step ends. A command OpenCode itself moved to the background has settled its call and does not hold
+the step.
 
 #### Approvals and slow calls in `"vibe"` mode
 
@@ -847,8 +915,8 @@ Further rules:
 #### Approvals and slow calls in `"opencode"` mode
 
 - OpenCode's prompts are left to the user.
-- A call with no result after 45 s (`BACKGROUND_AFTER_MS`) is answered as still running in OpenCode, and the model is
-  told to end its turn. The result arrives later as a wake (§3.9). The number leaves a 15 s margin before Vibe's own
+- A call with no result after 45 s (`BACKGROUND_AFTER_MS`, one clock per call) is answered as still running in
+  OpenCode, and the model is told to end its turn. The result arrives later as a wake (§3.9). The number leaves a 15 s margin before Vibe's own
   limit, measured at 60.08 s from the start of the call. Parking the call takes up to 1.9 s of that.
 - A call that was not started within 45 s is answered as not started, with a warning.
 - A `run_typescript` program has its own 60 s budget. When it runs out, the program stops before its next call, but a
@@ -857,8 +925,9 @@ Further rules:
 | State | Meaning |
 | --- | --- |
 | `waiting` | not emitted yet: a native call is unsettled, or no request is attached to the detached turn |
-| `injected` | OpenCode is running it, and the continuation resolves it |
+| `injected` | OpenCode is running it; its event or the continuation resolves it |
 | `background` | answered as still running; one wake carries the outcome |
+| `answered` | Vibe has the result from the host's event; the continuation that repeats it is only recognised |
 | `resolved` | the result was delivered |
 | `failed` | declined, abandoned or never started; Vibe received an `isError` |
 
@@ -1011,7 +1080,7 @@ Both modes:
   version knows.
 - The user's own MCP servers still start, although their tools are hidden
   ([mistral-vibe#2038](https://github.com/mistralai/mistral-vibe/issues/2038)).
-- Each bridged call costs one OpenCode request. A call answered at 45 s delivers its result one turn later, and is lost
+- Each step of bridged calls costs one OpenCode request. A call answered at 45 s delivers its result one turn later, and is lost
   if the session ends or the plugin reloads.
 - OpenCode's `edit` and `write` have no undo per call. Its session snapshots and revert still apply.
 

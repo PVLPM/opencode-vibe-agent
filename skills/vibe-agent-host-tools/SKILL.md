@@ -45,7 +45,25 @@ In `vibe` mode Vibe's own `agents.spawn` stays the cheap choice for a short help
 
 Never sleep and never poll for background work.
 
-In `opencode` mode a command goes through `tools.mcp_opencode_host.shell`, awaited in `run_typescript`, which runs in the foreground and returns its output when it finishes. There is nothing to wait for, so finish your remaining steps and end your turn.
+In `opencode` mode a command goes through `tools.mcp_opencode_host.shell`, awaited in `run_typescript`. A call still running after 45 s is answered as running, and its result arrives as a message.
+
+- Where this session's `shell` takes `background: true`, use it for a command you expect to be slow and whose result your next step does not need. It returns at once and the result arrives as a message. An explicit `timeout` beside it stops the command.
+- Use `parallel` for several calls whose results you need now.
+
+## Running calls at the same time
+
+Separate calls run one after another, even inside `Promise.all`. For independent calls make one:
+
+```js
+await tools.mcp_opencode_host.parallel({ calls: [
+  { tool: "read", input: { path: "a.ts" } },
+  { tool: "shell", input: { command: "bun test" } },
+] })
+```
+
+Each entry names a bridged tool, without the prefix, and its input; `parallel` cannot be one of them. The reply lists every call in order with its status: `completed`, `error`, `running` or `waiting for approval`.
+
+A `shell` command in the list runs in the background when this session's `shell` takes `background`, and its `timeout` is dropped. The reply comes as soon as one call has a result, so it may list other commands as `running`. Each of those arrives later as its own message, once: do not run it again, and end your turn if nothing else is left to do. A tool that cannot run in the background, such as `read`, is waited for.
 
 ## Delegating with `subagent`
 

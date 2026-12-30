@@ -41,8 +41,24 @@ change. Set the rule to `allow`:
 Vibe limits each call to an OpenCode tool to 60 seconds.
 
 In `"opencode"` mode, a call still running after 45 seconds, or still waiting for your approval, continues in OpenCode while
-Vibe ends its turn. The result arrives as a new message and the model carries on from there. Only one such call can run at a
-time. Reloading the plugin or closing the session loses the result, with a warning.
+Vibe ends its turn. The result arrives as a new message and the model carries on from there. A call that Vibe itself
+gives up on, after its 60 seconds, is handled the same way. Reloading the plugin or closing the session loses the result,
+with a warning.
+
+Vibe sends the calls of one program one after another. To run several at once, the model uses the plugin's `parallel`
+tool. Each call in it has its own card and permission prompt.
+
+A shell command in a `parallel` list runs in OpenCode's background, where your `shell` tool offers that. The model gets
+the reply as soon as one call has a result, with the other commands listed as still running, and each of those arrives
+later as its own message. Its `timeout` is removed, because it would stop a background command. Other tools in the list,
+such as `read`, are waited for, up to 45 seconds. Stopping the session does not stop a background command; stop it from
+OpenCode.
+
+The reply reaches the model when its program ends. If the program fails, is stopped or runs out of its 60 seconds after
+the reply, the model does not get the results that reply held. They stay in the session in OpenCode.
+
+OpenCode delivers new messages between steps. While a call answered as still running is unfinished, the results of the
+other calls of that step wait for it.
 
 In `"vibe"` mode, an OpenCode tool that takes longer than 60 seconds fails.
 
