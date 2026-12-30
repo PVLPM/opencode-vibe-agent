@@ -425,6 +425,12 @@ const BACKGROUND_AFTER_MS = 45_000
  */
 const PARALLEL_GRACE_MS = 1_000
 
+/**
+ * How many returned completions keep their hash. A hash stays after its item has been left out
+ * once, because OpenCode can send the same request again; the oldest are far past any such repeat.
+ */
+const HEARD_LIMIT = 256
+
 /** How long an open stream waits for the host's first event about a call it carries (§4.6). */
 const TOOL_EVENT_WAIT_MS = 5_000
 
@@ -3489,7 +3495,7 @@ export class Sessions {
     if (isStringArray(record.wakes) && record.wakes.length > 0) {
       entry.wakes = [...new Set([...record.wakes, ...(entry.wakes ?? [])])]
     }
-    if (isStringArray(record.heard)) entry.heard = [...new Set([...record.heard, ...(entry.heard ?? [])])]
+    if (isStringArray(record.heard)) entry.heard = [...new Set([...record.heard, ...(entry.heard ?? [])])].slice(-HEARD_LIMIT)
     // An id the row already commits was delivered, so it is never pending: the `context`
     // hook publishes from the pending set alone, and a published-but-committed id makes
     // the admission gate refuse every later request that still carries it. The
@@ -6214,7 +6220,7 @@ export class Sessions {
     if (completions.length === 0) return
     for (const { inboxID } of completions) this.pendingWakes.get(entry.sessionID)?.delete(inboxID)
     entry.wakes = [...new Set([...(entry.wakes ?? []), ...completions.map((item) => item.inboxID)])]
-    entry.heard = [...(entry.heard ?? []), ...completions.map((item) => hash([userBlock(item.text)]))]
+    entry.heard = [...(entry.heard ?? []), ...completions.map((item) => hash([userBlock(item.text)]))].slice(-HEARD_LIMIT)
   }
 
   /** A background command ended: the call of a list that started it now has its result. */

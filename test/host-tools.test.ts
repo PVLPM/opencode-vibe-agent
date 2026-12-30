@@ -5324,6 +5324,31 @@ describe("the hybrid park", () => {
     }
   })
 
+  test("the stored hashes of returned completions stop at the newest 256", async () => {
+    const storage = new MemoryStorage()
+    const commands = Array.from({ length: 257 }, (_, index) => `c${index}`)
+    const { h, turn1, id } = await shells(
+      { storage, after: [{ gate: "end" }, { text: "done" }] },
+      ...commands.map((command) => sh(command)),
+    )
+    try {
+      for (const command of commands) {
+        started(h, id[command]!, `sh_${command}`)
+        completed(h, `sh_${command}`, `out-${command}`)
+      }
+      await listResult(h)
+      h.open("end")
+      await closed(turn1)
+      await h.settle({ prompt: boundary(commands.map((command) => id[command]!)) })
+      const rows = [...storage.values.values()].flatMap((value) =>
+        typeof value === "object" && value !== null && "heard" in value && Array.isArray(value.heard) ? [value.heard] : [],
+      )
+      expect(rows.map((heard) => heard.length)).toEqual([256])
+    } finally {
+      await h.dispose()
+    }
+  })
+
   /** A failed tool event, with the error type OpenCode gives a refusal by rule or a broken call. */
   function failed(h: Harness, toolCallId: string, message: string, type = "tool.execution"): void {
     h.sessions.toolSettled({ sessionID: SESSION, toolCallId, error: { type, message } })

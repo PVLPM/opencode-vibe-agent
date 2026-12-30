@@ -886,7 +886,11 @@ Further rules:
   call listed as unfinished delivers its result later as a wake.
 - A completion carried in the reply is committed as a delivered wake id, and the hash of its text is stored with the
   session row. OpenCode still puts that item into the session's next request: the plugin leaves it out of the prompt,
-  and a request that brings nothing else starts no turn.
+  and a request that brings nothing else starts no turn. The row keeps the newest 256 hashes (`HEARD_LIMIT`).
+- The commit happens when the reply is written. Vibe reports the calls inside a `run_typescript` program and nothing
+  about the program itself, so the plugin cannot tell whether the model saw the reply. A program that fails, is stopped
+  or runs out of its 60 s after the reply does not hand the model what the reply held, and the completion is not sent
+  again. The result stays in OpenCode's transcript.
 - If Vibe cancels the request, the calls still out go to the background. A result already collected from a tool event is
   posted as a wake, an image in one as `[image omitted]`; a command's completion reaches Vibe as OpenCode's message. A
   wake is text, so an image that finishes after the reply is also omitted.
