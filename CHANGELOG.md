@@ -29,6 +29,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **The guide no longer says every subagent waits for its background commands.** Only OpenCode 2.6.0 and later do; on
+  2.4.2 to 2.5.1 the parent gets an early report first.
 - **The model is told which background jobs are still running after a compaction.** OpenCode 2.7.0 lists them in its
   checkpoint, which a continuing Vibe session was not sent, so it could forget a command or start it again.
 - **A background result folded into a compaction is now recorded as delivered.** Its notification stayed pending, and
