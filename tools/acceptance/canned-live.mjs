@@ -194,7 +194,7 @@ fs.writeFileSync(
       { package: slash(plugin), options: { binary: slash(args["vibe-acp"]), bridgeBinary: slash(process.execPath) } },
     ],
     agents: Object.fromEntries(agents.map((agent) => [agent, { model }])),
-    permissions: [{ action: "shell", resource: "*needs-approval*", effect: "ask" }],
+    permissions: ["shell", "read"].map((action) => ({ action, resource: "*needs-approval*", effect: "ask" })),
   }),
 )
 fs.writeFileSync(path.join(opencodeConfig, "vibe-agent.json"), JSON.stringify({ env: { CANNED_LIVE_KEY: PROVIDER_KEY } }))
@@ -282,8 +282,12 @@ async function start(index) {
 const messages = async (api, session) => ok(await api("GET", `/session/${session}/message`), "messages").data
 const idle = (list) => list[0]?.type === "idle"
 
+/** The sessions of the running scenario. */
+const created = []
+
 async function create(api, title) {
   const session = ok(await api("POST", "/session", { title }), "create").data.id
+  created.push(session)
   ok(await api("POST", `/session/${session}/model`, { model: MODEL }), "model")
   return session
 }
@@ -352,6 +356,16 @@ function checkContext(name, latest, expected) {
   const got = Object.fromEntries(Object.keys(expected).map((text) => [text, context.split(text).length - 1]))
   const same = Object.entries(expected).every(([text, count]) => got[text] === count)
   check(name, same, `got ${JSON.stringify(got)}, want ${JSON.stringify(expected)}`)
+}
+
+/**
+ * OpenCode 2.7.0 answers a step without text or a tool call by prompting the model again, which reads
+ * it as the user complaining. No scenario may cause that.
+ */
+async function checkPrompted(api, name, session) {
+  const list = await messages(api, session)
+  const at = list.findIndex((message) => message.type === "synthetic" && message.text?.includes("no visible output"))
+  check(`${name}: no step was empty`, at === -1, JSON.stringify(list.slice(Math.max(0, at), at + 4)))
 }
 
 // ------------------------------------------------------------------ the scenarios
@@ -855,24 +869,72 @@ mark("start")
 setTimeout(() => { mark("end"); console.log("slept-single") }, 60000)
 `,
     )
-    programs.set("SS-1", `async function main() {\n  return await tools.mcp_opencode_host.shell({ command: ${JSON.stringify(`node ${slash(script)}`)} })\n}`)
+    programs.set("ONE-1", `async function main() {\n  return await tools.mcp_opencode_host.shell({ command: ${JSON.stringify(`node ${slash(script)}`)} })\n}`)
     const session = await create(a, "single-slow")
-    const model = watched("SS-1")
-    await send(a, session, "SS-1")
+    const model = watched("ONE-1")
+    await send(a, session, "ONE-1")
     await sleep(50_000)
     const sent = Date.now()
-    await send(a, session, "SS-2")
-    await until(() => model.first("SS-2") && model.first("slept-single"), "the prompt and the result", 200_000)
+    await send(a, session, "ONE-2")
+    await until(() => model.first("ONE-2") && model.first("slept-single"), "the prompt and the result", 200_000)
     await sleep(10_000)
     const at = Object.fromEntries(fs.readFileSync(marks, "utf8").trim().split("\n").map((line) => line.split(" ")))
     const since = (time) => `${((time - model.asked) / 1000).toFixed(1)} s`
     const early = model.first("Still running") ?? model.first("still running")
     console.log(`NOTE SS command started ${since(at.start)}, ended ${since(Number(at.end))}`)
     console.log(`NOTE SS early answer reached the model ${early ? since(early.at) : "never"}: ${early ? model.last().match(/[^"]{0,120}[Ss]till running[^"]{0,260}/)?.[0] : ""}`)
-    console.log(`NOTE SS the prompt sent at ${since(sent)} reached the model ${since(model.first("SS-2").at)}, ${model.first("SS-2").at < Number(at.end) ? "BEFORE" : "AFTER"} the command ended`)
+    console.log(`NOTE SS the prompt sent at ${since(sent)} reached the model ${since(model.first("ONE-2").at)}, ${model.first("ONE-2").at < Number(at.end) ? "BEFORE" : "AFTER"} the command ended`)
     console.log(`NOTE SS the result reached the model ${since(model.first("slept-single").at)}`)
     check("SS: the result reached the model once", model.copies("slept-single") === 1, model.last())
     check("SS: the command ran once", fs.readFileSync(marks, "utf8").match(/^start /gm)?.length === 1, at)
+  },
+  // Calls OpenCode cannot move to the background, approved after the 45 s answer. Several, because
+  // the result has to reach the request that follows the step, and that is a matter of timing.
+  async "slow-read"(a) {
+    const runs = []
+    for (const index of [1, 2, 3, 4]) {
+      const file = path.join(work, `needs-approval-${index}.txt`)
+      fs.writeFileSync(file, `late-word-${index}\n`)
+      const prompt = `LR-${index}`
+      programs.set(prompt, `return await tools.mcp_opencode_host.read({ path: ${JSON.stringify(slash(file))} })`)
+      const session = await create(a, prompt)
+      const model = watched(prompt)
+      await send(a, session, prompt)
+      const ask = await until(async () => (await a("GET", `/session/${session}/permission`)).data?.[0], "the ask")
+      runs.push({ index, session, model, ask })
+    }
+    for (const { index, session, model, ask } of runs) {
+      await sleep(Math.max(0, 55_000 - (Date.now() - model.asked)))
+      ok(await a("POST", `/session/${session}/permission/${ask.id}/reply`, { decision: "once" }), "approve")
+      await until(() => model.first(`late-word-${index}`), "the approved result", 60_000)
+      model.report("the approved result", `late-word-${index}`)
+    }
+    await sleep(5_000)
+    for (const { index, model } of runs) {
+      check(`LR-${index}: the result reached the model once`, model.copies(`late-word-${index}`) === 1, model.last())
+    }
+  },
+  async "slow-subagent"(a) {
+    programs.set("KID-L", `return ${bridged([shellCall(sleeper("long", 55_000))])}`)
+    programs.set("PAR-L", `return await tools.mcp_opencode_host.subagent({ agent: "general", description: "slow child", prompt: "KID-L" })`)
+    const session = await create(a, "slow-subagent")
+    const model = watched("PAR-L")
+    await send(a, session, "PAR-L")
+    await until(() => model.first('state=\\"completed\\"'), "the subagent's report", 150_000)
+    model.report("the subagent's report", 'state=\\"completed\\"')
+    await sleep(5_000)
+  },
+  // A steer sent before Vibe shows anything: the plugin cancels at the first sign of the turn.
+  async "steer-early"(a) {
+    const session = await create(a, "steer-early")
+    let release
+    held.set("ST-1", new Promise((resolve) => (release = resolve)))
+    await send(a, session, "ST-1")
+    await until(() => contextOf("ST-1"), "the request")
+    ok(await a("POST", `/session/${session}/prompt`, { text: "ST-2", delivery: "steer" }), "steer")
+    held.delete("ST-1")
+    release()
+    await until(async () => contextOf("ST-2") && idle(await messages(a, session)), "the steer's answer", 30_000)
   },
   async "two-compact"(a, b) {
     const session = await create(a, "two-compact")
@@ -898,8 +960,10 @@ const b = await start(1)
 // then fail with "cannot write config file", which says nothing about the scenario.
 for (const name of chosen) {
   const started = Date.now()
+  created.length = 0
   try {
     await SCENARIOS[name](a, b)
+    for (const session of created) await checkPrompted(a, name, session)
   } catch (error) {
     check(`${name} ran to its end`, false, error.message)
   }
