@@ -29,6 +29,8 @@ All notable changes to this project are documented here. The format follows
 
 - **The model is told which background jobs are still running after a compaction.** OpenCode 2.7.0 lists them in its
   checkpoint, which a continuing Vibe session was not sent, so it could forget a command or start it again.
+- **A background result folded into a compaction is now recorded as delivered.** Its notification stayed pending, and
+  after a plugin reload the session's idle process was never ended.
 - **A tool result is no longer lost when Vibe gives up on the call (#107).** A call that waited behind another could
   pass Vibe's 60 s limit: the turn stopped, and the command's result never reached the model. The
   turn now goes on and the result arrives as a new message.

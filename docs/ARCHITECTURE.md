@@ -550,6 +550,9 @@ delivers it to Vibe as a message.
 - A request that repeats a delivered id drops it (`wake.dropped`) and runs with the rest.
 - An id whose message a `vibe-agent` compaction summarized stays pending, because the host may discard that summary. It
   no longer keeps an idle child alive.
+- When the session continues past that checkpoint, a result Vibe never had is sent with the next prompt and its id is
+  committed. After a restart the session is seeded instead, and the result reaches Vibe only if OpenCode's checkpoint
+  text holds it. An id a checkpoint request does not carry stays pending without keeping an idle child alive.
 - A row restored after the `context` hook ran cannot publish its ids in that request. They are still committed if the
   accepted prompt carried them. Otherwise a later request publishes them.
 - With `hostTools` off, no ids are tracked. The hook stays registered because steering needs the message ids (§3.5).

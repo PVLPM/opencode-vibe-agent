@@ -876,6 +876,8 @@ interface Entry {
   checkpoint?: {
     readonly seen: Seen
     readonly users: ReadonlyArray<{ readonly text: string; readonly images: ReadonlyArray<ImageBlock> }>
+    /** The pending notification ids the compaction request held (§3.9). */
+    readonly wakes: ReadonlyArray<string>
   }
   /**
    * The checkpoint this session's Vibe session was last compacted for (§3.3): Vibe is asked
@@ -2554,7 +2556,7 @@ export class Sessions {
       this.note("compaction.unplaced", { sessionID, delivered: entry.seen.count, reason: "not-extended" })
       return
     }
-    entry.checkpoint = { seen: entry.seen, users: messages.slice(entry.seen.count) }
+    entry.checkpoint = { seen: entry.seen, users: messages.slice(entry.seen.count), wakes: folded }
     this.note("compaction.observed", {
       sessionID,
       delivered: entry.seen.count,
@@ -3291,6 +3293,16 @@ export class Sessions {
                 : "lineage-moved"
         : undefined
     if (checkpoint) {
+      // A result the request no longer shows was folded into the checkpoint. It stays pending,
+      // and after a reload it must again not keep an idle child (§3.9).
+      for (const id of this.pendingWakes.get(sessionID) ?? []) {
+        if (input.messageIds?.includes(id) === false) this.summarised.add(id)
+      }
+      // One Vibe never had travels in `behind`, so this prompt is the one that delivers it.
+      if (continues) {
+        const folded = witnessed.wakes.filter((id) => this.pendingWakes.get(sessionID)?.has(id))
+        if (folded.length > 0) wakes = [...new Set([...(wakes ?? []), ...folded])]
+      }
       this.note("compaction.planned", {
         sessionID,
         delivered: entry.seen?.count ?? 0,

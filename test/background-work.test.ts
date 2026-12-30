@@ -3,6 +3,7 @@
 
 import { describe, expect, test } from "bun:test"
 import { Effect } from "effect"
+import { STORAGE_SESSION } from "../src/config.ts"
 import { backgroundWork } from "../src/model/prompt.ts"
 import { compactionAnswer } from "../src/plugin.ts"
 import { conversation, harness, userPrompt, waitFor, type Harness, type HarnessOptions } from "./lib/harness.ts"
@@ -65,6 +66,19 @@ async function compacted(h: Harness, ...users: ReadonlyArray<readonly [id: strin
 const sent = (h: Harness): string => h.prompts().filter((prompt) => prompt !== "/compact").at(-1) ?? ""
 
 const occurrences = (text: string, part: string) => text.split(part).length - 1
+
+function row(h: Harness): { pending?: string[]; wakes?: string[] } {
+  // SAFETY: the row is this plugin's own, written by `rowOf` through the harness's storage.
+  return h.storage.values.get(STORAGE_SESSION + "session-1") as { pending?: string[]; wakes?: string[] }
+}
+
+function enqueue(h: Harness, inboxID: string): void {
+  h.sessions.inboxEvent("session.inbox.enqueued", {
+    sessionID: "session-1",
+    inboxID,
+    item: { type: "synthetic", payload: { metadata: { source: "shell", shellID: "sh_1" } } },
+  })
+}
 
 describe("reading the checkpoint's background list", () => {
   test("takes the list OpenCode put last, with its note", () => {
@@ -172,5 +186,43 @@ describe("jobs still running after a compaction", () => {
     expect(sent(h)).toEndWith(user("two"))
     expect(sent(h)).not.toContain("<background-work>")
     await h.dispose()
+  })
+})
+
+describe("a background result the compaction took before Vibe had it", () => {
+  /** A delivered turn, then a result that the compaction request already holds. */
+  async function swallowed(): Promise<Harness> {
+    const h = await opencode()
+    await h.drive({ prompt: userPrompt("one") })
+    enqueue(h, "msg_r")
+    await compacted(h, ["m1", "one"], ["msg_r", RESULT])
+    return h
+  }
+
+  test("is delivered once and committed", async () => {
+    const h = await swallowed()
+    await h.drive({ prompt: conversation(CHECKPOINT, "two"), messageIds: ["cp", "m2"] })
+    expect(occurrences(sent(h), RESULT)).toBe(1)
+    expect(sent(h).indexOf(OWED)).toBeLessThan(sent(h).indexOf(RESULT))
+    expect(row(h).wakes).toEqual(["msg_r"])
+    expect(row(h).pending).toBeUndefined()
+    await h.dispose()
+  })
+
+  test("after a reload, reaches Vibe in the checkpoint and no longer keeps an idle child", async () => {
+    const h = await opencode()
+    await h.drive({ prompt: userPrompt("one") })
+    enqueue(h, "msg_r")
+    // A turn that ran before the result reached the history is what puts its id in the row.
+    await h.drive({ prompt: conversation("one", "two") })
+    await compacted(h, ["m1", "one"], ["m2", "two"], ["msg_r", RESULT])
+    await h.dispose()
+
+    const revived = await opencode({ storage: h.storage, idleTimeoutMs: 100 })
+    const kept = checkpoint({ recent: `[Synthetic context]: ${RESULT}` })
+    await revived.drive({ prompt: conversation(kept, "three"), messageIds: ["cp", "m3"] })
+    expect(occurrences(sent(revived), RESULT)).toBe(1)
+    await waitFor(() => revived.events.find((entry) => entry.event === "child.idle_retired"))
+    await revived.dispose()
   })
 })

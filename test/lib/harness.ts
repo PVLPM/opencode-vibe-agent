@@ -314,6 +314,8 @@ export interface DriveOptions {
   readonly signal?: AbortSignal
   /** The background-notification ids this request carries (§3.9). */
   readonly wakes?: readonly string[]
+  /** The request's message ids, as the `context` hook publishes them. */
+  readonly messageIds?: readonly string[]
   /** The tools the host passes this request, as OpenCode's `options.tools` does. */
   readonly tools?: LanguageModelV3CallOptions["tools"]
 }
@@ -500,6 +502,7 @@ export async function settleTurn(
     tools: toolSpecs(options.tools ?? [...PASSED_TOOLS]),
     signal: options.signal ?? new AbortController().signal,
     ...(options.wakes === undefined ? undefined : { wakes: options.wakes }),
+    ...(options.messageIds === undefined ? undefined : { messageIds: options.messageIds }),
     emit: (event: TurnEvent) => {
       for (const part of convert(event)) parts.push(part)
     },
