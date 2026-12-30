@@ -6586,7 +6586,12 @@ export class Sessions {
       park.state = "background"
       park.transport.reply(park.rpcId, { ok: true, content: [{ type: "text", text: unfinished(park) }] })
       // OpenCode reports a command it already runs in the background, so nothing waits here.
-      if (park.shellID !== undefined) this.conclude(park)
+      // When this was the last open call the step ends now: what Vibe writes next belongs to
+      // the continuation, which would otherwise be an empty step (§4.6).
+      if (park.shellID !== undefined) {
+        this.conclude(park)
+        this.maybeClose(park.sessionID)
+      }
       this.note("park.background", {
         sessionID: park.sessionID,
         toolCallId: park.toolCallId,

@@ -5146,6 +5146,30 @@ describe("the hybrid park", () => {
     }
   })
 
+  test("a list answered with commands still running ends its stream, so the closing text is the continuation's", async () => {
+    const after = [{ gate: "closing" }, { text: "A is done; B and C are still running." }]
+    const { h, turn1, id } = await shells({ grace: 20, after }, sh("A"), sh("B"), sh("C"))
+    try {
+      for (const name of ["A", "B", "C"]) started(h, id[name]!, `sh_${name}`)
+      completed(h, "sh_A", "out-A")
+      await listResult(h)
+      // Every call is answered and settled, so nothing is left to hold the stream open.
+      await closed(turn1)
+      expect(ended(turn1)).toEqual(["tool-calls"])
+      // OpenCode's next step carries the completion the reply already held. An empty step there
+      // makes OpenCode 2.7.0 prompt the model again.
+      const next = h.driveLive({ prompt: boundary([id.A!, id.B!, id.C!], envelope("sh_A", "out-A")) })
+      h.open("closing")
+      const settled = await next.done
+      expect(text(settled.parts)).toBe("A is done; B and C are still running.")
+      expect(ended(next)).toEqual(["stop"])
+      expect(h.prompts()).toHaveLength(1)
+      expect(h.entries("mcp-result")).toHaveLength(1)
+    } finally {
+      await h.dispose()
+    }
+  })
+
   test("a command the model itself backgrounded is answered by its start and never waited for", async () => {
     const { h, id } = await shells({ grace: 10 }, sh("A", { background: true }), sh("B"))
     try {
