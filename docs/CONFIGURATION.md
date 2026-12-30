@@ -54,13 +54,11 @@ set. `[]` or `null` leaves it with no tools, so turns are refused.
 
 A name OpenCode does not offer has no effect, so check for typos if a tool is missing.
 
-The plugin warns about a list at startup, because before 0.5.0 it only added tools to Vibe's own. `"toolMode":
-"opencode"` turns that warning off.
-
 ### The removed `toolMode` setting
 
 0.6.0 removed `toolMode: "vibe"`. A configuration that still says `"vibe"` loads, raises one warning and uses OpenCode's
-tools. Delete the setting.
+tools. Delete the setting. In that mode a `hostTools` list only added to Vibe's own tools. It is now the whole tool set, so
+add the names you need or delete it.
 
 ### Process lifetime
 

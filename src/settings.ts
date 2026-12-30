@@ -371,6 +371,10 @@ const TOOL_MODE_REMOVED =
   "rules apply to them. Vibe's own skills and MCP servers are not used: set up the ones you need in OpenCode. " +
   'You can delete the "toolMode" setting.'
 
+/** What such a config is told as well when it lists tools: that list only added to Vibe's own. */
+const LIST_NARROWED =
+  'Your "hostTools" list used to add to Vibe\'s own tools and is now the whole tool set: add the names you need, or delete it.'
+
 /**
  * The `binary` a setting names, or `undefined` when it names none. A value that is not a
  * non-empty string is no path, and this is the one place that decides it, so the server's
@@ -424,8 +428,6 @@ export interface ResolveInput {
 export interface ResolvedOptions {
   readonly settings: PluginSettings
   readonly warnings: readonly string[]
-  /** `"toolMode": "opencode"` is written somewhere, which declares an explicit `hostTools` list meant. */
-  readonly opencodeNamed: boolean
 }
 
 /**
@@ -461,8 +463,6 @@ export function resolveOptions(input: ResolveInput): ResolvedOptions {
   if (toolMode != null && toolMode !== "opencode" && toolMode !== "vibe") {
     warnings.push('vibe-agent: the plugin option "toolMode" must be "opencode", so it is ignored')
   }
-  const named = [input.file.toolMode, toolMode]
-  if (named.includes("vibe")) warnings.push(TOOL_MODE_REMOVED)
   // A list this build cannot use is one warning and an absent key, never a throw at activation.
   if (draft.hostTools !== undefined && draft.hostTools !== null) {
     const refusal = hostToolsRefusal(draft.hostTools)
@@ -471,13 +471,17 @@ export function resolveOptions(input: ResolveInput): ResolvedOptions {
       draft.hostTools = undefined
     }
   }
+  if (input.file.toolMode === "vibe" || toolMode === "vibe") {
+    const listed = (draft.hostTools ?? []).length > 0
+    warnings.push(listed ? `${TOOL_MODE_REMOVED} ${LIST_NARROWED}` : TOOL_MODE_REMOVED)
+  }
   // Not `?? null`: a null option is the operator's "no value", not a setting to refuse.
   for (const key of FILE_ONLY) {
     const value = options[key]
     if (value === undefined || value === null) continue
     warnings.push(ignoredOption(key, input.path))
   }
-  return { settings: draft, warnings, opencodeNamed: named.includes("opencode") }
+  return { settings: draft, warnings }
 }
 
 /**

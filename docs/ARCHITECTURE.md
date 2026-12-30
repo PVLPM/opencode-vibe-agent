@@ -727,8 +727,8 @@ is not a read-only guarantee against a Vibe tool that runs anyway (§4.6).
 - Each Vibe session is offered the tools OpenCode passed in that request, in OpenCode's order.
 - `hostTools` as an array is an allowlist and the session's whole tool set. `[]` or `null` turns the bridge off. A name
   OpenCode does not pass has no effect.
-- A list set while `toolMode` is not named raises the `hostTools.narrowed` warning, because under 0.4.x the same list
-  only added tools to Vibe's own.
+- A list beside the removed `toolMode: "vibe"` is named in that setting's warning, because there it only added tools to
+  Vibe's own.
 - A tool is skipped, with one `tools.skipped` note, when its name does not fit MCP's `^[A-Za-z0-9_-]{1,64}$` or its
   input schema is not an object.
 - The list is fixed when the Vibe session opens, because Vibe ignores `tools/list_changed`. A call for a tool the

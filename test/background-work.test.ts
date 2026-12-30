@@ -47,7 +47,7 @@ const SCRIPT = {
 }
 
 async function opencode(options: HarnessOptions = {}): Promise<Harness> {
-  const h = harness(SCRIPT, { toolMode: "opencode", hostTools: [], ...options })
+  const h = harness(SCRIPT, { hostTools: [], ...options })
   await h.ready()
   return h
 }

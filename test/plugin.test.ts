@@ -52,7 +52,6 @@ import {
   warmAfterRefresh,
   wireBridge,
   bridgeUnavailable,
-  hostToolsNarrowing,
   type CommandDomain,
   type CommandEntry,
   type CommandNotice,
@@ -1193,20 +1192,6 @@ describe("the host-tool wiring", () => {
     const wiring = wireBridge({ mode: "allow", tools: ["todowrite"] }, undefined, SCRIPT)
     expect(wiring.bridge).toBeUndefined()
     expect(wiring.disabled).toContain("hostTools.disabled")
-  })
-
-  test("an explicit list under the default mode warns once: it is the whole tool set there", () => {
-    // 0.4.x habits wrote a list to add to Vibe's own tools; in the default mode that same
-    // list takes every tool it does not name away, and the warning says so (§4.6).
-    const allow = { mode: "allow", tools: ["subagent"] } as const
-    expect(hostToolsNarrowing(allow, false)).toBe(
-      'hostTools.narrowed an explicit "hostTools" list is the whole tool set, so every OpenCode tool it does not ' +
-        'name cannot be called; add the names you need or delete "hostTools" (set "toolMode": "opencode" to keep ' +
-        "the list without this warning)",
-    )
-    expect(hostToolsNarrowing(allow, true)).toBeUndefined()
-    expect(hostToolsNarrowing({ mode: "default" }, false)).toBeUndefined()
-    expect(hostToolsNarrowing({ mode: "off" }, false)).toBeUndefined()
   })
 
   test("`opencode` mode refuses on the cause, and a wired bridge has none", () => {

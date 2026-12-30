@@ -343,14 +343,14 @@ describe("what outranks what", () => {
     ])
   })
 
-  test("a list naming Vibe's own tool names is a legal bridge, and only \"opencode\" declares it meant", () => {
-    const list = resolveOptions({ pluginOptions: {}, file: parseSettings('{ "hostTools": ["bash"] }'), path })
-    expect(list.settings.hostTools).toEqual(["bash"])
-    expect(list.warnings).toEqual([])
-    expect(list.opencodeNamed).toBe(false)
-    for (const [text, pluginOptions] of [['{ "toolMode": "opencode" }', {}], ["{}", { toolMode: "opencode" }]] as const) {
-      expect(resolveOptions({ pluginOptions, file: parseSettings(text), path }).opencodeNamed).toBe(true)
-    }
+  test("a list beside the removed mode is told it is now the whole tool set", () => {
+    const warned = (text: string) => resolveOptions({ pluginOptions: {}, file: parseSettings(text), path }).warnings
+    expect(warned('{ "toolMode": "vibe", "hostTools": ["glob"] }')).toEqual([
+      `${REMOVED} Your "hostTools" list used to add to Vibe's own tools and is now the whole tool set: ` +
+        "add the names you need, or delete it.",
+    ])
+    expect(warned('{ "toolMode": "vibe", "hostTools": [] }')).toEqual([REMOVED])
+    expect(warned('{ "hostTools": ["glob"] }')).toEqual([])
   })
 
   test("`idleTimeout` works from either place, and the file wins", () => {

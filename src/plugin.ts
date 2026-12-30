@@ -282,8 +282,6 @@ export default Plugin.define({
       // An explicit array is an allowlist; absent is automatic, and automatic means the
       // empty array — the session advertises what each request actually carried.
       const decision = decideHostTools(merged.settings.hostTools)
-      const narrowing = hostToolsNarrowing(decision, merged.opencodeNamed)
-      if (narrowing !== undefined) notifier.notify("warning", narrowing)
       const wiring = wireBridge(
         decision,
         decision.mode === "off" ? undefined : bridgeBinaryOption(merged.settings.bridgeBinary, env),
@@ -1842,20 +1840,6 @@ export function bridgeUnavailable(
     return "no JavaScript runtime was found to run it; set the plugin option `bridgeBinary`, or put `node` on PATH"
   }
   return undefined
-}
-
-/**
- * The warning an explicit `hostTools` list earns until `"toolMode": "opencode"` declares it meant
- * (§4.6): the list is the session's whole tool set, so a list written to add one tool to Vibe's
- * own — what 0.4.x meant by it — takes every other one away.
- */
-export function hostToolsNarrowing(decision: HostToolsDecision, declared: boolean): string | undefined {
-  if (declared || decision.mode !== "allow") return undefined
-  return (
-    'hostTools.narrowed an explicit "hostTools" list is the whole tool set, so every OpenCode tool it does not ' +
-    'name cannot be called; add the names you need or delete "hostTools" (set "toolMode": "opencode" to keep ' +
-    "the list without this warning)"
-  )
 }
 
 /**
