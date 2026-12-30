@@ -672,7 +672,7 @@ describe("the bridge attach", () => {
     // The second child spawned and connected its own bridge after the reopen.
     expect(h.entries("mcp-spawn")).toHaveLength(2)
     expect(await waitFor(() => (h.entries("mcp-tools").length >= 2 ? true : undefined))).toBe(true)
-    expect(h.entries("mcp-tools")[1]!.tools).toEqual(["subagent"])
+    expect(h.entries("mcp-tools")[1]!.tools).toEqual(["subagent", "parallel"])
     await h.dispose()
   })
 
@@ -1965,7 +1965,7 @@ describe("the opencode tool mode", () => {
     const { h, names } = await advertised([], LIVE.map(tool), "opencode")
     // The same request `"vibe"` mode filters down to five names: here nothing duplicates
     // anything, so the model gets the host's whole list.
-    expect(names).toEqual([...LIVE])
+    expect(names).toEqual([...LIVE, "parallel"])
     await h.dispose()
   })
 
@@ -2013,6 +2013,10 @@ describe("the opencode tool mode", () => {
    */
   const GENERIC =
     "`{\"code\": \"async function main() { return await tools.mcp_opencode_host.<tool>({ ... }) }\"}`"
+  /** What the note says about the plugin's own `parallel`, which every session with tools has. */
+  const PARALLEL_LINE =
+    " Separate calls run one after another, even inside `Promise.all`: run independent ones with " +
+    "`tools.mcp_opencode_host.parallel({ calls: [{ tool: '<tool>', input: { ... } }] })`."
   /** `"opencode"` mode's note: the denied list, the refused call, the form that runs, the tools, the tail. */
   const NOTE = (tools: string, tail: string, example = EXAMPLE) =>
     `${DENIED} A call named \`mcp_opencode_host.<tool>\` is refused as an unsupported top-level tool; ` +
@@ -2020,7 +2024,7 @@ describe("the opencode tool mode", () => {
     `\`search_tool_functions\` is not needed; the bridged tools are ${tools}. ` +
     `A program has 60 s, and a call after that is not made: give a shell or subagent call that may ` +
     `run long a program of its own. ` +
-    `Never sleep or poll; after starting background work, end the turn: the result arrives as a message.${tail}`
+    `Never sleep or poll; after starting background work, end the turn: the result arrives as a message.${PARALLEL_LINE}${tail}`
   const NONE = `${DENIED} This request carried no OpenCode tools, so nothing is bridged for it.`
 
   test.each([
@@ -4262,13 +4266,18 @@ describe("the hybrid park", () => {
       toolEventWaitMs: rig.eventWait ?? 30_000,
       ...(rig.cancelSettleMs === undefined ? undefined : { cancelSettleMs: rig.cancelSettleMs }),
     })
+    return { synthetic, ...(await onStream(h, names)) }
+  }
+
+  /** The turn once every named call is on its open stream, with the host's events flowing. */
+  async function onStream(h: Harness, names: ReadonlyArray<string>) {
     await h.ready()
     const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
     await waitFor(() => (names.every((name) => name in emitted(turn1)) ? true : undefined))
     const id = emitted(turn1)
     // OpenCode publishes `session.tool.called` as it reads each call off the open stream.
     for (const name of names) h.sessions.toolCalled({ sessionID: SESSION, toolCallId: id[name]! })
-    return { h, synthetic, turn1, id }
+    return { h, turn1, id }
   }
 
   function succeeded(h: Harness, toolCallId: string, value: string): void {
@@ -4688,6 +4697,800 @@ describe("the hybrid park", () => {
       })
       await closed(turn1)
       expect(ended(turn1)).toEqual(["tool-calls"])
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  // ------------------------------------------------------------ the `parallel` tool
+
+  const PARALLEL = `${BRIDGE_PREFIX}.parallel`
+  const sub = (name: string) => ({ tool: "subagent", input: input(name) })
+
+  /** Vibe announcing and sending one `parallel` request. */
+  const listOf = (calls: ReadonlyArray<object | string> | string, id = "list") => [
+    { call: { id, tool: PARALLEL, input: { calls } } },
+    { permission: { id } },
+    { mcpCallAsync: { tool: "parallel", input: { calls } } },
+  ]
+
+  /** A hybrid session with one `parallel` request whose calls are all on its open stream. */
+  async function batched(rig: Omit<Rig, "script"> & { readonly after?: readonly object[] }, ...names: string[]) {
+    const synthetic = new MemorySynthetic()
+    const h = harness(
+      { turns: [[...listOf(names.map(sub)), ...(rig.after ?? [{ gate: "never" }])]] },
+      {
+        hostTools: ["subagent"],
+        toolMode: "opencode",
+        synthetic: synthetic.synthetic,
+        backgroundAfterMs: rig.bound ?? 30_000,
+        toolEventWaitMs: rig.eventWait ?? 30_000,
+        cancelSettleMs: 300,
+      },
+    )
+    return { synthetic, ...(await onStream(h, names)) }
+  }
+
+  /** One scripted turn in a session that has `subagent` alone. */
+  const subagentOnly = (steps: readonly object[]) =>
+    harness({ turns: [steps] }, { hostTools: ["subagent"], toolMode: "opencode", cancelSettleMs: 300 })
+
+  type McpReply = Awaited<ReturnType<typeof resultFor>>
+
+  /** The one MCP result Vibe got for the whole list. */
+  async function listResult(h: Harness): Promise<McpReply> {
+    const entry = await waitFor(() => h.entries("mcp-result")[0])
+    // SAFETY: an MCP `tools/call` result as the bridge writes it.
+    return entry.result as McpReply
+  }
+
+  const note = (value: string) => ({ type: "text", text: value })
+  const PNG = { type: "file", mime: "image/png", uri: "data:image/png;base64,aGVsbG8=" }
+  const image = { type: "image", data: "aGVsbG8=", mimeType: "image/png" }
+  const abandoned = (h: Harness) => h.events.filter((event) => event.event === "park.abandoned")
+
+  test("parallel hands every call to OpenCode before any result and lists the results in input order", async () => {
+    const { h, turn1, id } = await batched({}, "A", "B")
+    try {
+      // Both are on the open stream, with nothing settled: OpenCode runs them together.
+      expect(Object.keys(emitted(turn1))).toEqual(["A", "B"])
+      succeeded(h, id.B!, "out-B")
+      expect(h.entries("mcp-result")).toHaveLength(0)
+      succeeded(h, id.A!, "out-A")
+      expect(await listResult(h)).toEqual({
+        content: [note("[1/2] subagent: completed"), note("out-A"), note("[2/2] subagent: completed"), note("out-B")],
+      })
+      await closed(turn1)
+      expect(ended(turn1)).toEqual(["tool-calls"])
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a failed and a denied call are listed beside the success, not instead of it", async () => {
+    const { h, turn1, id } = await batched({}, "A", "B", "C")
+    try {
+      succeeded(h, id.A!, "out-A")
+      h.sessions.toolSettled({ sessionID: SESSION, toolCallId: id.B!, error: { type: "tool.execution", message: "no" } })
+      await h.sessions.permissionAsked({ sessionID: SESSION, action: "subagent", requestID: "per_C", toolCallId: id.C! })
+      h.sessions.permissionReplied({ sessionID: SESSION, requestID: "per_C", reply: "reject" })
+      h.sessions.toolSettled({ sessionID: SESSION, toolCallId: id.C!, error: { type: "tool.execution", message: "denied" } })
+      await closed(turn1)
+      h.driveLive({
+        prompt: stepResults([
+          [id.A!, said("out-A")],
+          [id.B!, { type: "error-text", value: "no" }],
+          [id.C!, { type: "error-text", value: "denied" }],
+        ]),
+      })
+      expect(await listResult(h)).toEqual({
+        content: [
+          note("[1/3] subagent: completed"),
+          note("out-A"),
+          note("[2/3] subagent: error"),
+          note("no"),
+          note("[3/3] subagent: error"),
+          note("denied"),
+        ],
+      })
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("an invalid list is refused whole, naming the entry, and nothing in it runs", async () => {
+    const good = sub("A")
+    const cases: ReadonlyArray<readonly [calls: ReadonlyArray<object | string> | string, why: string]> = [
+      [[], "`parallel` takes a non-empty `calls` array"],
+      ["subagent", "`parallel` takes a non-empty `calls` array"],
+      [[good, "x"], "`parallel` call 2 is not a `{ tool, input }` object"],
+      [[good, { tool: "subagent", input: "x" }], "`parallel` call 2 has an `input` that is not an object"],
+      [[good, { tool: "shell", input: {} }], '`parallel` call 2 names "shell", which is not advertised in this session'],
+      [[good, { tool: "parallel", input: {} }], "`parallel` call 2 is `parallel` itself, which cannot nest"],
+    ]
+    const h = subagentOnly([...cases.flatMap(([calls], index) => listOf(calls, `l${index}`)), { gate: "never" }])
+    await h.ready()
+    try {
+      const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
+      await waitFor(() => (h.entries("mcp-result").length === cases.length ? true : undefined))
+      expect(h.entries("mcp-result").map((entry) => entry.result)).toEqual(
+        cases.map(([, why]) => ({
+          content: [note(`vibe-agent: ${why}, so the whole list was refused and nothing ran.`)],
+          isError: true,
+        })),
+      )
+      expect(emitted(turn1)).toEqual({})
+      expect(h.sessions.parkCount).toBe(0)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("at the bound the list answers with what finished, and each unfinished call arrives exactly once", async () => {
+    const { h, synthetic, turn1, id } = await batched({ bound: 300, after: [{ gate: "end" }] }, "A", "B", "C")
+    try {
+      succeeded(h, id.A!, "out-A")
+      expect(await listResult(h)).toEqual({
+        content: [
+          note("[1/3] subagent: completed"),
+          note("out-A"),
+          note("[2/3] subagent: running"),
+          note(stillRunning("subagent", id.B!)),
+          note("[3/3] subagent: running"),
+          note(stillRunning("subagent", id.C!)),
+        ],
+      })
+      h.open("end")
+      await turn1.done
+      succeeded(h, id.C!, "out-C")
+      succeeded(h, id.B!, "out-B")
+      // OpenCode repeats the finished events at times: neither delivers anything again.
+      for (const name of ["A", "B", "C"]) succeeded(h, id[name]!, `out-${name}`)
+      await waitFor(() => (synthetic.calls.length > 1 ? true : undefined))
+      const next = await h.settle({ prompt: stepResults(["A", "B", "C"].map((name) => [id[name]!, said(`out-${name}`)])) })
+      expect(next.error).toBeUndefined()
+      expect(synthetic.calls.map((call) => call.text)).toEqual([
+        backgroundResult("completed", id.C!, "out-C"),
+        backgroundResult("completed", id.B!, "out-B"),
+      ])
+      expect(h.entries("mcp-result")).toHaveLength(1)
+      expect(h.sessions.parkCount).toBe(0)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("an image reaches the list under its own call, from the continuation", async () => {
+    const { h, turn1, id } = await batched({}, "A", "B")
+    try {
+      h.sessions.toolSettled({ sessionID: SESSION, toolCallId: id.A!, content: [PNG] })
+      succeeded(h, id.B!, "out-B")
+      await closed(turn1)
+      h.driveLive({
+        prompt: stepResults([
+          [id.A!, { type: "content", value: [{ type: "image-data", data: "aGVsbG8=", mediaType: "image/png" }] }],
+          [id.B!, said("out-B")],
+        ]),
+      })
+      expect(await listResult(h)).toEqual({
+        content: [note("[1/2] subagent: completed"), image, note("[2/2] subagent: completed"), note("out-B")],
+      })
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("an image that finished is still in the reply made at the bound", async () => {
+    const { h, id } = await batched({ bound: 300 }, "A", "B")
+    try {
+      h.sessions.toolSettled({ sessionID: SESSION, toolCallId: id.A!, content: [PNG] })
+      expect((await listResult(h)).content.slice(0, 2)).toEqual([note("[1/2] subagent: completed"), image])
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  const ENDINGS: ReadonlyArray<readonly [how: string, end: (h: Harness, id: Record<string, string>, stop: AbortController) => void]> =
+    [
+      ["a stop in OpenCode", (h, id) => stopped(h, id.A!)],
+      ["a dispose", (h) => void h.sessions.dispose()],
+      ["a session stop", (h) => void h.sessions.stop(SESSION, "session.deleted")],
+    ]
+  for (const [how, end] of ENDINGS) {
+    test(`${how} fails every outstanding call of a list closed`, async () => {
+      const { h, id } = await batched({}, "A", "B")
+      try {
+        end(h, id, new AbortController())
+        await waitFor(() => (abandoned(h).length === 2 ? true : undefined))
+        expect(h.sessions.parkCount).toBe(0)
+      } finally {
+        await h.dispose()
+      }
+    })
+  }
+
+  test("an abort and a bridge disconnect fail every outstanding call of a list closed", async () => {
+    const stop = new AbortController()
+    const h = harness(
+      { turns: [[...listOf([sub("A"), sub("B")]), { gate: "never" }]] },
+      { hostTools: ["subagent"], toolMode: "opencode", toolEventWaitMs: 30_000, cancelSettleMs: 300 },
+    )
+    const dropped = harness(
+      { turns: [[...listOf([sub("A"), sub("B")]), { gate: "drop" }, { mcpKill: true }, { gate: "never" }]] },
+      { hostTools: ["subagent"], toolMode: "opencode", toolEventWaitMs: 30_000, cancelSettleMs: 300 },
+    )
+    try {
+      await h.ready()
+      h.driveLive({ prompt: userPrompt("delegate this"), signal: stop.signal })
+      await waitFor(() => (h.sessions.parkCount === 2 ? true : undefined))
+      stop.abort()
+      await waitFor(() => (abandoned(h).length === 2 ? true : undefined))
+      expect(abandoned(h).map((event) => event.data?.reason)).toEqual(["fenced: aborted", "fenced: aborted"])
+
+      await dropped.ready()
+      dropped.driveLive({ prompt: userPrompt("delegate this") })
+      await waitFor(() => (dropped.sessions.parkCount === 2 ? true : undefined))
+      dropped.open("drop")
+      await waitFor(() => (abandoned(dropped).length === 2 ? true : undefined))
+      expect(dropped.sessions.parkCount).toBe(0)
+    } finally {
+      await h.dispose()
+      await dropped.dispose()
+    }
+  })
+
+  test("a steer while a list is outstanding does not cancel the turn", async () => {
+    const { h } = await batched({}, "A", "B")
+    try {
+      h.sessions.inboxEvent("session.inbox.enqueued", {
+        sessionID: SESSION,
+        inboxID: "inbox_1",
+        item: { type: "user", delivery: "steer", payload: {} },
+      })
+      expect(h.events.some((event) => event.event === "turn.steered")).toBe(false)
+      expect(h.sessions.parkCount).toBe(2)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  // ------------------------------------------------------------ Vibe's own deadline
+
+  /** A call `A` on the open stream, which Vibe cancels once the `cancel` gate opens. */
+  const cancelledByVibe = () =>
+    parallel(
+      { script: { turns: [[...sent("A"), { gate: "cancel" }, { mcpCancel: input("A") }, { gate: "never" }]] }, cancelSettleMs: 300 },
+      "A",
+    )
+
+  test("Vibe cancelling the only call OpenCode is running backgrounds it, and its result still arrives", async () => {
+    const { h, synthetic, id } = await cancelledByVibe()
+    try {
+      h.open("cancel")
+      await waitFor(() => h.events.find((event) => event.event === "park.cancelled"))
+      succeeded(h, id.A!, "out-A")
+      await waitFor(() => (synthetic.calls.length > 0 ? true : undefined))
+      expect(synthetic.calls.map((call) => call.text)).toEqual([backgroundResult("completed", id.A!, "out-A")])
+      expect(abandoned(h)).toEqual([])
+      expect(h.events.some((event) => event.event === "turn.fenced")).toBe(false)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("Vibe cancelling a call whose result waits for a continuation delivers it as a message", async () => {
+    const { h, synthetic, id } = await cancelledByVibe()
+    try {
+      h.sessions.toolSettled({ sessionID: SESSION, toolCallId: id.A!, error: { type: "tool.execution", message: "no" } })
+      h.open("cancel")
+      await waitFor(() => (synthetic.calls.length > 0 ? true : undefined))
+      expect(synthetic.calls.map((call) => call.text)).toEqual([backgroundResult("error", id.A!, "no")])
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("Vibe cancelling a call not yet handed to OpenCode drops it: it never runs, and the turn goes on", async () => {
+    const h = subagentOnly([
+      { call: { id: "meta", tool: "search_tool_functions", input: {} } },
+      ...sent("A"),
+      { gate: "cancel" },
+      { mcpCancel: input("A") },
+      { gate: "native" },
+      { update: { id: "meta", status: "completed", text: "found" } },
+      { text: "on" },
+    ])
+    await h.ready()
+    try {
+      const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
+      await waitFor(() => (h.sessions.parkCount === 1 ? true : undefined))
+      h.open("cancel")
+      await waitFor(() => (h.sessions.parkCount === 0 ? true : undefined))
+      h.open("native")
+      expect(text((await turn1.done).parts)).toBe("on")
+      expect(emitted(turn1)).toEqual({})
+      expect(h.events.some((event) => event.event === "turn.fenced")).toBe(false)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("Vibe cancelling a list delivers each handed call once, finished ones included", async () => {
+    const { h, synthetic, id } = await batched(
+      { after: [{ gate: "cancel" }, { mcpCancel: { calls: [sub("A"), sub("B")] } }, { gate: "never" }] },
+      "A",
+      "B",
+    )
+    try {
+      succeeded(h, id.A!, "out-A")
+      h.open("cancel")
+      await waitFor(() => (synthetic.calls.length > 0 ? true : undefined))
+      succeeded(h, id.B!, "out-B")
+      await waitFor(() => (synthetic.calls.length > 1 ? true : undefined))
+      expect(synthetic.calls.map((call) => call.text)).toEqual([
+        backgroundResult("completed", id.A!, "out-A"),
+        backgroundResult("completed", id.B!, "out-B"),
+      ])
+      expect(h.entries("mcp-result")).toHaveLength(0)
+      expect(h.events.some((event) => event.event === "turn.fenced")).toBe(false)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("parallel is offered in opencode mode only, beside an allowlist, and never over the host's own", async () => {
+    const own = { type: "function" as const, name: "parallel", description: "the host's", inputSchema: { type: "object" as const } }
+    const rows: ReadonlyArray<readonly [HarnessOptions, LanguageModelV3CallOptions["tools"], ReadonlyArray<string>]> = [
+      [{ hostTools: ["subagent"], toolMode: "opencode" }, PASSED, ["subagent", "parallel"]],
+      [{ hostTools: ["subagent"], toolMode: "vibe" }, PASSED, ["subagent"]],
+      [{ hostTools: ["subagent"], toolMode: "opencode" }, [...PASSED!, own], ["subagent"]],
+    ]
+    for (const [options, tools, names] of rows) {
+      const h = harness({ turns: [[{ text: "ok" }]] }, options)
+      try {
+        await h.ready()
+        await h.settle({ prompt: userPrompt("hi"), tools })
+        const event = await waitFor(() => h.events.find((entry) => entry.event === "tools.advertised"))
+        expect(event.data?.tools).toEqual(names)
+      } finally {
+        await h.dispose()
+      }
+    }
+  })
+
+  // ------------------------------------------------------------ `shell` inside `parallel`
+
+  const shellTool = (...fields: string[]) => ({
+    type: "function" as const,
+    name: "shell",
+    description: "runs a command",
+    inputSchema: { type: "object" as const, properties: Object.fromEntries(fields.map((field) => [field, {}])) },
+  })
+  const FIELDS = ["command", "timeout", "background"]
+  const READ = { type: "function" as const, name: "read", description: "reads", inputSchema: { type: "object" as const } }
+  const sh = (command: string, extra: { timeout?: number; background?: boolean } = {}) => ({ tool: "shell", input: { command, ...extra } })
+
+  interface ShellInput {
+    readonly command?: string
+    readonly filePath?: string
+    readonly timeout?: number
+    readonly background?: boolean
+  }
+
+  interface ShellRig {
+    readonly fields?: readonly string[]
+    /** Long by default, so a case that asserts one reply for every result is not raced. */
+    readonly grace?: number
+    readonly bound?: number
+    readonly after?: readonly object[]
+    readonly storage?: MemoryStorage
+  }
+
+  /** A hybrid session with one `parallel` request on its open stream, its calls named by command. */
+  async function shells(rig: ShellRig, ...calls: ReadonlyArray<{ tool: string; input: object }>) {
+    const synthetic = new MemorySynthetic()
+    const h = harness(
+      { turns: [[...listOf(calls), ...(rig.after ?? [{ gate: "never" }])]] },
+      {
+        hostTools: [],
+        toolMode: "opencode",
+        synthetic: synthetic.synthetic,
+        backgroundAfterMs: rig.bound ?? 30_000,
+        parallelGraceMs: rig.grace ?? 30_000,
+        toolEventWaitMs: 30_000,
+        cancelSettleMs: 300,
+        ...(rig.storage === undefined ? undefined : { storage: rig.storage }),
+      },
+    )
+    await h.ready()
+    const turn1 = h.driveLive({ prompt: userPrompt("delegate this"), tools: [shellTool(...(rig.fields ?? FIELDS)), READ] })
+    const onStream = () => toolCalls(turn1.parts).filter((part) => HOST_CALL.test(part.toolCallId))
+    await waitFor(() => (onStream().length === calls.length ? true : undefined))
+    const id: Record<string, string> = {}
+    const inputs = onStream().map((part, index) => {
+      // SAFETY: every call of these cases carries an object with `command` or `filePath`.
+      const given = JSON.parse(part.input) as ShellInput
+      id[given.command ?? given.filePath ?? String(index)] = part.toolCallId
+      h.sessions.toolCalled({ sessionID: SESSION, toolCallId: part.toolCallId })
+      return given
+    })
+    return { h, synthetic, turn1, id, inputs }
+  }
+
+  /** What OpenCode publishes when a command starts in the background: the call is over, the command is not. */
+  function started(h: Harness, toolCallId: string, shellID: string): void {
+    h.sessions.toolSettled({
+      sessionID: SESSION,
+      toolCallId,
+      content: [{ type: "text", text: `Command is running in the background (shell ID: ${shellID}).` }],
+      metadata: { shellID, status: "running", truncated: false },
+    })
+  }
+
+  const envelope = (shellID: string, output: string, state = "completed") =>
+    `<background-result kind="shell" id="${shellID}" state="${state}" command="c">\n${output}\n</background-result>`
+
+  /** The inbox item OpenCode admits when a background command ends. */
+  function completed(h: Harness, shellID: string, output: string, state = "completed"): void {
+    h.sessions.inboxEvent("session.inbox.enqueued", {
+      sessionID: SESSION,
+      inboxID: `msg_${shellID}`,
+      item: {
+        type: "synthetic",
+        payload: { text: envelope(shellID, output, state), metadata: { source: "shell", shellID, jobID: shellID, state } },
+      },
+    })
+  }
+
+  const listed = (...rows: ReadonlyArray<readonly [tool: string, status: string, text: string]>) =>
+    rows.flatMap(([tool, status, value], index) => [note(`[${index + 1}/${rows.length}] ${tool}: ${status}`), note(value)])
+  const stillInBackground = (shellID: string) =>
+    `Still running in OpenCode's background as shell ${shellID}. Its result will arrive later as a message ` +
+    `<background-result kind="shell" id="${shellID}" …>. Do not run it again.`
+  const awaitingApproval = (tool: string) =>
+    `${tool} is waiting for the user's approval and has not started. Its result will arrive later as a message ` +
+    `<background-result …>. Do not call it again.`
+  const notYetKnown = (tool: string) =>
+    `${tool} is still starting in OpenCode. Its result will arrive later as a message <background-result …>. ` +
+    `Do not call it again.`
+  const pending = (h: Harness, ...shellIDs: string[]) =>
+    h.sessions.wakeIdsFor(SESSION, shellIDs.map((shellID) => `msg_${shellID}`))
+
+  test("a `parallel` shell call is handed over in the background, with no timeout of its own", async () => {
+    const { h, inputs } = await shells(
+      {},
+      sh("plain"),
+      sh("timed", { timeout: 600_000 }),
+      sh("attached", { background: false, timeout: 5 }),
+      sh("detached", { background: true, timeout: 600_000 }),
+    )
+    try {
+      expect(inputs).toEqual([
+        { command: "plain", background: true },
+        { command: "timed", background: true },
+        { command: "attached", background: true },
+        { command: "detached", background: true, timeout: 600_000 },
+      ])
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a shell call outside `parallel` keeps its input", async () => {
+    const steps = [
+      { call: { id: "one", tool: `${BRIDGE_PREFIX}.shell`, input: {} } },
+      { permission: { id: "one" } },
+      { mcpCallAsync: { tool: "shell", input: { command: "slow", timeout: 600_000 } } },
+      { gate: "never" },
+    ]
+    const h = harness({ turns: [steps] }, { hostTools: [], toolMode: "opencode", toolEventWaitMs: 30_000, cancelSettleMs: 300 })
+    await h.ready()
+    try {
+      const turn = h.driveLive({ prompt: userPrompt("run"), tools: [shellTool(...FIELDS)] })
+      await waitFor(() => (toolCalls(turn.parts).length > 0 ? true : undefined))
+      // SAFETY: compared whole against the expected input on the next line.
+      expect(toolCalls(turn.parts).map((part) => JSON.parse(part.input) as ShellInput)).toEqual([
+        { command: "slow", timeout: 600_000 },
+      ])
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a shell with no `background` field keeps its input, and the list waits for every call", async () => {
+    const { h, inputs, id } = await shells({ fields: ["command", "timeout"], grace: 10 }, sh("A", { timeout: 5 }), sh("B"))
+    try {
+      expect(inputs).toEqual([{ command: "A", timeout: 5 }, { command: "B" }])
+      succeeded(h, id.A!, "out-A")
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(h.entries("mcp-result")).toHaveLength(0)
+      succeeded(h, id.B!, "out-B")
+      expect((await listResult(h)).content).toEqual(
+        listed(["shell", "completed", "out-A"], ["shell", "completed", "out-B"]),
+      )
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("the first command to finish answers the list, and each later one arrives once as OpenCode's message", async () => {
+    const { h, synthetic, id } = await shells({ grace: 50, after: [{ gate: "end" }] }, sh("A"), sh("B"), sh("C"))
+    try {
+      for (const name of ["A", "B", "C"]) started(h, id[name]!, `sh_${name}`)
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      // A start is not a result.
+      expect(h.entries("mcp-result")).toHaveLength(0)
+      completed(h, "sh_B", "out-B")
+      expect((await listResult(h)).content).toEqual(
+        listed(
+          ["shell", "running", stillInBackground("sh_A")],
+          ["shell", "completed", envelope("sh_B", "out-B")],
+          ["shell", "running", stillInBackground("sh_C")],
+        ),
+      )
+      completed(h, "sh_A", "out-A")
+      completed(h, "sh_C", "out-C")
+      expect(pending(h, "sh_A", "sh_B", "sh_C")).toEqual(["msg_sh_A", "msg_sh_C"])
+      expect(synthetic.calls).toEqual([])
+      expect(h.entries("mcp-result")).toHaveLength(1)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("commands that finish inside the grace come back in one reply", async () => {
+    const { h, id } = await shells({ grace: 500 }, sh("A"), sh("B"), sh("C"))
+    try {
+      for (const name of ["A", "B", "C"]) started(h, id[name]!, `sh_${name}`)
+      completed(h, "sh_A", "out-A")
+      completed(h, "sh_C", "out-C", "error")
+      expect((await listResult(h)).content).toEqual(
+        listed(
+          ["shell", "completed", envelope("sh_A", "out-A")],
+          ["shell", "running", stillInBackground("sh_B")],
+          ["shell", "error", envelope("sh_C", "out-C", "error")],
+        ),
+      )
+      expect(pending(h, "sh_A", "sh_C")).toEqual([])
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a completion seen before the call's own start event is matched to it", async () => {
+    const { h, id } = await shells({}, sh("A"))
+    try {
+      completed(h, "sh_A", "out-A")
+      expect(h.entries("mcp-result")).toHaveLength(0)
+      started(h, id.A!, "sh_A")
+      expect((await listResult(h)).content).toEqual(listed(["shell", "completed", envelope("sh_A", "out-A")]))
+      expect(pending(h, "sh_A")).toEqual([])
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  /** The step's continuation, with the completion item OpenCode delivers at that boundary. */
+  const boundary = (ids: readonly string[], ...messages: string[]): LanguageModelV3Prompt => [
+    ...stepResults(ids.map((toolCallId) => [toolCallId, said("started")])),
+    ...messages.map((value) => ({ role: "user" as const, content: [{ type: "text" as const, text: value }] })),
+  ]
+
+  test("a returned completion that OpenCode delivers afterwards is not sent to Vibe again", async () => {
+    const storage = new MemoryStorage()
+    const { h, turn1, id } = await shells({ storage, after: [{ gate: "end" }, { text: "done" }] }, sh("A"))
+    try {
+      started(h, id.A!, "sh_A")
+      completed(h, "sh_A", "out-A")
+      await listResult(h)
+      h.open("end")
+      await closed(turn1)
+      const next = await h.settle({ prompt: boundary([id.A!], envelope("sh_A", "out-A")) })
+      expect(next.error).toBeUndefined()
+      expect(text(next.parts)).toBe("done")
+      expect(h.prompts()).toHaveLength(1)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("after a reload a returned completion stays out of Vibe's prompt, and a later one reaches it", async () => {
+    const storage = new MemoryStorage()
+    const { h, turn1, id } = await shells({ storage, grace: 10, after: [{ gate: "end" }, { text: "done" }] }, sh("A"), sh("B"))
+    started(h, id.A!, "sh_A")
+    started(h, id.B!, "sh_B")
+    completed(h, "sh_A", "out-A")
+    await listResult(h)
+    h.open("end")
+    await closed(turn1)
+    await h.settle({ prompt: boundary([id.A!, id.B!]) })
+    await h.dispose()
+
+    const revived = harness({ turns: [[{ text: "resumed" }]] }, { hostTools: [], toolMode: "opencode", storage })
+    await revived.ready()
+    try {
+      // A request that brings only what Vibe already has starts no turn.
+      const repeat = await revived.settle({ prompt: boundary([id.A!, id.B!], envelope("sh_A", "out-A")) })
+      expect(repeat.error).toBeUndefined()
+      expect(revived.prompts()).toHaveLength(0)
+      const prompt = boundary([id.A!, id.B!], envelope("sh_A", "out-A"), envelope("sh_B", "out-B"))
+      const next = await revived.settle({ prompt })
+      expect(next.error).toBeUndefined()
+      expect(revived.prompts()).toHaveLength(1)
+      expect(revived.prompts()[0]).toContain(`<user>\n${envelope("sh_B", "out-B")}\n</user>`)
+      expect(revived.prompts()[0]).not.toContain("out-A")
+    } finally {
+      await revived.dispose()
+    }
+  })
+
+  test("a call that cannot go to the background holds the reply until it settles", async () => {
+    const { h, id } = await shells({ grace: 10 }, sh("A"), { tool: "read", input: { filePath: "f" } })
+    try {
+      started(h, id.A!, "sh_A")
+      completed(h, "sh_A", "out-A")
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(h.entries("mcp-result")).toHaveLength(0)
+      succeeded(h, id.f!, "contents")
+      expect((await listResult(h)).content).toEqual(
+        listed(["shell", "completed", envelope("sh_A", "out-A")], ["read", "completed", "contents"]),
+      )
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a command the model itself backgrounded is answered by its start and never waited for", async () => {
+    const { h, id } = await shells({ grace: 10 }, sh("A", { background: true }), sh("B"))
+    try {
+      started(h, id.B!, "sh_B")
+      started(h, id.A!, "sh_A")
+      expect((await listResult(h)).content).toEqual(
+        listed(
+          ["shell", "completed", "Command is running in the background (shell ID: sh_A)."],
+          ["shell", "running", stillInBackground("sh_B")],
+        ),
+      )
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a command awaiting approval is listed as waiting, and only its real result reaches Vibe", async () => {
+    const { h, synthetic, id } = await shells({ grace: 50 }, sh("A"), sh("B"))
+    try {
+      await h.sessions.permissionAsked({ sessionID: SESSION, action: "shell", requestID: "per_B", toolCallId: id.B! })
+      started(h, id.A!, "sh_A")
+      completed(h, "sh_A", "out-A")
+      expect((await listResult(h)).content).toEqual(
+        listed(
+          ["shell", "completed", envelope("sh_A", "out-A")],
+          ["shell", "waiting for approval", awaitingApproval("shell")],
+        ),
+      )
+      h.sessions.permissionReplied({ sessionID: SESSION, requestID: "per_B", reply: "once" })
+      started(h, id.B!, "sh_B")
+      completed(h, "sh_B", "out-B")
+      expect(pending(h, "sh_B")).toEqual(["msg_sh_B"])
+      expect(synthetic.calls).toEqual([])
+      expect(h.entries("mcp-result")).toHaveLength(1)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a command not yet started at the grace that then fails is delivered by the plugin", async () => {
+    const { h, synthetic, id } = await shells({ grace: 50 }, sh("A"), sh("B"))
+    try {
+      started(h, id.A!, "sh_A")
+      completed(h, "sh_A", "out-A")
+      expect((await listResult(h)).content.slice(2)).toEqual([
+        note("[2/2] shell: running"),
+        note(notYetKnown("shell")),
+      ])
+      h.sessions.toolSettled({ sessionID: SESSION, toolCallId: id.B!, error: { type: "tool.execution", message: "no" } })
+      await waitFor(() => (synthetic.calls.length > 0 ? true : undefined))
+      expect(synthetic.calls.map((call) => call.text)).toEqual([
+        `<background-result kind="tool" id="${id.B!}" state="error" tool="shell">\nno\n</background-result>`,
+      ])
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("at the bound, commands that have not ended are listed as running and left to OpenCode", async () => {
+    const { h, synthetic, id } = await shells({ bound: 300 }, sh("A"), sh("B"))
+    try {
+      started(h, id.A!, "sh_A")
+      started(h, id.B!, "sh_B")
+      expect((await listResult(h)).content).toEqual(
+        listed(["shell", "running", stillInBackground("sh_A")], ["shell", "running", stillInBackground("sh_B")]),
+      )
+      completed(h, "sh_A", "out-A")
+      expect(pending(h, "sh_A")).toEqual(["msg_sh_A"])
+      expect(synthetic.calls).toEqual([])
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a step closed under a waiting list does not answer a command with its start", async () => {
+    const { h, turn1, id } = await shells({}, sh("A"), sh("B"))
+    try {
+      started(h, id.A!, "sh_A")
+      await h.sessions.permissionAsked({ sessionID: SESSION, action: "shell", requestID: "per_B", toolCallId: id.B! })
+      h.sessions.permissionReplied({ sessionID: SESSION, requestID: "per_B", reply: "reject" })
+      h.sessions.toolSettled({ sessionID: SESSION, toolCallId: id.B!, error: { type: "aborted", message: "denied" } })
+      await closed(turn1)
+      h.driveLive({ prompt: boundary([id.A!, id.B!]) })
+      await waitFor(() => h.events.find((event) => event.event === "turn.continuation"))
+      expect(h.entries("mcp-result")).toHaveLength(0)
+      completed(h, "sh_A", "out-A")
+      const result = await listResult(h)
+      expect(result.content.slice(0, 2)).toEqual([note("[1/2] shell: completed"), note(envelope("sh_A", "out-A"))])
+      expect(result.content[2]).toEqual(note("[2/2] shell: error"))
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("Vibe cancelling a list leaves its commands' results to OpenCode", async () => {
+    const calls = [sh("A"), sh("B")]
+    const { h, synthetic, id } = await shells(
+      { after: [{ gate: "cancel" }, { mcpCancel: { calls } }, { gate: "never" }] },
+      ...calls,
+    )
+    try {
+      started(h, id.A!, "sh_A")
+      started(h, id.B!, "sh_B")
+      completed(h, "sh_A", "out-A")
+      h.open("cancel")
+      await waitFor(() => h.events.find((event) => event.event === "park.cancelled") ?? (h.sessions.parkCount === 0 || undefined))
+      completed(h, "sh_B", "out-B")
+      expect(synthetic.calls).toEqual([])
+      expect(pending(h, "sh_A", "sh_B")).toEqual(["msg_sh_A", "msg_sh_B"])
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test.each([
+    ["has `background`", ["command", "timeout", "background"], true],
+    ["has no `background`", ["command", "timeout"], false],
+  ] as const)("the opening note offers `background: true` only where `shell` %s", async (_, fields, offered) => {
+    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [], toolMode: "opencode" })
+    await h.ready()
+    try {
+      await h.drive({ prompt: userPrompt("hi"), tools: [shellTool(...fields)] })
+      expect(h.prompts()[0]!.includes("pass `background: true` to `tools.mcp_opencode_host.shell`")).toBe(offered)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a host tool named `parallel` is an ordinary call of the host's own", async () => {
+    const h = harness(
+      {
+        turns: [
+          [
+            { call: { id: "own", tool: PARALLEL, input: {} } },
+            { permission: { id: "own" } },
+            { mcpCall: { tool: "parallel", input: {} } },
+          ],
+        ],
+      },
+      { hostTools: [], toolMode: "opencode", toolEventWaitMs: 0, cancelSettleMs: 300 },
+    )
+    await h.ready()
+    try {
+      const turn1 = h.driveLive({
+        prompt: userPrompt("go"),
+        tools: [{ type: "function", name: "parallel", inputSchema: { type: "object" } }],
+      })
+      await closed(turn1)
+      // Emitted to the host as it stands: our own would have refused an input with no `calls`.
+      expect(toolCalls(turn1.parts).map((part) => part.toolName)).toEqual(["parallel"])
+      expect(h.entries("mcp-result")).toHaveLength(0)
     } finally {
       await h.dispose()
     }

@@ -53,6 +53,7 @@ import {
 import {
   Sessions,
   type CompactAttempt,
+  type EventPart,
   type DirectorySource,
   type ForkBoundary,
   type HistorySource,
@@ -640,7 +641,8 @@ export default Plugin.define({
                       sessionID?: string
                       requestID?: string
                       reply?: string
-                      content?: ReadonlyArray<{ type?: string; text?: string }>
+                      content?: ReadonlyArray<EventPart>
+                      metadata?: unknown
                       error?: { type?: string; message?: string }
                     }
                   }).data
@@ -666,6 +668,7 @@ export default Plugin.define({
                       sessionID: data.sessionID,
                       toolCallId: data.id,
                       content: Array.isArray(data.content) ? data.content : undefined,
+                      metadata: data.metadata,
                       error: data.error,
                     })
                   } catch (error) {

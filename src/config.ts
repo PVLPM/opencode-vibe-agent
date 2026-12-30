@@ -5,6 +5,7 @@
 // routing rule, it is never resolved from npm.
 
 import { readFileSync } from "node:fs"
+import { Option, Schema } from "effect"
 
 /**
  * The id this plugin declares, which is also the id of its GUI bundle (ARCHITECTURE §3.10).
@@ -315,6 +316,38 @@ export const NATIVE_TOOL_NAMES: ReadonlySet<string> = new Set([
 ])
 
 /**
+ * The one tool this plugin adds of its own, in `"opencode"` mode (ARCHITECTURE §4.6). Vibe has one
+ * worker per stdio MCP server and sends it one request at a time, so calls of one program never
+ * overlap; a single request carrying several calls is what lets OpenCode run them together.
+ */
+export const PARALLEL_TOOL = {
+  name: "parallel",
+  description:
+    "Runs several OpenCode tools at the same time and lists them in input order under their tool and status. Use it " +
+    "for independent calls: separate calls run one after another, even inside `Promise.all`. A `shell` command runs " +
+    "in the background: the reply comes as soon as one call has a result, and each command still running reports in " +
+    "a later message.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      calls: {
+        type: "array",
+        minItems: 1,
+        items: {
+          type: "object",
+          properties: {
+            tool: { type: "string", description: "A bridged tool's name, without the `mcp_opencode_host.` prefix." },
+            input: { type: "object", description: "That tool's input." },
+          },
+          required: ["tool", "input"],
+        },
+      },
+    },
+    required: ["calls"],
+  },
+} as const
+
+/**
  * The leading sentence prefixed to the advertised description of a host tool in `"vibe"` mode,
  * so the model reads it before the host's own words: a capability Vibe also has natively, where
  * the host's version is the one to pick — OpenCode's `todowrite`, `question` and `skill` render in
@@ -523,6 +556,7 @@ const BUILTIN_EQUIVALENTS: ReadonlyArray<readonly [string, readonly string[]]> =
 interface NotedTool {
   readonly name: string
   readonly description?: string
+  readonly inputSchema?: unknown
 }
 
 /**
@@ -537,6 +571,31 @@ function fetchLine(prefix: string, tools: readonly NotedTool[]): string {
   return (
     " No bridged tool replaces `web_fetch`: to read a URL, await " +
     `\`tools.${prefix}.execute({ code: "return await (await fetch('<url>')).text()" })\` in \`run_typescript\`.`
+  )
+}
+
+const decodeProperties = Schema.decodeUnknownOption(Schema.Struct({ properties: Schema.Record(Schema.String, Schema.Unknown) }))
+
+/** Whether a tool's input schema declares a property. */
+export function hasField(schema: NotedTool["inputSchema"], field: string): boolean {
+  return Option.exists(decodeProperties(schema), ({ properties }) => field in properties)
+}
+
+/** The `background: true` rule, only where the session's `shell` offers it. */
+function backgroundLine(prefix: string, tools: readonly NotedTool[]): string {
+  if (!hasField(tools.find((tool) => tool.name === "shell")?.inputSchema, "background")) return ""
+  return (
+    " For a slow command whose result your next step does not need, pass `background: true` to " +
+    `\`tools.${prefix}.shell\`.`
+  )
+}
+
+/** How to run independent calls together, when the session has the plugin's own `parallel`. */
+function parallelLine(prefix: string, tools: readonly NotedTool[]): string {
+  if (!tools.some((tool) => tool.description === PARALLEL_TOOL.description)) return ""
+  return (
+    " Separate calls run one after another, even inside `Promise.all`: run independent ones with " +
+    `\`tools.${prefix}.parallel({ calls: [{ tool: '<tool>', input: { ... } }] })\`.`
   )
 }
 
@@ -587,6 +646,8 @@ function opencodeHead(prefix: string, offered: readonly NotedTool[]): string {
     "A program has 60 s, and a call after that is not made: give a shell or subagent call that may " +
     "run long a program of its own. " +
     "Never sleep or poll; after starting background work, end the turn: the result arrives as a message." +
+    backgroundLine(prefix, offered) +
+    parallelLine(prefix, offered) +
     fetchLine(prefix, offered)
   )
 }
@@ -599,10 +660,12 @@ function opencodeHead(prefix: string, offered: readonly NotedTool[]): string {
 function bridgedTools(prefix: string, tools: readonly string[]): string {
   const replaces = new Map(BUILTIN_EQUIVALENTS.map(([bridged, builtins]) => [bridged, builtins] as const))
   return tools
-    .map((tool) => {
+    .flatMap((tool) => {
+      // The plugin's own is written out in full below, by `parallelLine`.
+      if (tool === PARALLEL_TOOL.name) return []
       const name = `\`tools.${prefix}.${tool}\``
       const builtins = replaces.get(tool)
-      return builtins === undefined ? name : `${name} for ${listed(builtins, "or")}`
+      return [builtins === undefined ? name : `${name} for ${listed(builtins, "or")}`]
     })
     .join(", ")
 }
