@@ -488,7 +488,7 @@ export const VIBE_IDENTITY =
  * The prefix is derived from the server name, so a renamed bridge cannot leave the note
  * naming tools that do not exist.
  */
-export function bridgeNote(mode: ToolMode, tools: readonly string[], skill?: string): string {
+export function bridgeNote(mode: ToolMode, tools: readonly NotedTool[], skill?: string): string {
   const prefix = BRIDGE_PREFIX
   const head =
     mode === "vibe"
@@ -518,6 +518,27 @@ const BUILTIN_EQUIVALENTS: ReadonlyArray<readonly [string, readonly string[]]> =
   ["subagent", ["task"]],
   ["question", ["ask_user_question"]],
 ]
+
+/** What the note reads of an advertised tool. */
+interface NotedTool {
+  readonly name: string
+  readonly description?: string
+}
+
+/**
+ * How to read a URL where the host has no `webfetch`: OpenCode 2.7.0 removed that tool for `fetch` inside
+ * `execute`. The words are `execute`'s own, which change to a refusal when a `webfetch` rule denies it, so
+ * the note never sends the model to a call the user's rules refuse.
+ */
+function fetchLine(prefix: string, tools: readonly NotedTool[]): string {
+  const execute = tools.find((tool) => tool.name === "execute")
+  if (tools.some((tool) => tool.name === "webfetch")) return ""
+  if (execute?.description?.includes("Use `fetch` for HTTP requests") !== true) return ""
+  return (
+    " No bridged tool replaces `web_fetch`: to read a URL, await " +
+    `\`tools.${prefix}.execute({ code: "return await (await fetch('<url>')).text()" })\` in \`run_typescript\`.`
+  )
+}
 
 /** A run of names as the note writes it: `` `a`, `b` ``, or `` `a` and `b` `` with a conjunction. */
 function listed(names: Iterable<string>, conjunction?: string): string {
@@ -552,7 +573,8 @@ const DENIED_VIBE_TOOLS: readonly string[] = ["read_file", "write_file", "edit",
  * still reaches the 45 s answer timed per bridged call (§4.6). The note sends a call that may run
  * long into a program of its own.
  */
-function opencodeHead(prefix: string, tools: readonly string[]): string {
+function opencodeHead(prefix: string, offered: readonly NotedTool[]): string {
+  const tools = offered.map((tool) => tool.name)
   const denied =
     `Your tool list is Vibe's own — ${listed(DENIED_VIBE_TOOLS)} — and every call to one of them is denied. ` +
     "Never call any of them."
@@ -564,7 +586,8 @@ function opencodeHead(prefix: string, tools: readonly string[]): string {
     `${bridgedTools(prefix, tools)}. ` +
     "A program has 60 s, and a call after that is not made: give a shell or subagent call that may " +
     "run long a program of its own. " +
-    "Never sleep or poll; after starting background work, end the turn: the result arrives as a message."
+    "Never sleep or poll; after starting background work, end the turn: the result arrives as a message." +
+    fetchLine(prefix, offered)
   )
 }
 

@@ -762,7 +762,10 @@ how to call the tools.
   `run_typescript` as `tools.mcp_opencode_host.<tool>`, with one literal example
   ([mistral-vibe#2037](https://github.com/mistralai/mistral-vibe/issues/2037));
 - says that a program has 60 s, so a long shell or subagent call needs its own program;
-- says that a background result arrives as a message.
+- says that a background result arrives as a message;
+- says how to read a URL through `fetch` in `execute`, when the host has no `webfetch` tool and `execute`'s description
+  offers `fetch`. OpenCode 2.7.0 removed the tool. A rule that denies `webfetch` changes that description, and the note
+  then says nothing.
 
 In the forwarded system block, OpenCode's wording about the `skill` tool is rewritten to the bridged call. The rewrite
 matches OpenCode 2.5.1's text, so a host that rewords it leaves a name the model cannot call.

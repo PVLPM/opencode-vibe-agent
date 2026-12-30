@@ -8,12 +8,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **On OpenCode 2.7.0 the model knows how to read a web page again.** That release replaced the `webfetch` tool with
+  `fetch` inside `execute`, and Vibe's own `web_fetch` is off in `"opencode"` mode. The session's opening note now gives
+  the call, unless your rules deny `webfetch`.
 - **The model now knows what to do when OpenCode's model lookup is hidden (#109).** A permission rule that denies
   `opencode_models` makes OpenCode answer `Unknown tool`. The `subagent` instructions now say so and tell the model to ask
   you for the exact model ID.
 
 ### Changed
 
+- **Built and tested against the OpenCode 2.7.0 packages.** OpenCode 2.4.2 is still the oldest supported version.
 - `docs/TROUBLESHOOTING.md` explains that error, and why a subagent can have more or fewer tools than you expect (#108).
 
 ## [0.5.5] — 2026-12-28

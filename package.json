@@ -65,9 +65,9 @@
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.12.0",
-    "@opencode/client": "2.6.0",
-    "@opencode/plugin": "2.6.0",
-    "@opencode/schema": "2.6.0",
+    "@opencode/client": "2.7.0",
+    "@opencode/plugin": "2.7.0",
+    "@opencode/schema": "2.7.0",
     "effect": "4.1.0"
   },
   "devDependencies": {

@@ -64,7 +64,7 @@ return r
 
 It returns each match's provider, id, name and variants. `Unknown tool` means the user's permissions hide it: ask the user for the exact id, and mention that allowing `opencode_models` brings the lookup back.
 
-The child runs in the background. The call returns a `sessionID` at once, and the result arrives as a `<background-result kind="subagent">` message after your turn ends, then again after each later round. Finish work that does not overlap, or say what you launched and end your turn.
+The child runs in the background. The call returns a `sessionID` at once, and the result arrives as a `<background-result kind="subagent">` message after your turn ends, once the child and its own background work have finished. A message with `state="running"` is an interim one from an older OpenCode: the final one follows. Finish work that does not overlap, or say what you launched and end your turn.
 
 One complete call:
 
