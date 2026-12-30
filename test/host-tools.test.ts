@@ -4849,7 +4849,12 @@ describe("the hybrid park", () => {
   test("a move after the plugin's own answer is not delivered as the result", async () => {
     const { h, synthetic, toolCallId } = await single({ command: "a" }, { bound: 300 })
     try {
-      await waitFor(() => h.entries("mcp-result")[0])
+      // Its result may yet come under OpenCode's shell id, so no id is promised.
+      await answeredWith(
+        h,
+        "`shell` is still running, or waiting for the user's approval. Do not call it again. Its result arrives " +
+          `later as a message. ${NEXT}`,
+      )()
       started(h, toolCallId, "sh_1")
       completed(h, "sh_1", "slept")
       expect(h.entries("mcp-result")).toHaveLength(1)

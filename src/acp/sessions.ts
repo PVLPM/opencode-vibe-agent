@@ -1234,9 +1234,11 @@ function unfinished(park: Park): string {
     const state = park.asking === true ? "is waiting for the user's approval and has not run yet" : "is still starting"
     return `\`${park.tool}\` ${state}. Do not call it again. Its result arrives later as a message. ${next}`
   }
+  // A `shell` command may move to the background, and then reports under OpenCode's own shell id.
+  const id = park.detachable === true ? "" : ` with id="${park.toolCallId}"`
   return (
     `\`${park.tool}\` is still running, or waiting for the user's approval. Do not call it again. Its result arrives ` +
-    `later as a message with id="${park.toolCallId}". ${next}`
+    `later as a message${id}. ${next}`
   )
 }
 
