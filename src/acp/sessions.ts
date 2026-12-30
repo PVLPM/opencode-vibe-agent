@@ -1074,6 +1074,8 @@ interface Park {
   converted?: boolean
   /** The background command this call started: OpenCode reports its end. */
   shellID?: string
+  /** Background commands that ended while this call had not yet said which one it started. */
+  ended?: Set<string>
   /** Whether the user declined that request, which is what makes a failure a decline. */
   declined?: boolean
 }
@@ -6211,8 +6213,14 @@ export class Sessions {
     entry.heard = [...(entry.heard ?? []), ...completions.map((item) => hash([userBlock(item.text)]))].slice(-HEARD_LIMIT)
   }
 
-  /** A background command ended: the call of a list that started it now has its result. */
+  /**
+   * A background command ended: the call of a list that started it now has its result. A call
+   * Vibe was answered without keeps only the id, so that its late start is not announced.
+   */
   private commandEnded(sessionID: string, shellID: string, completion: Completion): void {
+    for (const park of this.parks.values()) {
+      if (park.sessionID === sessionID && park.state === "background") (park.ended ??= new Set()).add(shellID)
+    }
     const batches = [...this.batches.values()].filter((batch) => batch.sessionID === sessionID)
     if (batches.length === 0) return
     const park = batches.flatMap((batch) => batch.parks).find((candidate) => candidate.shellID === shellID)
@@ -6243,9 +6251,11 @@ export class Sessions {
   private detached(park: Park, shellID: string): void {
     park.asking = false
     // Vibe was answered without it, so OpenCode's own message will report the result. The start is
-    // news to Vibe, and it keeps the step that follows from being an empty one (§4.6).
+    // news to Vibe, and it keeps the step that follows from being an empty one (§4.6). Once the
+    // command has ended, that message is already there and does both.
     if (park.state !== "injected") {
       this.conclude(park)
+      if (park.ended?.has(shellID) === true) return this.maybeClose(park.sessionID)
       const text =
         `Update: \`${park.tool}\` has started and now runs in the background (shell ${shellID}). This is not its result. ` +
         `Its result arrives later as a message with id="${shellID}".`

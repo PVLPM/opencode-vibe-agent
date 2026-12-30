@@ -902,7 +902,8 @@ the step.
   start: after a late approval the 45 s answer below comes first, and the later move is not passed on as a result.
 - When a command starts after Vibe was already told to wait for it, in a list or alone, the plugin posts a message that
   it now runs and under which `shellID`. OpenCode 2.7.0 prompts the model again after a step with no text and no tool
-  call, and the request that follows such a start would otherwise hold nothing for Vibe.
+  call, and the request that follows such a start would otherwise hold nothing for Vibe. When the command's end was
+  reported before its start, nothing is posted: OpenCode's own message fills that request.
 - A call with no result after 45 s (`BACKGROUND_AFTER_MS`, one clock per call) is answered as still running in
   OpenCode, and the model is told to end its turn. The result arrives later as a wake (§3.9). The number leaves a 15 s margin before Vibe's own
   limit, measured at 60.08 s from the start of the call. Parking the call takes up to 1.9 s of that.

@@ -37,7 +37,7 @@ OpenCode as usual and follow your OpenCode permission rules.
    opencode plugin add opencode-vibe-agent
    ```
 
-   Or add it to `~/.config/opencode/opencode.json` yourself. Append a version, as in `opencode-vibe-agent@0.6.0`, to pin a
+   Or add it to `~/.config/opencode/opencode.json` yourself. Append a version, as in `opencode-vibe-agent@0.6.1`, to pin a
    release.
 
    ```json

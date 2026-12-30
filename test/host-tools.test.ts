@@ -4871,6 +4871,33 @@ describe("a slow bridged call", () => {
     }
   })
 
+  test("a command that ended before its start was reported is not announced as running", async () => {
+    const { h, synthetic, toolCallId } = await single({ command: "a" }, { bound: 300 })
+    try {
+      await listResult(h)
+      completed(h, "sh_1", "slept")
+      started(h, toolCallId, "sh_1")
+      expect(synthetic.calls).toEqual([])
+      // OpenCode's own message still brings the result, once.
+      expect(pending(h, "sh_1")).toEqual(["msg_sh_1"])
+      expect(h.entries("mcp-result")).toHaveLength(1)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("another command's end does not hide that this one has started", async () => {
+    const { h, synthetic, toolCallId } = await single({ command: "a" }, { bound: 300 })
+    try {
+      await listResult(h)
+      completed(h, "sh_other", "done")
+      started(h, toolCallId, "sh_1")
+      expect(synthetic.calls.map((call) => call.text)).toEqual([nowRunning("sh_1")])
+    } finally {
+      await h.dispose()
+    }
+  })
+
   test("a user stop before the move fails a single shell call closed", async () => {
     const { h, toolCallId } = await single({ command: "a" })
     try {
