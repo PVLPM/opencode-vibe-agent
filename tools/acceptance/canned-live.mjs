@@ -10,7 +10,10 @@
 // shell calls together; it reports whether they overlapped, which Vibe's stdio MCP client decides, and does not assert it.
 // The `parallel-*` scenarios send several commands through the plugin's `parallel` tool and report when each result
 // reached the model; `parallel-bound`, `-mixed`, `-approval` and `-stop` cover Vibe's 60 s bound, failed
-// calls, a late approval and a user stop.
+// calls, a late approval and a user stop. `examples` runs every program the opening note and SKILL.md show,
+// taken from those texts, stops a background command through the skill's two programs, and stops its own server
+// by PID. `mistakes` records what a model reads back after a wrong call. `subagent` runs a child on the canned
+// model and checks when its report reaches the parent.
 //
 //   node tools/acceptance/canned-live.mjs --vibe-acp <vibe-acp> --opencode <opencode> \
 //     [--plugin-root <worktree>] [--only undo,parallel] [--out <dir>] [--port 4810] [--keep]
@@ -72,7 +75,10 @@ const requests = []
 /** The prompts whose answers wait until they are released, for a turn that has to be caught in flight. */
 const held = new Map()
 
-/** A prompt text to the `run_typescript` program its first model request is answered with. */
+/**
+ * A prompt text to the `run_typescript` program its first model request is answered with, or to
+ * `{ name, arguments }` for a call of another tool.
+ */
 const programs = new Map()
 
 /** The tool call one request is answered with: a scripted program, once, before any tool result. */
@@ -84,11 +90,11 @@ function scripted(body) {
   const tool = body.tools?.find((entry) => entry.function.name.endsWith("run_typescript"))?.function
   if (code === undefined || tool === undefined) return undefined
   const field = tool.parameters.required?.[0] ?? "code"
-  return {
-    id: "cannedcal",
-    type: "function",
-    function: { name: tool.name, arguments: JSON.stringify({ [field]: code }) },
-  }
+  const call =
+    typeof code === "string"
+      ? { name: tool.name, arguments: JSON.stringify({ [field]: code }) }
+      : { name: code.name, arguments: JSON.stringify(code.arguments) }
+  return { id: "cannedcal", type: "function", function: call }
 }
 
 const modelServer = http.createServer((request, response) => {
@@ -441,6 +447,48 @@ function watched(prompt) {
   }
 }
 
+/** The programs a text shows, as the fences hold them. */
+const fences = (text) => [...text.matchAll(/```ts\n([\s\S]*?)\n```/g)].map((match) => match[1])
+const textOf = (message) =>
+  typeof message.content === "string" ? message.content : (message.content ?? []).map((part) => part.text ?? "").join("")
+
+/** Has the model send one call in a session of its own; what Vibe answered it with, and that session. */
+async function answered(a, prompt, call) {
+  programs.set(prompt, call)
+  const session = await create(a, prompt)
+  const earlier = requests.length
+  await turn(a, session, prompt)
+  // A wake of an earlier session can ask the model in between: only this conversation counts.
+  const ours = requests
+    .slice(earlier)
+    .filter((entry) => entry.body.messages.some((message) => message.role === "user" && textOf(message).includes(prompt)))
+  const reply = ours.flatMap((entry) => entry.body.messages).find((message) => message.role === "tool")
+  const note = textOf(ours[0].body.messages.findLast((message) => message.role === "user"))
+  return { session, text: reply === undefined ? "" : textOf(reply), note }
+}
+
+/** A server that records its PID and stays up. */
+function server(name) {
+  const pidFile = path.join(run, `${name}.pid`)
+  fs.writeFileSync(
+    path.join(work, name),
+    `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))
+require("node:http").createServer().listen(0)
+`,
+  )
+  const pid = () => (fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, "utf8")) : undefined)
+  const alive = () => {
+    try {
+      return process.kill(pid(), 0)
+    } catch {
+      return false
+    }
+  }
+  return { pid, alive, stop: () => alive() && process.kill(pid()) }
+}
+
+const failed = /Error|error:|"status": ?"error"|is not a tool|nothing ran|Unknown tool/
+
 /** `a` and `b` are two OpenCode processes on one database and one Vibe home. */
 const SCENARIOS = {
   async undo(a) {
@@ -684,6 +732,116 @@ return await tools.mcp_opencode_host.shell({ command: ${JSON.stringify(sleeper("
     model.report("the command's result, after a new prompt", "slept-survivor")
     console.log(`NOTE S-1 copies in the last context: before ${model.copies("slept-before")}, survivor ${model.copies("slept-survivor")}`)
     console.log(`NOTE S-1 last context: ${model.last().slice(-1500)}`)
+  },
+  async examples(a) {
+    const show = (label, text) => console.log(`NOTE ${label}: ${JSON.stringify(text).slice(0, 500)}`)
+    const runs = async (label, code) => {
+      const answer = await answered(a, label, code)
+      show(label, answer.text)
+      check(`${label} returned a result`, answer.text !== "" && answer.text !== "null" && !failed.test(answer.text), answer.text)
+      return answer
+    }
+    const first = await runs("E-0", "async function main() {\n  return 'ready'\n}")
+    console.log(`NOTE the note Vibe's model read:\n${first.note}`)
+    const shown = fences(first.note)
+    check("the note shows two programs", shown.length === 2, first.note)
+    for (const [index, code] of shown.entries()) await runs(`E-note-${index + 1}`, code)
+
+    const skill = fences(fs.readFileSync(path.join(plugin, "skills/vibe-agent-host-tools/SKILL.md"), "utf8").replaceAll("\r\n", "\n"))
+    check("SKILL.md shows eight programs", skill.length === 8, skill.length)
+    const [glob, both, background, persistent, list, cancel, delegate, lookup] = skill
+    const kept = server("server.js")
+    await runs("E-skill-1", glob)
+    await runs("E-skill-2", both)
+    await runs("E-skill-3", background)
+    await runs("E-skill-4", persistent)
+    await until(() => kept.pid(), "the server's PID")
+    await sleep(3_000)
+    check("the persistent server is running", kept.alive(), kept.pid())
+    kept.stop()
+    await runs("E-skill-7", delegate)
+    await runs("E-skill-8", lookup)
+
+    // Stopping a background command, in the session that started it.
+    const mark = path.join(run, "cancel-mark.txt")
+    fs.writeFileSync(
+      path.join(work, "slow.cjs"),
+      `setTimeout(() => { require("node:fs").writeFileSync(${JSON.stringify(mark)}, "ran") }, 30000)`,
+    )
+    programs.set("E-start", 'async function main() {\n  return await tools.mcp_opencode_host.shell({ command: "node slow.cjs", background: true })\n}')
+    const session = await create(a, "cancel-example")
+    const model = watched("E-start")
+    await turn(a, session, "E-start")
+    const inSession = async (prompt, code) => {
+      programs.set(prompt, code)
+      const earlier = requests.length
+      await turn(a, session, prompt)
+      const replies = requests.slice(earlier).flatMap((entry) => entry.body.messages).filter((message) => message.role === "tool")
+      return textOf(replies.at(-1) ?? {})
+    }
+    const listed = await inSession("E-list", list)
+    show("E-skill-5", listed)
+    const job = listed.match(/\\?"id\\?":\s*\\?"([^"\\]+)/)?.[1]
+    check("the list names the running command", job !== undefined, listed)
+    const cancelled = await inSession("E-cancel", cancel.replace("JOB_ID", job))
+    show("E-skill-6", cancelled)
+    check("the cancel answered 204", cancelled.includes("204"), cancelled)
+    await sleep(35_000)
+    check("the cancelled command did not finish", !fs.existsSync(mark), "it wrote its mark")
+    await turn(a, session, "E-after")
+    console.log(`NOTE after the cancel Vibe's model read: ${model.last().match(/<background-result kind=[^]{0,500}/)?.[0]}`)
+  },
+  async mistakes(a) {
+    const host = "tools.mcp_opencode_host"
+    const program = (body) => `async function main() {\n  ${body}\n}`
+    const cases = {
+      "W-top": { name: "mcp_opencode_host.shell", arguments: { command: "echo top" } },
+      "W-bare": `return await ${host}.shell({ command: "echo bare" })`,
+      "W-prefixed": program(`return await ${host}.parallel({ calls: [{ tool: "mcp_opencode_host.shell", input: { command: "echo prefixed" } }] })`),
+      "W-array": program(`return await ${host}.parallel([{ tool: "shell", input: { command: "echo array" } }])`),
+      "W-noinput": program(`return await ${host}.parallel({ calls: [{ tool: "shell" }] })`),
+      "W-flat": program(`return await ${host}.parallel({ calls: [{ tool: "shell", command: "echo flat" }] })`),
+      "W-nested": program(`return await ${host}.parallel({ calls: [{ tool: "parallel", input: { calls: [] } }] })`),
+      "W-noreturn": program(`await ${host}.shell({ command: "echo noreturn" })`),
+      "W-unknown": program(`return await ${host}.webfetch({ url: "x" })`),
+    }
+    for (const [label, call] of Object.entries(cases)) {
+      const answer = await answered(a, label, call)
+      console.log(`NOTE ${label}: ${JSON.stringify(answer.text).slice(0, 600)}`)
+      check(`${label} got a reply`, answer.text !== "", "no tool message")
+    }
+  },
+  async subagent(a) {
+    const host = "tools.mcp_opencode_host"
+    const delegate = (prompt) =>
+      `async function main() {\n  return await ${host}.subagent({ agent: "general", description: "child probe", prompt: "${prompt}" })\n}`
+    const calls = [shellCall(sleeper("five", 5_000)), shellCall(sleeper("fifteen", 15_000))]
+    programs.set("KID-W", `async function main() {\n  return await ${host}.parallel({ calls: ${JSON.stringify(calls)} })\n}`)
+    const held = server("held.js")
+    programs.set("KID-S", `async function main() {\n  return await ${host}.shell({ command: "node held.js", persistent: true })\n}`)
+    for (const [parent, child] of [["PAR-W", "KID-W"], ["PAR-S", "KID-S"]]) {
+      programs.set(parent, delegate(child))
+      const session = await create(a, parent)
+      const model = watched(parent)
+      const earlier = requests.length
+      await turn(a, session, parent)
+      const report = () => model.first('kind=\\"subagent\\"')
+      await until(report, `the report of ${child}`, 150_000)
+      const after = ((report().at - model.asked) / 1000).toFixed(1)
+      console.log(`NOTE ${child}: the report reached the parent ${after} s after the parent's prompt`)
+      if (child === "KID-W") {
+        const kid = (needle) => requests.slice(earlier).find((entry) => JSON.stringify(entry.body.messages.filter((m) => m.role !== "system" && m.role !== "assistant")).includes(needle) && JSON.stringify(entry.body.messages).includes("KID-W"))
+        const results = ["slept-five", "slept-fifteen"].map((needle) => kid(needle)?.at)
+        console.log(`NOTE KID-W results reached the child at ${results.map((at) => at && ((at - model.asked) / 1000).toFixed(1))} s`)
+        check("the report came after both results", results.every((at) => at !== undefined && at <= report().at), results)
+      } else {
+        check("the report did not wait for the persistent server", held.alive(), held.pid())
+        held.stop()
+        await sleep(2_000)
+        check("the server was stopped by its PID", !held.alive(), held.pid())
+      }
+      await sleep(5_000)
+    }
   },
   async "two-compact"(a, b) {
     const session = await create(a, "two-compact")
