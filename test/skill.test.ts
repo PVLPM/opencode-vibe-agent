@@ -141,6 +141,9 @@ describe("the shipped SKILL.md", () => {
     // models tool although every id it needed was in the prompt.
     expect(refusal).toBeGreaterThan(-1)
     expect(body.indexOf("tools.opencode.models")).toBeGreaterThan(refusal)
+    // OpenCode reports a tool the permissions hide as unknown, so the lookup says what that means (#109).
+    expect(body.indexOf("`Unknown tool`")).toBeGreaterThan(body.indexOf("tools.opencode.models"))
+    expect(body).toContain("`opencode_models`")
     expect(body).toContain("exactly")
     expect(body).not.toContain("To check an id, run the lookup")
   })

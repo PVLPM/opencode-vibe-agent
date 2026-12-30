@@ -27,6 +27,13 @@ OpenCode and run `uv tool install --force mistral-vibe`.
 **Vibe does not start on Windows and the log mentions containment.** The host has no `bun:ffi`. Read
 [Windows process handling](CONFIGURATION.md#windows-process-handling) before you change the setting.
 
+**A subagent has more or fewer tools than you expect.** In `"opencode"` mode Vibe gets the tools OpenCode allows for that
+agent, unless you set `hostTools`. The log's `tools.bridged` line lists them for each session. A global rule also applies to
+subagents: `"edit": "allow"` gives the read-only `explore` agent `write` and `edit`.
+
+**`Unknown tool 'opencode.models'`.** A permission rule hides OpenCode's model lookup. Allow `opencode_models`, or give the
+model the exact model ID.
+
 **A `/vibe-*` command is answered as chat.** Send another message first, then the command alone.
 
 **On Windows in `"vibe"` mode, OpenCode asks about a path like `C:/c/Users/...`.** The model used a Git Bash path. Deny it,

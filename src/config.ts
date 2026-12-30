@@ -343,7 +343,8 @@ const TOOL_STEERS: Readonly<Record<string, string>> = {
  * an id is unclear ... look it up" sent a parent hunting for a `models` tool although every id it
  * needed was in the prompt. `models` is a CodeMode tool (`tool/plugin/opencode.ts:234`), reachable
  * only as `tools.opencode.models` inside `execute`; an unknown id fails with
- * `Model "<provider>/<id>" is not available.` (`tool/plugin/subagent.ts:88`).
+ * `Model "<provider>/<id>" is not available.` (`tool/plugin/subagent.ts:88`). A permission rule that
+ * denies `opencode_models` removes it, and OpenCode then answers `Unknown tool`, so the steer says so.
  *
  * Two clauses follow the mode, and only those: `"vibe"` mode leaves Vibe's own wait tool available,
  * so the ban has to name it, and `"opencode"` mode reaches a bridged tool only from inside a
@@ -363,7 +364,8 @@ function subagentSteer(mode: ToolMode): string {
     "Put a model the user names in `model` exactly as written (`provider/model` or `provider/model#variant`) and " +
     "call at once; leave `model` out when the user names none. A wrong id fails with " +
     '`Model "<provider>/<id>" is not available.` and starts nothing; only then ' +
-    `${lookup}. \`agent\` takes a subagent, such as ` +
+    `${lookup}; if that says \`Unknown tool\`, the user's permissions hide it, so ask the user for the exact id. ` +
+    "`agent` takes a subagent, such as " +
     "OpenCode's built-in `general` or `explore`; a primary agent fails."
   )
 }
