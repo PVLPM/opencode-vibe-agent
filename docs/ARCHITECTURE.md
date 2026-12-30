@@ -856,8 +856,8 @@ Further rules:
   Otherwise the whole request is refused with the entry at fault and nothing runs. There is no maximum.
 - Each call is an ordinary park with its own id, card, permission rules and 45 s clock, and all are emitted together.
 - A `shell` call whose schema has `background` is handed over with `background: true` and no `timeout`, which would
-  otherwise stop the command. An input that already sets `background: true` is left as written, and its start is its
-  result.
+  otherwise stop the command. An input that already sets `background: true`, or `persistent: true` where the schema has
+  it, is left as written, and its start is its result.
 - The start of a command handed over this way is not a result. The result is the inbox item OpenCode admits when the
   command ends, matched by the `shellID` the start reported. It is read at `session.inbox.enqueued`, so the step stays
   open for it, and one seen before its start is held until the start arrives.

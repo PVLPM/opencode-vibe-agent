@@ -4594,13 +4594,14 @@ describe("the hybrid park", () => {
   })
   const FIELDS = ["command", "timeout", "background"]
   const READ = { type: "function" as const, name: "read", description: "reads", inputSchema: { type: "object" as const } }
-  const sh = (command: string, extra: { timeout?: number; background?: boolean } = {}) => ({ tool: "shell", input: { command, ...extra } })
+  const sh = (command: string, extra: { timeout?: number; background?: boolean; persistent?: boolean } = {}) => ({ tool: "shell", input: { command, ...extra } })
 
   interface ShellInput {
     readonly command?: string
     readonly filePath?: string
     readonly timeout?: number
     readonly background?: boolean
+    readonly persistent?: boolean
   }
 
   interface ShellRig {
@@ -4971,6 +4972,38 @@ describe("the hybrid park", () => {
         listed(
           ["shell", "completed", "Command is running in the background (shell ID: sh_A)."],
           ["shell", "running", stillInBackground("sh_B")],
+        ),
+      )
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a persistent command keeps its input and is answered by its start", async () => {
+    const fields = [...FIELDS, "persistent"]
+    const { h, id, inputs } = await shells({ fields }, sh("server", { persistent: true, timeout: 5 }))
+    try {
+      expect(inputs).toEqual([{ command: "server", persistent: true, timeout: 5 }])
+      started(h, id.server!, "sh_server")
+      expect((await listResult(h)).content).toEqual(
+        listed(["shell", "completed", "Command is running in the background (shell ID: sh_server)."]),
+      )
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a persistent command beside a quick one is listed as started, with the other's result", async () => {
+    const fields = [...FIELDS, "persistent"]
+    const { h, id } = await shells({ fields }, sh("server", { persistent: true }), sh("quick"))
+    try {
+      started(h, id.quick!, "sh_quick")
+      started(h, id.server!, "sh_server")
+      completed(h, "sh_quick", "out-quick")
+      expect((await listResult(h)).content).toEqual(
+        listed(
+          ["shell", "completed", "Command is running in the background (shell ID: sh_server)."],
+          ["shell", "completed", envelope("sh_quick", "out-quick")],
         ),
       )
     } finally {

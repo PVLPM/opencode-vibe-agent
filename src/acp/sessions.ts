@@ -6044,9 +6044,15 @@ export class Sessions {
     this.batches.set(key, batch)
     const shell = advertised.find((tool) => tool.name === "shell")
     const detaches = hasField(shell?.inputSchema, "background")
+    const persists = hasField(shell?.inputSchema, "persistent")
     for (const [index, listed] of calls.entries()) {
       const detachable = detaches && listed.tool === "shell"
-      const converted = detachable && isRecord(listed.input) && listed.input.background !== true
+      // A command the model sent to the background itself, `persistent` implying it, stays as written.
+      const converted =
+        detachable &&
+        isRecord(listed.input) &&
+        listed.input.background !== true &&
+        !(persists && listed.input.persistent === true)
       const reply: BridgeTransport["reply"] = (_, result) => {
         const running = park.asking === true ? "waiting for approval" : "running"
         const status = park.state === "background" ? running : result.ok ? "completed" : "error"
