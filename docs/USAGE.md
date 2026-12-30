@@ -2,16 +2,11 @@
 
 How the plugin behaves in a session. Settings are in [Configuration](CONFIGURATION.md).
 
-## Tool modes
+## Tools
 
-`toolMode` applies to the whole OpenCode instance and is read at startup. If the selected mode cannot run, the
-plugin refuses the turn and says why. It does not switch modes for you.
-
-### `"opencode"` mode
-
-This is the default. The model works with the tools OpenCode offers the session: `read`, `edit`, `shell`, `subagent`,
-`question`, your OpenCode skills and MCP servers, and so on. OpenCode runs each call, applies your permission rules and asks
-you when a rule says `ask`.
+The model works with the tools OpenCode offers the session: `read`, `edit`, `shell`, `subagent`, `question`, your
+OpenCode skills and MCP servers, and so on. OpenCode runs each call, applies your permission rules and asks you when a
+rule says `ask`. If these tools cannot be connected to Vibe, the plugin refuses the turn and says why.
 
 Vibe calls these tools from a small program, so you will see Vibe's `run_typescript` and `search_tool_functions` in the
 transcript next to the OpenCode calls.
@@ -19,86 +14,55 @@ transcript next to the OpenCode calls.
 Vibe's own file, shell, web, skill and delegation tools are turned off, along with its connectors. The model can still see
 a few of them in its list and sometimes tries one. Vibe denies the call, the transcript shows a failed step, and the turn
 continues. If Vibe runs one of its own tools anyway, for example because a newer Vibe added it or an organisation policy
-enabled it, the plugin ends the turn with an error. It cannot undo what that call did.
+enabled it, the plugin ends the turn with an error. It cannot undo what that call did, so use another provider for an
+agent that must never write.
 
-MCP servers in `~/.vibe/config.toml` still start in this mode, but the model cannot use their tools. Configure servers in
-OpenCode instead.
-
-### `"vibe"` mode
-
-The model uses Vibe's own tools, skills and MCP servers, plus the OpenCode tools Vibe has no equivalent for, such as `glob`,
-`todowrite`, `question`, `skill` and `subagent`.
-
-An `ask` rule does not work for those OpenCode tools in this mode: the plugin rejects the call and names the rule to
-change. Set the rule to `allow`:
-
-```json
-{ "permissions": [{ "action": "subagent", "resource": "general", "effect": "allow" }] }
-```
+MCP servers in `~/.vibe/config.toml` still start, but the model cannot use their tools. Configure servers in OpenCode
+instead.
 
 ### Long-running calls
 
 Vibe limits each call to an OpenCode tool to 60 seconds.
 
-In `"opencode"` mode, a call still running after 45 seconds, or still waiting for your approval, continues in OpenCode while
-Vibe ends its turn. The result arrives as a new message and the model carries on from there. Only one such call can run at a
-time. Reloading the plugin or closing the session loses the result, with a warning.
+A shell command that is still running after 40 seconds moves to OpenCode's background: the step ends, the model carries
+on, and the command's result arrives as a new message. The model's `timeout` on such a call is lowered to 40 seconds,
+which moves the command and does not stop it. A command the model started with `background: true` or `persistent: true`
+is left as written.
 
-In `"vibe"` mode, an OpenCode tool that takes longer than 60 seconds fails.
+A call still running after 45 seconds, or still waiting for your approval, continues in OpenCode while
+Vibe ends its turn. The result arrives as a new message and the model carries on from there. A call that Vibe itself
+gives up on, after its 60 seconds, is handled the same way. Reloading the plugin or closing the session loses the result,
+with a warning.
 
-Subagents and background shell commands report back in the same way in both modes: the result arrives as a new message after
-the current turn.
+Vibe sends the calls of one program one after another. To run several at once, the model uses the plugin's `parallel`
+tool. Each call in it has its own card and permission prompt.
 
-## Permissions in vibe mode
+A shell command in a `parallel` list runs in OpenCode's background, where your `shell` tool offers that. The model gets
+the reply as soon as one call has a result, with the other commands listed as still running, and each of those arrives
+later as its own message. Its `timeout` is removed, because it would stop a background command. Other tools in the list,
+such as `read`, are waited for, up to 45 seconds. Stopping the session does not stop a background command; stop it from
+OpenCode.
 
-In `"opencode"` mode, OpenCode runs the tools and your rules apply as they do with any provider.
+The reply reaches the model when its program ends. If the program fails, is stopped or runs out of its 60 seconds after
+the reply, the model does not get the results that reply held. They stay in the session in OpenCode.
 
-In `"vibe"` mode, when Vibe asks for permission, the plugin passes the request to OpenCode, which allows it, denies it or asks you:
+OpenCode delivers new messages between steps. While a call answered as still running is unfinished, the results of the
+other calls of that step wait for it.
 
-| Vibe tool | OpenCode permission |
-| --- | --- |
-| `write_file`, `edit` | `edit` |
-| `bash`, `git_bash`, `powershell`, `process.start` | `shell` |
-| `read_file` | `read` |
-| `grep` | `grep` |
-| `web_fetch` | `webfetch` |
-| `web_search` | `websearch` |
-| anything outside the project directory | `external_directory`, checked first |
-| any other tool | `vibe`, with the tool name as the resource |
+Subagents and background shell commands report back in the same way: the result arrives as a new message after the
+current turn.
 
-OpenCode cannot see an operation Vibe does not ask about. That includes:
+## Permissions
 
-- reads and searches inside the working directory
-- shell commands on Vibe's own allowlist, even with `mode: "ask"`
-- Vibe's to-do list, scratchpad reads, and process output, list and stop
-- anything your Vibe skills, hooks or MCP servers allow
-- everything the selected [approval mode](CONFIGURATION.md#approval-mode) approves
+OpenCode runs the tools, and your rules apply as they do with any provider.
 
-OpenCode rules therefore cannot make a Vibe agent strictly read-only in this mode. In `"opencode"` mode your rules
-cover every OpenCode tool, but the plugin cannot stop [a Vibe tool that runs anyway](#opencode-mode). Use another provider for
-an agent that must never write.
-
-"Always allow" saves a rule for that exact path or command in your OpenCode project. It never changes Vibe's configuration.
-
-A Vibe tool with no OpenCode equivalent asks on every call. To allow them all:
-
-```json
-{ "permissions": [{ "action": "vibe", "resource": "*", "effect": "allow" }] }
-```
-
-This does not affect edits, shell commands or the other permissions in the table.
+Vibe's own tools are switched off. If a layer above the plugin puts one back and Vibe asks to run it, the plugin refuses
+and the turn ends with an error. The tools Vibe keeps for finding and calling OpenCode's tools are the exception: when
+Vibe asks about one, OpenCode decides under the `vibe` permission, with the tool name as the resource.
 
 ## Skills, MCP servers and instructions
 
-In `"opencode"` mode, set up skills and MCP servers in OpenCode.
-
-In `"vibe"` mode, Vibe also loads its own from `~/.vibe/skills` and `~/.vibe/config.toml`. A skill or server configured in
-both places is loaded twice. To share OpenCode's skills without copying them, point Vibe at the folder:
-
-```toml
-# ~/.vibe/config.toml
-skill_paths = ["<absolute path to .config/opencode/skills>"]
-```
+Set up skills and MCP servers in OpenCode. Vibe's own skills are turned off.
 
 Vibe reads the project's `AGENTS.md` and the one in `~/.vibe` itself, so the plugin leaves those two out of the instructions
 it forwards from OpenCode. Other instruction files are forwarded.

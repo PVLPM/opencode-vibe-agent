@@ -34,7 +34,7 @@ const SKILLS_OPEN = "<available_skills>"
 
 /**
  * OpenCode's skill catalogue with its own `skill` tool pointed at the bridged loader
- * (ARCHITECTURE §4.6): in `"opencode"` mode the child has no `skill` tool of its own, and a
+ * (ARCHITECTURE §4.6): the child has no `skill` tool of its own, and a
  * catalogue that names one the session cannot call is a skill the model never loads.
  *
  * The loader is the bridge-qualified name as a program writes it, with the `id` the catalogue's
@@ -192,30 +192,22 @@ export function noteBlock(note: string, skillTool: string | undefined): string {
  * changed receives the new block (§3.2), and one Vibe compacted receives the block its first
  * prompt carried once more (§3.3). Every system message the request carries becomes one block,
  * so one sentence can announce it and the note opens it once. `skillTool` names the loader the
- * way a seed's block does, so a re-sent catalogue cannot point at a tool this mode denies.
- * `noteWithoutSystem` lets a request carrying no system message still render its note-only
- * block, which is how `"opencode"` mode tracks the block its bare seed opened with. A request
- * whose system messages all forward nothing renders that same note-only block when a note is
- * given, as the seed does. Absent when the request carries no system message and does not owe
- * that block, or when system messages forwarded nothing and there is no note to render.
+ * way a seed's block does, so a re-sent catalogue cannot point at a tool the child is denied.
+ * A request that carries no system message, or whose system messages all forward nothing, renders
+ * the note-only block when a note is given, as the seed does, so the block a bare seed opened
+ * with is tracked. Absent when there is neither a note nor anything forwarded.
  */
 export function systemBlock(
   prompt: LanguageModelV3Prompt,
   sources?: InstructionSources,
   note?: string,
   skillTool?: string,
-  noteWithoutSystem?: boolean,
 ): string | undefined {
   const forwarded: string[] = []
-  let systems = 0
   for (const message of prompt) {
     if (message.role !== "system") continue
-    systems += 1
     const body = systemBody(message.content, sources, undefined, undefined)
     if (body !== undefined && !blank(body)) forwarded.push(body)
-  }
-  if (systems === 0) {
-    return noteWithoutSystem === true && note !== undefined ? noteBlock(note, skillTool) : undefined
   }
   if (forwarded.length === 0) return note === undefined ? undefined : noteBlock(note, skillTool)
   const text = forwarded.join("\n")
@@ -381,13 +373,12 @@ interface SeedBlock {
  * nothing but files Vibe already has, or nothing at all, still says where the model runs.
  * It never reaches a user block, so the lineage keys are the same with or without it.
  *
- * `skillTool` is the bridged skill loader `"opencode"` mode names in that block's own skill
- * catalogue, and absent wherever Vibe's `skill` tool is the loader, so its wording is
- * forwarded as the host wrote it.
+ * `skillTool` is the bridged skill loader named in that block's own skill catalogue, and absent
+ * when the request carried no `skill` tool, so the catalogue is forwarded as the host wrote it.
  *
- * `noteWithoutSystem` lets a mode that owes the note open a request carrying no system message
- * with it as the seed's leading block (§3.2). The seed and `systemBlock` render that block
- * identically, so the session records it and a later turn compares against the same hash.
+ * A request carrying no system message opens with the note as the seed's leading block (§3.2).
+ * The seed and `systemBlock` render that block identically, so the session records it and a
+ * later turn compares against the same hash.
  *
  * The seed is built the first time it is read, and the users, images and keys are built
  * once. A turn that only extends the delivered messages reads those three and never
@@ -399,16 +390,15 @@ export function transcript(
   sources?: InstructionSources,
   note?: string,
   skillTool?: string,
-  noteWithoutSystem?: boolean,
 ): Rendered {
   const blocks: SeedBlock[] = []
   const users: string[] = []
   const userImages: Array<ReadonlyArray<ImageBlock>> = []
   const userDropped: Array<ReadonlyArray<ImageDrop>> = []
   const keys: string[] = []
-  // A seed whose request carries no system message still needs the note when its mode owes
-  // it; the block leads the seed when it is the only one.
-  if (noteWithoutSystem === true && note !== undefined && !prompt.some((message) => message.role === "system")) {
+  // A seed whose request carries no system message still needs the note; the block leads the
+  // seed when it is the only one.
+  if (note !== undefined && !prompt.some((message) => message.role === "system")) {
     blocks.push({ text: noteBlock(note, skillTool) })
   }
   for (const message of prompt) {
@@ -508,6 +498,26 @@ export function requestKey(
  */
 export function isCheckpoint(rendered: string): boolean {
   return blockLines(rendered)?.[0]?.startsWith(CHECKPOINT_OPEN) === true
+}
+
+/** OpenCode's note on the background list (`compaction-background.ts`, v2.7.0). */
+const BACKGROUND_NOTE =
+  "<background-work> lists this session's background jobs that were running when this checkpoint was written; " +
+  "each sends a <background-result> when it finishes."
+
+/**
+ * The list of jobs still running that OpenCode puts in a checkpoint, as Vibe is told it (§3.4).
+ * Read by position only: OpenCode writes it last, before the closing tag, and names it on the
+ * line above the summary. The summary and recent text are each followed by their own closing
+ * tag, so a list quoted inside them is never read.
+ */
+export function backgroundWork(rendered: string): string | undefined {
+  if (!isCheckpoint(rendered)) return undefined
+  const lines = blockLines(rendered)!
+  if (lines[1]?.includes(BACKGROUND_NOTE) !== true) return undefined
+  if (lines.at(-2) !== "</background-work>" || lines.at(-1) !== "</conversation-checkpoint>") return undefined
+  const list = lines.slice(lines.lastIndexOf("<background-work>"), -1).join("\n")
+  return `${BACKGROUND_NOTE} A job whose <background-result> follows below has already finished.\n\n${list}`
 }
 
 /**

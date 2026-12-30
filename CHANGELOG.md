@@ -6,6 +6,76 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-30
+
+### Removed
+
+- **Breaking: `toolMode: "vibe"` is gone (#114).** The model always works with OpenCode's tools, under OpenCode's
+  permission rules. A configuration that still says `"vibe"` loads and raises one warning. What to do:
+  - delete the `toolMode` setting from `vibe-agent.json` and from the plugin options;
+  - set up the skills and MCP servers you used in Vibe in OpenCode;
+  - check your OpenCode permission rules, which now decide every file, shell and web call;
+  - if you set `hostTools`, note that the list is the model's whole tool set, so add every tool it needs or delete it.
+- **Asking about one of Vibe's own tools.** A request from a Vibe sub-agent, which it does not announce, used to be
+  put to OpenCode's rules. It is now refused like an announced one (#114).
+
+### Added
+
+- **The model can run several OpenCode tools at the same time (#107).** The plugin offers a
+  `parallel` tool that takes a list of calls. OpenCode runs them together, each with its own card and permission rules,
+  and the list is answered in the order given. A command that sets `persistent: true` (OpenCode 2.7.0) is left as written
+  and not waited for. Where the host's `shell` takes `background`, a shell command in the
+  list runs in OpenCode's background: the reply comes with the first result, and each command still running reports
+  in a message of its own. A user stop does not stop those commands. If the model's program fails, is stopped or runs
+  out of time after the list was answered, the model does not get the results that reply held; they stay in OpenCode.
+  A tool name may carry its `mcp_opencode_host.` prefix. An entry with arguments beside `input` is refused.
+
+### Fixed
+
+- **The guide no longer says every subagent waits for its background commands.** Only OpenCode 2.6.0 and later do; on
+  2.4.2 to 2.5.1 the parent gets an early report first (#111).
+- **The model is told which background jobs are still running after a compaction.** OpenCode 2.7.0 lists them in its
+  checkpoint, which a continuing Vibe session was not sent, so it could forget a command or start it again (#114).
+- **A background result folded into a compaction is now recorded as delivered.** Its notification stayed pending, and
+  after a plugin reload the session's idle process was never ended (#114).
+- **OpenCode 2.7.0 no longer tells the model that its response "had no visible output" after background work.** The
+  plugin ended some steps empty, and the model took OpenCode's reminder for a complaint and could run everything again
+  (#114).
+- **A message sent while a slow tool is running is answered.** A steer or a background result that arrived with one
+  call's result could be sent to Vibe after that stream had closed, when a later call ran past 45 s: the answer was
+  lost. It now goes with the request that carries the slow call's result (#114).
+- **A tool result is no longer lost when Vibe gives up on the call (#107).** A call that waited behind another could
+  pass Vibe's 60 s limit: the turn stopped, and the command's result never reached the model. The
+  turn now goes on and the result arrives as a new message.
+- **A turn no longer fails when the model pauses.** Vibe announces `self.sleep` and `self.wait` as calls of its own,
+  and the plugin ended the turn as if a switched-off tool had run (#114).
+- **On OpenCode 2.7.0 the model knows how to read a web page again.** That release replaced the `webfetch` tool with
+  `fetch` inside `execute`, and Vibe's own `web_fetch` is off. The session's opening note now gives
+  the call, unless your rules deny `webfetch` (#111).
+- **The model now knows what to do when OpenCode's model lookup is hidden (#109).** A permission rule that denies
+  `opencode_models` makes OpenCode answer `Unknown tool`. The `subagent` instructions now say so and tell the model to ask
+  you for the exact model ID. `docs/TROUBLESHOOTING.md` covers the error, and why a subagent can have more or fewer
+  tools than you expect (#108).
+
+### Changed
+
+- **A call to an OpenCode tool is no longer refused while another one is still running (#107).** The
+  model could not start a tool while an earlier call was waiting for approval or still running. Each call now has its
+  own 45 s limit, and results come back as their own messages. A text result also returns to Vibe as soon as OpenCode
+  publishes it.
+- **The text the model reads is shorter and written for small models.** The session's opening note, the `parallel` and
+  `subagent` descriptions, the bundled skill and the plugin's replies give one instruction per line or sentence, with
+  programs that run as written. The skill adds how to stop a background command (OpenCode 2.7.0) and when to use
+  `persistent: true` (#114).
+- **A long shell command no longer holds up the session.** A foreground command still running after 40 seconds moves
+  to OpenCode's background, and its result arrives as a new message. Before, your next prompt and other late results
+  waited until it ended (#114).
+- **Built and tested against the OpenCode 2.7.0 packages.** OpenCode 2.4.2 is still the oldest supported version (#111).
+
+### Thanks
+
+@martinderm for reporting the refused tool calls (#107), the subagent tool sets (#108) and the hidden model lookup (#109).
+
 ## [0.5.5] — 2026-12-28
 
 ### Fixed

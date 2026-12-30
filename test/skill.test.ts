@@ -126,7 +126,7 @@ describe("the shipped SKILL.md", () => {
     // this section exists for: a bare top-level `mcp_opencode_host.<tool>` is refused by
     // the runtime, and the same program that loads a schema is where the call is made.
     expect(loaded.skill.content).toContain("search_tool_functions")
-    expect(loaded.skill.content).toContain('functions: ["mcp_opencode_host.subagent"')
+    expect(loaded.skill.content).toContain('"functions":["mcp_opencode_host.subagent"]')
     expect(loaded.skill.content).toContain("await tools.mcp_opencode_host.<tool>({ ... })")
     expect(loaded.skill.content).not.toContain("never inside `run_typescript`")
   })
@@ -141,6 +141,9 @@ describe("the shipped SKILL.md", () => {
     // models tool although every id it needed was in the prompt.
     expect(refusal).toBeGreaterThan(-1)
     expect(body.indexOf("tools.opencode.models")).toBeGreaterThan(refusal)
+    // OpenCode reports a tool the permissions hide as unknown, so the lookup says what that means (#109).
+    expect(body.indexOf("`Unknown tool`")).toBeGreaterThan(body.indexOf("tools.opencode.models"))
+    expect(body).toContain("`opencode_models`")
     expect(body).toContain("exactly")
     expect(body).not.toContain("To check an id, run the lookup")
   })

@@ -19,7 +19,11 @@ model since, run `/vibe-refresh-models`.
 `VIBE_TOKEN_STORE`. Add them under [`env`](CONFIGURATION.md#environment-variables).
 
 **The plugin refuses turns because the tool bridge could not start.** It found no JavaScript runtime. Install Node.js or
-set [`bridgeBinary`](CONFIGURATION.md#settings). An empty `hostTools` list causes the same refusal.
+set [`bridgeBinary`](CONFIGURATION.md#settings). A `hostTools` of `[]` or `null` causes the same refusal: delete it, or list tool
+names.
+
+**A warning says `toolMode "vibe"` was removed.** The plugin now uses OpenCode's tools and permission rules. Set up the
+skills and MCP servers you need in OpenCode, and delete the `toolMode` setting.
 
 **OpenCode's tools are missing and an error asks you to reinstall Vibe.** Vibe's Python environment is incomplete. Quit
 OpenCode and run `uv tool install --force mistral-vibe`.
@@ -27,13 +31,17 @@ OpenCode and run `uv tool install --force mistral-vibe`.
 **Vibe does not start on Windows and the log mentions containment.** The host has no `bun:ffi`. Read
 [Windows process handling](CONFIGURATION.md#windows-process-handling) before you change the setting.
 
+**A subagent has more or fewer tools than you expect.** Vibe gets the tools OpenCode allows for that
+agent, unless you set `hostTools`. The log's `tools.bridged` line lists them for each session. A global rule also applies to
+subagents: `"edit": "allow"` gives the read-only `explore` agent `write` and `edit`.
+
+**`Unknown tool 'opencode.models'`.** A permission rule hides OpenCode's model lookup. Allow `opencode_models`, or give the
+model the exact model ID.
+
 **A `/vibe-*` command is answered as chat.** Send another message first, then the command alone.
 
-**On Windows in `"vibe"` mode, OpenCode asks about a path like `C:/c/Users/...`.** The model used a Git Bash path. Deny it,
-or the file is written to `C:\c\...`.
-
 **`MCP server '<name>' failed to connect` appears in a reply.** That server is in `~/.vibe/config.toml`. Vibe starts it in
-both tool modes, so fix or remove it there.
+every session, so fix or remove it there.
 
 ## Logs
 
@@ -60,13 +68,13 @@ Waiting on Vibe:
 
 - With Vibe older than 3.2.5, choosing a model or level in OpenCode changes the defaults of your `vibe` command line
   ([#1704](https://github.com/mistralai/mistral-vibe/issues/1704)). `uv tool upgrade mistral-vibe` fixes that.
-- Calls to OpenCode's tools are limited to 60 seconds ([#1692](https://github.com/mistralai/mistral-vibe/issues/1692)). `"opencode"` mode
+- Calls to OpenCode's tools are limited to 60 seconds ([#1692](https://github.com/mistralai/mistral-vibe/issues/1692)). The plugin
   [works around it](USAGE.md#long-running-calls).
-- In `"opencode"` mode the model still sees some of Vibe's own tools, which costs a failed step when it tries one
+- The model still sees some of Vibe's own tools, which costs a failed step when it tries one
   ([#1552](https://github.com/mistralai/mistral-vibe/issues/1552)).
-- In `"opencode"` mode the MCP servers in your Vibe configuration still start, although the model cannot use their tools
+- The MCP servers in your Vibe configuration still start, although the model cannot use their tools
   ([#2038](https://github.com/mistralai/mistral-vibe/issues/2038)).
-- In `"opencode"` mode the plugin learns about a call to one of Vibe's own tools only when Vibe reports it, so it cannot
+- The plugin learns about a call to one of Vibe's own tools only when Vibe reports it, so it cannot
   guarantee that a tool added by a newer Vibe never runs.
 - A session's tools are fixed when it opens. A tool added later is available in the next session.
 - An undo or fork that Vibe cannot represent starts a new Vibe session from the visible conversation.
@@ -76,11 +84,9 @@ Waiting on OpenCode:
 - The TUI and `opencode run` do not report an unknown model to the plugin, so new Vibe models need `/vibe-refresh-models` or
   the six-hourly refresh. Requests from the desktop app, web UI and SDK trigger a refresh by themselves.
 - If another provider is configured, OpenCode 2.6.0 may answer on a different model when a Vibe model is unavailable.
-- In `"vibe"` mode, permission requests are shown for the session rather than next to the tool call.
 
 By design:
 
-- In `"vibe"` mode, operations Vibe does not ask about [bypass OpenCode's rules](USAGE.md#permissions-in-vibe-mode).
 - A message sent mid-turn cancels the turn.
 - If `vibe-acp` crashes, the turn fails and is not retried.
 

@@ -115,23 +115,9 @@ export interface PermissionRequest {
   readonly options: ReadonlyArray<PermissionOption>
 }
 
-/**
- * One option of a permission request. `_meta.required_permissions` is carried on
- * the grant options only (`vibe/acp/utils.py:41-60`: `field_meta=session_meta`
- * on `allow_always`, `allow_always_permanent` and the path-scope options), which
- * is where an `outside_directory` scope is found (ARCHITECTURE §4.2).
- */
+/** One option of a permission request. */
 interface PermissionOption {
   readonly optionId?: string
-  readonly _meta?: { readonly required_permissions?: ReadonlyArray<RequiredPermission> } & Record<string, unknown>
-}
-
-/** A required permission as Vibe serialises it: snake_case, no alias (`utils.py:44-47`). */
-interface RequiredPermission {
-  readonly scope?: string
-  readonly invocation_pattern?: string
-  readonly session_pattern?: string
-  readonly label?: string
 }
 
 /**

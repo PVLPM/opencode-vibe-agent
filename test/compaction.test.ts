@@ -11,7 +11,7 @@ import { compactSummary } from "../src/acp/compaction.ts"
 import { STORAGE_SESSION } from "../src/config.ts"
 import { NOTICE } from "../src/model/prompt.ts"
 import { COMPACTION_EMPTY_NOTICE, compactionAnswer } from "../src/plugin.ts"
-import { conversation, harness, parts, text, userPrompt, waitFor, type Harness } from "./lib/harness.ts"
+import { conversation, harness, parts, text, userPrompt, waitFor, type Harness, withoutNote } from "./lib/harness.ts"
 
 /** One request message as the `compaction` hook carries it: a role and its content. */
 interface HookMessage {
@@ -524,7 +524,7 @@ describe("lineage after a host compaction", () => {
     const turn = await h.drive({ prompt: conversation(CHECKPOINT, "three") })
     // The mirror went first, then the one message Vibe had not received.
     expect(h.prompts().at(-2)).toBe("/compact")
-    expect(h.prompts().at(-1)).toBe("<user>\nthree\n</user>")
+    expect(withoutNote(h.prompts().at(-1))).toBe("<user>\nthree\n</user>")
     expect(text(turn)).toBe("c")
     // No restart: one child, one Vibe session, and no notice in the stream.
     expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
@@ -544,7 +544,7 @@ describe("lineage after a host compaction", () => {
 
     const turn = await h.drive({ prompt: conversation(CHECKPOINT) })
     expect(h.prompts().at(-2)).toBe("/compact")
-    expect(h.prompts().at(-1)).toBe("<user>\ntwo\n</user>")
+    expect(withoutNote(h.prompts().at(-1))).toBe("<user>\ntwo\n</user>")
     expect(text(turn)).toBe("b")
     expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
     await h.dispose()

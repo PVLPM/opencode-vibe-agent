@@ -10,7 +10,6 @@ file.
 
 ```json
 {
-  "toolMode": "opencode",
   "thinking": "high",
   "allowPayg": false
 }
@@ -22,7 +21,6 @@ An unknown key or a value of the wrong type is ignored with a warning, and the r
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `toolMode` | `"opencode"` | `"opencode"` gives the model OpenCode's tools, `"vibe"` gives it Vibe's own. See [Tool modes](USAGE.md#tool-modes). |
 | `hostTools` | every tool OpenCode offers | A list of the OpenCode tools to pass to Vibe. See [Limiting the tools](#limiting-the-tools). |
 | `thinking` † | the model's strongest level | The reasoning level used when you pick `Default`. `null` keeps the level set in Vibe. |
 | `thinkingByModel` † | none | The same, per model id: `{ "zai-glm-5-3-flash": "low" }`. |
@@ -44,20 +42,23 @@ The other settings can also be plugin options in `opencode.json`. If both set th
 ```json
 {
   "plugins": [
-    { "package": "opencode-vibe-agent", "options": { "toolMode": "vibe" } }
+    { "package": "opencode-vibe-agent", "options": { "idleTimeout": 10 } }
   ]
 }
 ```
 
 ### Limiting the tools
 
-`hostTools` is an allowlist of tool names, such as `["read", "grep", "subagent"]`.
-
-- In `"opencode"` mode the list is the model's whole tool set. An empty list leaves it with no tools, so turns are refused.
-- In `"vibe"` mode the list is added to Vibe's own tools. It cannot name a tool Vibe already has, such as `read` or `bash`;
-  if it does, the whole setting is ignored with a warning. `[]` or `null` passes no OpenCode tools.
+`hostTools` is an allowlist of tool names, such as `["read", "grep", "subagent"]`. The list is the model's whole tool
+set. `[]` or `null` leaves it with no tools, so turns are refused.
 
 A name OpenCode does not offer has no effect, so check for typos if a tool is missing.
+
+### The removed `toolMode` setting
+
+0.6.0 removed `toolMode: "vibe"`. A configuration that still says `"vibe"` loads, raises one warning and uses OpenCode's
+tools. Delete the setting. In that mode a `hostTools` list only added to Vibe's own tools. It is now the whole tool set, so
+add the names you need or delete it.
 
 ### Process lifetime
 
@@ -78,7 +79,7 @@ so add the ones Vibe needs:
 - `PATH` replaces the inherited value.
 - `MISTRAL_API_KEY` reaches Vibe, whether it comes from here or from OpenCode's environment. Vibe then uses it instead
   of the `vibe --setup` sign-in; see [Accounts and billing](#accounts-and-billing).
-- In `"opencode"` mode, the variables that turn off Vibe's own tools take precedence.
+- The variables that turn off Vibe's own tools take precedence.
 - `env` does not affect how the plugin finds `vibe-acp`. Use `binary` for that.
 
 ### Windows process handling
@@ -144,12 +145,12 @@ Vibe does not publish an output limit. The plugin uses the one models.dev lists 
 
 ### Approval mode
 
-`mode` sets what Vibe may do without asking OpenCode. It matters in `"vibe"` mode; in `"opencode"` mode OpenCode's
-permission rules decide.
+`mode` sets what Vibe may do without asking. Vibe's own tools are off, and OpenCode's permission rules decide every
+OpenCode tool call, so `mode` matters only for a Vibe tool that something above the plugin puts back.
 
 | `mode` | Vibe does without asking |
 | --- | --- |
-| `ask` (default) | nothing extra, though some operations [never ask](USAGE.md#permissions-in-vibe-mode) |
+| `ask` (default) | nothing extra, though Vibe runs some operations without ever asking |
 | `accept-edits` | edits inside the working directory |
 | `smart-approve` | whatever a Vibe utility model allows; that model may run on another provider and credential |
 | `auto-approve` | everything |

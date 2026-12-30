@@ -228,7 +228,7 @@ async function handle(message) {
             content: [
               {
                 type: "text",
-                text: `vibe-agent: the bridged tool ${name.slice(0, 64)} is not advertised in this session, so it was refused and nothing ran.`,
+                text: `vibe-agent: there is no tool "${name.slice(0, 64)}" here, so nothing ran. Use one of: ${tools.map((tool) => tool.name).join(", ")}.`,
               },
             ],
             isError: true,

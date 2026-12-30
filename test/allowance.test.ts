@@ -10,7 +10,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { balanceOf, Refused } from "../src/acp/sessions.ts"
 import { layerEnv } from "../src/config.ts"
-import { conversation, harness, settleTurn, userPrompt, type Settled } from "./lib/harness.ts"
+import { conversation, harness, settleTurn, userPrompt, type Settled, notices } from "./lib/harness.ts"
 
 /** The budget view a subscription account carries. */
 const NO_PAYG = { usagePercentage: 12.5, resetAt: "2026-12-01T00:00:00Z", paygEnabled: false }
@@ -85,7 +85,7 @@ describe("no account answer refuses a turn", () => {
       const h = harness({ account, turns: [[{ text: "answered" }]] })
       const result = await answers(h)
       expect(result.parts).toContainEqual(expect.objectContaining({ type: "text-delta", delta: "answered" }))
-      expect(h.notified.filter((entry) => entry.level === "error")).toEqual([])
+      expect(notices(h).filter((entry) => entry.level === "error")).toEqual([])
       await h.dispose()
     })
   }
@@ -93,7 +93,7 @@ describe("no account answer refuses a turn", () => {
   test("a failed account read runs the turn", async () => {
     const h = harness({ failAccount: true, turns: [[{ text: "answered" }]] })
     await answers(h)
-    expect(h.notified).toEqual([])
+    expect(notices(h)).toEqual([])
     expect(h.entries("recv").filter((entry) => entry.method === "_identity/read")).toHaveLength(0)
     await h.dispose()
   })
@@ -115,7 +115,7 @@ describe("no account answer refuses a turn", () => {
     abort.abort()
     const result = await running
     expect(h.prompts()).toHaveLength(0)
-    expect(h.notified).toEqual([])
+    expect(notices(h)).toEqual([])
     expect(h.events.map((event) => event.event)).not.toContain("allowance.unread")
     expect(result.error === undefined || String(result.error).includes("cancelled")).toBe(true)
     await h.dispose()
@@ -259,7 +259,7 @@ describe("the allowance the account reports", () => {
     const result = await h.settle({ prompt: userPrompt("go") })
     expect(result.error).toBeUndefined()
     expect(h.prompts()).toHaveLength(1)
-    expect(h.notified).toEqual([])
+    expect(notices(h)).toEqual([])
     await h.dispose()
   })
 
@@ -270,11 +270,11 @@ describe("the allowance the account reports", () => {
     })
     await settleTurn(h.sessions, { prompt: userPrompt("one") })
     // The gate read headroom, and the read after that turn is the first to see it spent.
-    expect(h.notified).toEqual([{ level: "warning", message: SPENT_NOTICE }])
+    expect(notices(h)).toEqual([{ level: "warning", message: SPENT_NOTICE }])
 
     // A later turn of the same period spends more of it, and is not news again.
     await settleTurn(h.sessions, { prompt: conversation("one", "two") })
-    expect(h.notified).toEqual([{ level: "warning", message: SPENT_NOTICE }])
+    expect(notices(h)).toEqual([{ level: "warning", message: SPENT_NOTICE }])
     await h.dispose()
   })
 
@@ -285,10 +285,10 @@ describe("the allowance the account reports", () => {
       turns: [[{ text: "a" }], [{ text: "b" }]],
     })
     await settleTurn(h.sessions, { prompt: userPrompt("one") })
-    expect(h.notified.map((entry) => entry.message)).toEqual([SPENT_NOTICE])
+    expect(notices(h).map((entry) => entry.message)).toEqual([SPENT_NOTICE])
     // The second turn spends a period of its own, so the same fact is news once more.
     await settleTurn(h.sessions, { prompt: conversation("one", "two") })
-    expect(h.notified.map((entry) => entry.message)).toEqual([SPENT_NOTICE, SPENT_NOTICE])
+    expect(notices(h).map((entry) => entry.message)).toEqual([SPENT_NOTICE, SPENT_NOTICE])
     await h.dispose()
   })
 
@@ -296,7 +296,7 @@ describe("the allowance the account reports", () => {
     const h = harness({ account: account(100.4, false, RESET), turns: [[{ text: "a" }]] })
     const result = await h.settle({ prompt: userPrompt("go") })
     expect(result.error).toBeUndefined()
-    expect(h.notified).toEqual([])
+    expect(notices(h)).toEqual([])
     await h.dispose()
   })
 })
@@ -312,7 +312,7 @@ describe("an exhausted allowance with the top-up off", () => {
     expect(refusalText(result)).toBe(EXPLAINED(RESET_DAY))
     // The same sentence reaches a surface: the stream error is the only other reading, and it
     // is the one a user watching another session never sees (§3.11).
-    expect(h.notified).toEqual([refusal(EXPLAINED(RESET_DAY))])
+    expect(notices(h)).toEqual([refusal(EXPLAINED(RESET_DAY))])
     await h.dispose()
   })
 
@@ -323,7 +323,7 @@ describe("an exhausted allowance with the top-up off", () => {
     })
     const result = await h.settle({ prompt: userPrompt("go") })
     expect(refusalText(result)).toBe(EXPLAINED())
-    expect(h.notified).toEqual([refusal(EXPLAINED())])
+    expect(notices(h)).toEqual([refusal(EXPLAINED())])
     await h.dispose()
   })
 
@@ -346,7 +346,7 @@ describe("an exhausted allowance with the top-up off", () => {
     })
     const result = await h.settle({ prompt: userPrompt("go") })
     expect(refusalText(result)).toMatch(/the model answered an error/)
-    expect(h.notified).toEqual([])
+    expect(notices(h)).toEqual([])
     await h.dispose()
   })
 })
@@ -360,7 +360,7 @@ describe("allowPayg: false", () => {
     expect(result.error).toBeInstanceOf(Refused)
     expect(refusalText(result)).toBe(GUARD(RESET_DAY))
     expect(h.prompts()).toHaveLength(0)
-    expect(h.notified).toEqual([refusal(GUARD(RESET_DAY))])
+    expect(notices(h)).toEqual([refusal(GUARD(RESET_DAY))])
     await h.dispose()
   })
 
@@ -408,7 +408,7 @@ describe("allowPayg: false", () => {
     expect(result.error).toBeUndefined()
     expect(h.prompts()).toHaveLength(1)
     // The account is followed, so the crossing is reported rather than refused.
-    expect(h.notified).toEqual([{ level: "warning", message: SPENT_NOTICE }])
+    expect(notices(h)).toEqual([{ level: "warning", message: SPENT_NOTICE }])
     await h.dispose()
   })
 
@@ -418,7 +418,7 @@ describe("allowPayg: false", () => {
     expect(result.error).toBeInstanceOf(Refused)
     expect(refusalText(result)).toBe(NO_USAGE)
     expect(h.prompts()).toHaveLength(0)
-    expect(h.notified).toEqual([refusal(NO_USAGE)])
+    expect(notices(h)).toEqual([refusal(NO_USAGE)])
     expect(h.entries("recv").filter((entry) => entry.method === "_account/read")).toHaveLength(1)
     await h.dispose()
   })
@@ -501,7 +501,7 @@ describe("allowPayg: false", () => {
     abort.abort()
     await running
     expect(h.prompts()).toHaveLength(0)
-    expect(h.notified).toEqual([])
+    expect(notices(h)).toEqual([])
     await h.dispose()
   })
 
@@ -536,7 +536,7 @@ describe("allowPayg: false", () => {
     const result = await h.settle({ prompt: userPrompt("go") })
     expect(result.error).toBeUndefined()
     expect(h.prompts()).toHaveLength(1)
-    expect(h.notified).toEqual([])
+    expect(notices(h)).toEqual([])
     // The gate's read, the re-read before the guard, and the turn's own follow read.
     expect(h.entries("recv").filter((entry) => entry.method === "_account/read")).toHaveLength(3)
     await h.dispose()
@@ -551,7 +551,7 @@ describe("allowPayg: false", () => {
       { allowPayg: false },
     )
     const result = await h.settle({ prompt: userPrompt("go") })
-    expect(h.notified).toEqual([refusal(NO_USAGE)])
+    expect(notices(h)).toEqual([refusal(NO_USAGE)])
     expect(refusalText(result)).toBe(NO_USAGE)
     expect(h.prompts()).toHaveLength(0)
     expect(h.entries("recv").filter((entry) => entry.method === "_account/read")).toHaveLength(2)
@@ -573,11 +573,15 @@ describe("the API plan warning", () => {
     const before: number[] = []
     const h = harness(
       { account: API, turns: [[{ text: "a" }], [{ text: "b" }]] },
-      { notify: () => before.push(h.prompts().length) },
+      {
+        notify: (_level, message) => {
+          if (!message.startsWith("tools.bridged ")) before.push(h.prompts().length)
+        },
+      },
     )
     await settleTurn(h.sessions, { prompt: userPrompt("one") })
     await settleTurn(h.sessions, { prompt: conversation("one", "two") })
-    expect(h.notified).toEqual([{ level: "warning", message: API_NOTICE }])
+    expect(notices(h)).toEqual([{ level: "warning", message: API_NOTICE }])
     expect(before).toEqual([0])
     await h.dispose()
   })
@@ -585,7 +589,7 @@ describe("the API plan warning", () => {
   test("is raised by the read after a turn", async () => {
     const h = harness({ accountByRead: [CHAT, API], turns: [[{ text: "a" }]] })
     await settleTurn(h.sessions, { prompt: userPrompt("one") })
-    expect(h.notified).toEqual([{ level: "warning", message: API_NOTICE }])
+    expect(notices(h)).toEqual([{ level: "warning", message: API_NOTICE }])
     await h.dispose()
   })
 
@@ -597,7 +601,7 @@ describe("the API plan warning", () => {
     test(`is not raised for ${name}`, async () => {
       const h = harness({ account, turns: [[{ text: "a" }]] })
       await h.settle({ prompt: userPrompt("go") })
-      expect(h.notified).toEqual([])
+      expect(notices(h)).toEqual([])
       await h.dispose()
     })
   }
@@ -609,7 +613,7 @@ describe("the API plan warning", () => {
     test(`paidUsageWarning: false silences ${name}`, async () => {
       const h = harness({ account, turns: [[{ text: "a" }]] }, { paidUsageWarning: false })
       await h.settle({ prompt: userPrompt("go") })
-      expect(h.notified).toEqual([])
+      expect(notices(h)).toEqual([])
       await h.dispose()
     })
   }
@@ -622,7 +626,7 @@ describe("allowPayg: false without a subscription figure", () => {
     expect(result.error).toBeInstanceOf(Refused)
     expect(refusalText(result)).toBe(message)
     expect(h.prompts()).toHaveLength(0)
-    expect(h.notified).toEqual([refusal(message)])
+    expect(notices(h)).toEqual([refusal(message)])
     await h.dispose()
   }
 
@@ -631,7 +635,7 @@ describe("allowPayg: false without a subscription figure", () => {
   test("a refused API plan raises the refusal alone, with no warning that turns may be billed", async () => {
     const h = harness({ account: API, turns: [[{ text: "must not run" }]] }, { allowPayg: false })
     await h.settle({ prompt: userPrompt("go") })
-    expect(h.notified).toEqual([refusal(API_REFUSED)])
+    expect(notices(h)).toEqual([refusal(API_REFUSED)])
     await h.dispose()
   })
 

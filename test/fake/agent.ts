@@ -118,6 +118,7 @@
 //                                  // await its answer (blocks the step, as Vibe's
 //                                  // own bridged call blocks its turn)
 //   { "mcpCallAsync": { … } }       // the same, without awaiting
+//   { "mcpCancel": {…input} }       // `notifications/cancelled` for the call with that input
 //   { "mcpKill": true | "name" }    // kill the spawned MCP server, closing its
 //                                  // transport to the plugin mid-call
 //   { "failPrompt": "message", "failCode": -32603 }  // answer the in-flight prompt with
@@ -137,6 +138,9 @@ interface Ask {
   readonly options?: ReadonlyArray<{ readonly optionId: string; readonly kind?: string; readonly name?: string }>
   /** Scopes put on the grant options' `_meta.required_permissions`, as Vibe does. */
   readonly scope?: ReadonlyArray<string>
+  /** A call no update announced: the request carries its name and input itself, as a sub-agent's does. */
+  readonly tool?: string
+  readonly input?: unknown
 }
 
 /** One `tools/call` the script sends to an MCP server spawned from `mcpServers`. */
@@ -157,6 +161,9 @@ interface McpChild {
 }
 
 const mcps = new Map<string, McpChild>()
+
+/** The request id of each `tools/call` sent, by its input, so a step can cancel exactly one. */
+const mcpCallIds = new Map<string, number>()
 
 /** Sends one JSON-RPC request to a spawned MCP server and awaits its answer. */
 function mcpRequest(mcp: McpChild, method: string, params: unknown): Promise<unknown> {
@@ -445,6 +452,8 @@ interface Step {
   readonly mcpCall?: McpCall
   /** The same call, started without awaiting it. */
   readonly mcpCallAsync?: McpCall
+  /** `notifications/cancelled` for the call sent with this input. */
+  readonly mcpCancel?: unknown
   /** Kill a spawned MCP server, closing its transport to the plugin. */
   readonly mcpKill?: string | boolean
   readonly failPrompt?: string
@@ -1301,9 +1310,10 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
           log({ ev: "mcp-error", error: "no MCP server was spawned" })
           return Promise.resolve(undefined)
         }
+        mcpCallIds.set(JSON.stringify(call.input), mcp.nextId)
         return mcpRequest(mcp, "tools/call", { name: call.tool, arguments: call.input ?? {} }).then(
           (result) => {
-            log({ ev: "mcp-result", server: mcp.name, result })
+            log({ ev: "mcp-result", server: mcp.name, input: call.input, result })
             return result
           },
           (error: unknown) => {
@@ -1314,6 +1324,12 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
       }
       if (step.mcpCall !== undefined) await send()
       else void send()
+      continue
+    }
+    if (step.mcpCancel !== undefined) {
+      const mcp = mcpPick(undefined)
+      const requestId = mcpCallIds.get(JSON.stringify(step.mcpCancel))
+      if (mcp && requestId !== undefined) mcpNotify(mcp, "notifications/cancelled", { requestId })
       continue
     }
     if (step.mcpKill !== undefined) {
@@ -1374,7 +1390,10 @@ async function ask(permission: Ask, sessionId: string): Promise<void> {
   const meta = required.length === 0 ? undefined : { required_permissions: required }
   const params = {
     sessionId,
-    toolCall: { toolCallId: permission.id ?? "call-1" },
+    toolCall: {
+      toolCallId: permission.id ?? "call-1",
+      ...(permission.tool === undefined ? undefined : { _meta: { tool_name: permission.tool }, rawInput: permission.input }),
+    },
     options: permission.options ?? [
       { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
       {
