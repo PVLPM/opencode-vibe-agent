@@ -21,7 +21,7 @@ import {
   isPrestart,
   layerEnv,
   toolEnv,
-  SUBAGENT_STEER,
+  subagentSteer,
 } from "../src/config.ts"
 
 /** The manifest this package ships as, read independently of the plugin. */
@@ -178,11 +178,17 @@ describe("the environment the child is started with", () => {
 
 describe("the steer a bridged tool carries", () => {
   test("the `subagent` steer names no wait tool, which is switched off, and names the bridged execute", () => {
-    const steer = SUBAGENT_STEER
-    expect(steer).toContain("Do not wait or poll for it: finish your remaining steps and end the turn.")
+    const steer = subagentSteer(true)
+    expect(steer).toContain("do not wait or poll for it. Do other work, or end your turn.")
     // Not "wait tool": `await tools.opencode.models` carries that pair of words itself.
     expect(steer).not.toContain("including with your own wait tool")
     // The retry is one bridged tool inside another: a top-level `mcp_opencode_host.execute` is refused.
-    expect(steer).toContain("inside `tools.mcp_opencode_host.execute(...)` from `run_typescript`")
+    expect(steer).toContain("async function main() {\n  return await tools.mcp_opencode_host.execute({ code:")
+  })
+
+  test("without `execute` there is no lookup program: the user is asked for the id", () => {
+    const steer = subagentSteer(false)
+    expect(steer).toEndWith("nothing started: ask the user for the exact id.")
+    expect(steer).not.toContain("mcp_opencode_host")
   })
 })

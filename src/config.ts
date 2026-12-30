@@ -266,10 +266,10 @@ export function bridgeRefusal(cause: string): string {
 export const PARALLEL_TOOL = {
   name: "parallel",
   description:
-    "Runs several OpenCode tools at the same time and lists them in input order under their tool and status. Use it " +
-    "for independent calls: separate calls run one after another, even inside `Promise.all`. A `shell` command runs " +
-    "in the background: the reply comes as soon as one call has a result, and each command still running reports in " +
-    "a later message.",
+    "Runs several tools at the same time. Each entry of `calls` is a tool name without the `mcp_opencode_host.` prefix " +
+    "and that tool's own input. The reply lists the calls in order with their status. A `shell` command runs in the " +
+    "background: the reply comes when the first call has a result. A command listed as `running` reports later as a " +
+    "message: do not run it again.",
   inputSchema: {
     type: "object",
     properties: {
@@ -291,27 +291,43 @@ export const PARALLEL_TOOL = {
 } as const
 
 /**
- * The sentence the advertised description of `subagent` opens with (ARCHITECTURE §4.6). One
+ * The sentences the advertised description of `subagent` opens with (ARCHITECTURE §4.6). One
  * decision path: pass a model the user names exactly and call at once, and look an id up only in
  * the failure that says it is unavailable. Live, "when an id is unclear ... look it up" sent a
  * parent hunting for a `models` tool although every id it needed was in the prompt. `models` is a
  * CodeMode tool (`tool/plugin/opencode.ts:234`), reachable only as `tools.opencode.models` inside
  * `execute`; an unknown id fails with `Model "<provider>/<id>" is not available.`
  * (`tool/plugin/subagent.ts:88`). A permission rule that denies `opencode_models` removes it, and
- * OpenCode then answers `Unknown tool`, so the steer says so. A bridged tool is reached only from
- * inside a `run_typescript` program, so the retry is a bridged call inside a bridged one — a
- * top-level `mcp_opencode_host.execute` is refused (`toolHead`).
+ * OpenCode then answers `Unknown tool`. A session without `execute` has no lookup to run.
  */
-export const SUBAGENT_STEER =
-  "The child runs in the background and its result arrives as a new message only after this turn ends. " +
-  "Do not wait or poll for it: finish your remaining steps and end the turn. " +
-  "Put a model the user names in `model` exactly as written (`provider/model` or `provider/model#variant`) and " +
-  "call at once; leave `model` out when the user names none. A wrong id fails with " +
-  '`Model "<provider>/<id>" is not available.` and starts nothing; only then ' +
-  "run `await tools.opencode.models({ provider, query })` inside " +
-  `\`tools.${BRIDGE_PREFIX}.execute(...)\` from \`run_typescript\`; if that says \`Unknown tool\`, the user's ` +
-  "permissions hide it, so ask the user for the exact id. " +
-  "`agent` takes a subagent, such as OpenCode's built-in `general` or `explore`; a primary agent fails."
+export function subagentSteer(execute: boolean): string {
+  const lookup = execute
+    ? "find the id with this program:\n" +
+      fenced(
+        program(
+          `tools.${BRIDGE_PREFIX}.execute({ code: "return await tools.opencode.models({ query: 'flash' })" })`,
+        ),
+      ) +
+      "\nIf that says `Unknown tool`, ask the user for the exact id."
+    : "ask the user for the exact id."
+  return (
+    "The child runs in the background. Its result arrives later as a message: do not wait or poll for it. " +
+    "Do other work, or end your turn. " +
+    "`agent` is a subagent such as `general` or `explore`; a primary agent fails. " +
+    "If the user names a model, copy it into `model` exactly (`provider/model` or `provider/model#variant`) and call " +
+    'at once; otherwise leave `model` out. Only if the reply says `Model "<provider>/<id>" is not available.`, ' +
+    `nothing started: ${lookup}`
+  )
+}
+
+/** A whole `run_typescript` program that returns one call, the one form every example uses. */
+function program(call: string): string {
+  return `async function main() {\n  return await ${call}\n}`
+}
+
+function fenced(code: string): string {
+  return `\`\`\`ts\n${code}\n\`\`\``
+}
 
 /**
  * What a `hostTools` option means (ARCHITECTURE §4.6): absent is the default, which is on; `null`
@@ -401,38 +417,42 @@ export const VIBE_IDENTITY =
  * arrives as a message. The names are the exact ones the bridge advertises, because a tool the
  * model does not already know is one it has no way to call.
  *
- * The skill tail follows the same call form, taking the catalogue's `<id>`: the bridged `skill` is
- * reached inside a `run_typescript` program like every other bridged tool, because `model_access: 'programmatic'` belongs to the server rather than to the
- * environment fence (mistral-vibe#2037).
- *
  * The prefix is derived from the server name, so a renamed bridge cannot leave the note
  * naming tools that do not exist.
  */
 export function bridgeNote(tools: readonly NotedTool[], skill?: string): string {
-  const prefix = BRIDGE_PREFIX
-  const head = toolHead(prefix, tools)
-  if (skill === undefined) return head
-  return `${head} Load a listed skill by awaiting \`tools.${prefix}.skill({ id: '${skill}' })\` in \`run_typescript\`; read ${skill} before delegating, asking, or tracking todos.`
+  const head = toolHead(BRIDGE_PREFIX, tools)
+  if (skill === undefined || !tools.some((tool) => tool.name === "skill")) return head
+  return (
+    `${head}\nBefore you delegate or stop a background command, read the guide: ` +
+    `\`tools.${BRIDGE_PREFIX}.skill({ id: "${skill}" })\`. Load other listed skills the same way.`
+  )
 }
 
 /**
- * The bridged tool, and the Vibe builtins it replaces. `shell` covers all three of Vibe's command
- * tools; `process.*` stays unmapped because no bridged tool replaces it. Only an entry whose tool
- * the request carried is named: a mapping to a tool this session lacks is one more name the model
- * cannot call.
+ * The Vibe builtins a bridged tool replaces under another name. `shell` covers all three of Vibe's
+ * command tools; `process.*` stays unmapped because no bridged tool replaces it.
  */
-const BUILTIN_EQUIVALENTS: ReadonlyArray<readonly [string, readonly string[]]> = [
+const BUILTIN_EQUIVALENTS: ReadonlyMap<string, readonly string[]> = new Map([
   ["shell", ["bash", "git_bash", "powershell"]],
   ["read", ["read_file"]],
   ["write", ["write_file"]],
-  ["edit", ["edit"]],
-  ["grep", ["grep"]],
-  ["skill", ["skill"]],
   ["webfetch", ["web_fetch"]],
   ["websearch", ["web_search"]],
   ["todowrite", ["todo"]],
   ["subagent", ["task"]],
   ["question", ["ask_user_question"]],
+])
+
+/**
+ * The calls the note can show, harmless in any directory, two inputs each so that `parallel` can be
+ * shown with one tool. Only a tool the session has is ever shown.
+ */
+const EXAMPLE_CALLS: ReadonlyArray<readonly [string, string, string]> = [
+  ["glob", '{ pattern: "*.md" }', '{ pattern: "*.json" }'],
+  ["grep", '{ pattern: "TODO" }', '{ pattern: "FIXME" }'],
+  ["read", '{ path: "." }', '{ path: "README.md" }'],
+  ["shell", '{ command: "git status" }', '{ command: "git log -1" }'],
 ]
 
 /** What the note reads of an advertised tool. */
@@ -447,14 +467,14 @@ interface NotedTool {
  * `execute`. The words are `execute`'s own, which change to a refusal when a `webfetch` rule denies it, so
  * the note never sends the model to a call the user's rules refuse.
  */
-function fetchLine(prefix: string, tools: readonly NotedTool[]): string {
+function fetchLine(prefix: string, tools: readonly NotedTool[]): readonly string[] {
   const execute = tools.find((tool) => tool.name === "execute")
-  if (tools.some((tool) => tool.name === "webfetch")) return ""
-  if (execute?.description?.includes("Use `fetch` for HTTP requests") !== true) return ""
-  return (
-    " No bridged tool replaces `web_fetch`: to read a URL, await " +
-    `\`tools.${prefix}.execute({ code: "return await (await fetch('<url>')).text()" })\` in \`run_typescript\`.`
-  )
+  if (tools.some((tool) => tool.name === "webfetch")) return []
+  if (execute?.description?.includes("Use `fetch` for HTTP requests") !== true) return []
+  return [
+    "To read a web page: " +
+      `\`tools.${prefix}.execute({ code: "return await (await fetch('<url>')).text()" })\`.`,
+  ]
 }
 
 const decodeProperties = Schema.decodeUnknownOption(Schema.Struct({ properties: Schema.Record(Schema.String, Schema.Unknown) }))
@@ -464,22 +484,33 @@ export function hasField(schema: NotedTool["inputSchema"], field: string): boole
   return Option.exists(decodeProperties(schema), ({ properties }) => field in properties)
 }
 
-/** The `background: true` rule, only where the session's `shell` offers it. */
-function backgroundLine(prefix: string, tools: readonly NotedTool[]): string {
-  if (!hasField(tools.find((tool) => tool.name === "shell")?.inputSchema, "background")) return ""
-  return (
-    " For a slow command whose result your next step does not need, pass `background: true` to " +
-    `\`tools.${prefix}.shell\`.`
-  )
+/** The `shell` rules, only for the fields this session's `shell` offers. */
+function shellLines(tools: readonly NotedTool[]): readonly string[] {
+  const schema = tools.find((tool) => tool.name === "shell")?.inputSchema
+  return [
+    ...(hasField(schema, "background") ? ["A slow command that ends: give `shell` `background: true`."] : []),
+    ...(hasField(schema, "persistent")
+      ? ["A server or watcher that must keep running: give `shell` `persistent: true`."]
+      : []),
+  ]
 }
 
 /** How to run independent calls together, when the session has the plugin's own `parallel`. */
-function parallelLine(prefix: string, tools: readonly NotedTool[]): string {
-  if (!tools.some((tool) => tool.description === PARALLEL_TOOL.description)) return ""
-  return (
-    " Separate calls run one after another, even inside `Promise.all`: run independent ones with " +
-    `\`tools.${prefix}.parallel({ calls: [{ tool: '<tool>', input: { ... } }] })\`.`
-  )
+function parallelLines(prefix: string, tools: readonly NotedTool[]): readonly string[] {
+  if (!tools.some((tool) => tool.description === PARALLEL_TOOL.description)) return []
+  const shown = EXAMPLE_CALLS.filter(([name]) => tools.some((tool) => tool.name === name))
+  const entry = (tool: string, input: string) => `    { tool: "${tool}", input: ${input} },`
+  const [first, second] = shown
+  if (first === undefined) {
+    return [
+      `Several independent calls: make one call, \`tools.${prefix}.parallel({ calls: [{ tool: "<name>", input: { ... } }] })\`.`,
+    ]
+  }
+  const entries = [entry(first[0], first[1]), second ? entry(second[0], second[1]) : entry(first[0], first[2])]
+  return [
+    "Several independent calls: make one `parallel` call. Separate calls run one after another.",
+    fenced(program(`tools.${prefix}.parallel({ calls: [\n${entries.join("\n")}\n  ] })`)),
+  ]
 }
 
 /** A run of names as the note writes it: `` `a`, `b` ``, or `` `a` and `b` `` with a conjunction. */
@@ -498,71 +529,50 @@ function listed(names: Iterable<string>, conjunction?: string): string {
 const DENIED_VIBE_TOOLS: readonly string[] = ["read_file", "write_file", "edit", "bash", "skill"]
 
 /**
- * The note's tool paragraph: what the model's own tool list is worth, the call that is refused,
- * the one form that runs, what each bridged tool replaces, the program's own budget, and the
- * background rule.
+ * The note's tool lines, most needed first: the one form that runs, with a whole program; the names;
+ * several calls at once; slow commands; a result that comes later. One instruction to a line, for the
+ * smallest model. The note is a part of a user message, which keeps its line breaks.
  *
  * Live, in the 0.5.1 runs on 3.2.3 and 3.2.4 (2026-12-17), a note that named the bridged tools as
  * top-level calls had every one refused — `unsupported top-level tool
- * "mcp_opencode_host.skill"` — and what ran was a `run_typescript` program awaiting the tool on
- * `tools`. The refusal is the runtime's, so the note spends its words on the form that gets past it.
+ * "mcp_opencode_host.skill"`. `run_typescript` runs a program's `async function main()` itself: a
+ * bare top-level `await` makes the call and then fails, and a `main` without `return` answers
+ * `null`.
  *
- * The budget is Vibe's `max_elapsed_ms=60_000` for the whole program, counted from its start and
- * paused while an approval or hook waits. When it runs out, sleeps end early and the program stops
- * before its next tool call: `run_typescript` returns `ProgramBudgetExceeded`, which no `catch` in
- * the program sees. A call already running is not cut by it — its own timeout is the full budget
- * again, counted from that call's start (`harness/runtime/capabilities/execution.py:133`) — so it
- * still reaches the 45 s answer timed per bridged call (§4.6). The note sends a call that may run
- * long into a program of its own.
+ * The 60 s is Vibe's budget for the whole program. When it runs out the program stops before its next
+ * tool call, so a slow call is not to be followed by another in the same program.
  */
 function toolHead(prefix: string, offered: readonly NotedTool[]): string {
-  const tools = offered.map((tool) => tool.name)
-  const denied =
-    `Your tool list is Vibe's own — ${listed(DENIED_VIBE_TOOLS)} — and every call to one of them is denied. ` +
-    "Never call any of them."
-  if (tools.length === 0) return `${denied} This request carried no OpenCode tools, so nothing is bridged for it.`
-  return (
-    `${denied} A call named \`${prefix}.<tool>\` is refused as an unsupported top-level tool; ` +
-    `OpenCode's tools run only inside \`run_typescript\`, as \`${callExample(prefix, tools)}\`. ` +
-    `\`search_tool_functions\` is not needed; the bridged tools are ` +
-    `${bridgedTools(prefix, tools)}. ` +
-    "A program has 60 s, and a call after that is not made: give a shell or subagent call that may " +
-    "run long a program of its own. " +
-    "Never sleep or poll; after starting background work, end the turn: the result arrives as a message." +
-    backgroundLine(prefix, offered) +
-    parallelLine(prefix, offered) +
-    fetchLine(prefix, offered)
-  )
+  const off = `Your other tools (${listed(DENIED_VIBE_TOOLS)}) are off. Never call them.`
+  if (offered.length === 0) return `${off} This request carried no OpenCode tools, so you have none here.`
+  const shown = EXAMPLE_CALLS.find(([name]) => offered.some((tool) => tool.name === name))
+  const how =
+    "Use OpenCode's tools from inside `run_typescript`. " +
+    (shown
+      ? `Send it a program like this, and always \`return\` the result:\n${fenced(program(`tools.${prefix}.${shown[0]}(${shown[1]})`))}`
+      : `Send it \`async function main() { return await tools.${prefix}.<name>({ ... }) }\`, with your tool's name and input.`)
+  return [
+    how,
+    `Never call \`${prefix}.<name>\` as a tool of its own. ${off}`,
+    `Tools, each written \`tools.${prefix}.<name>\`: ${bridgedTools(offered)}.`,
+    `To see a tool's input, call \`search_tool_functions\` with \`{"mode":"details","functions":["${prefix}.<name>"]}\`.`,
+    ...parallelLines(prefix, offered),
+    ...shellLines(offered),
+    "A result marked running arrives later as a message. Do not run that call again. Do not sleep or poll. " +
+      "Do the work that does not need it; if there is none, end your turn.",
+    "A program stops after 60 s: do not put a second call after a slow one in the same program.",
+    ...fetchLine(prefix, offered),
+  ].join("\n")
 }
 
-/**
- * Every bridged tool as the model must write it, with the Vibe builtins it replaces. One list,
- * because the note is read on every session: a mapping to a tool this session lacks is never
- * written, since only a tool the request carried is named.
- */
-function bridgedTools(prefix: string, tools: readonly string[]): string {
-  const replaces = new Map(BUILTIN_EQUIVALENTS.map(([bridged, builtins]) => [bridged, builtins] as const))
+/** Every bridged tool name, with the Vibe builtins it replaces under another name. */
+function bridgedTools(tools: readonly NotedTool[]): string {
   return tools
-    .flatMap((tool) => {
-      // The plugin's own is written out in full below, by `parallelLine`.
-      if (tool === PARALLEL_TOOL.name) return []
-      const name = `\`tools.${prefix}.${tool}\``
-      const builtins = replaces.get(tool)
-      return [builtins === undefined ? name : `${name} for ${listed(builtins, "or")}`]
+    .map(({ name }) => {
+      const builtins = BUILTIN_EQUIVALENTS.get(name)
+      return builtins === undefined ? `\`${name}\`` : `\`${name}\` (not ${listed(builtins, "or")})`
     })
     .join(", ")
-}
-
-/**
- * The one literal call the note carries, in the envelope Vibe's own tool takes, written as a JSON
- * payload a reader can send unchanged. The tool is one this session has — the bridged `read`, where
- * the request carried it — and the generic form otherwise, because a named call on a tool the
- * session lacks is one the model cannot make.
- */
-function callExample(prefix: string, tools: readonly string[]): string {
-  const call =
-    tools.includes("read") ? `tools.${prefix}.read({ path: 'AGENTS.md' })` : `tools.${prefix}.<tool>({ ... })`
-  return `{"code": ${JSON.stringify(`async function main() { return await ${call} }`)}}`
 }
 
 /**

@@ -745,17 +745,22 @@ The note has to correct the tool list the model sees, because Vibe 3.2.x still l
 `write_file`, `edit`, `bash` and `skill` and denies every call to them
 ([mistral-vibe#1552](https://github.com/mistralai/mistral-vibe/issues/1552)). It therefore:
 
+- gives the one form that runs, first: a whole `async function main()` program that returns
+  `tools.mcp_opencode_host.<tool>`. A top-level call to `mcp_opencode_host.<tool>` is refused by Vibe
+  ([mistral-vibe#2037](https://github.com/mistralai/mistral-vibe/issues/2037)), and a program without `main` runs its
+  calls and then fails;
 - names the denied tools, and every bridged tool with the Vibe tool it replaces;
-- says that a top-level call to `mcp_opencode_host.<tool>` is refused by Vibe, and that the call runs inside
-  `run_typescript` as `tools.mcp_opencode_host.<tool>`, with one literal example
-  ([mistral-vibe#2037](https://github.com/mistralai/mistral-vibe/issues/2037));
-- says that a program has 60 s, so a long shell or subagent call needs its own program;
-- says that a background result arrives as a message;
-- says to run independent calls through `parallel`, and, where `shell`'s schema has `background`, to pass
-  `background: true` for a slow command whose result the next step does not need;
+- says to run independent calls through `parallel`, with a whole program;
+- says, where `shell`'s schema has the field, to pass `background: true` for a slow command that ends and
+  `persistent: true` for a server that keeps running;
+- says that a result marked running arrives as a message, and that a program stops after 60 s;
 - says how to read a URL through `fetch` in `execute`, when the host has no `webfetch` tool and `execute`'s description
   offers `fetch`. OpenCode 2.7.0 removed the tool. A rule that denies `webfetch` changes that description, and the note
-  then says nothing.
+  then says nothing;
+- names the bundled skill, when the session has the `skill` tool.
+
+One instruction to a line, for the smallest model. The note names no tool the session lacks, and every program in it,
+in the `subagent` steer and in `SKILL.md` is run against OpenCode's advertised schemas by `test/examples.test.ts`.
 
 In the forwarded system block, OpenCode's wording about the `skill` tool is rewritten to the bridged call. The rewrite
 matches OpenCode 2.5.1's text, so a host that rewords it leaves a name the model cannot call.
@@ -852,8 +857,10 @@ Further rules:
 - The plugin advertises one tool of its own, `parallel({ calls: [{ tool, input }] })`, beside any
   non-empty set of host tools, a `hostTools` list included: it runs only tools of that set. A host tool named `parallel`
   takes its place and is an ordinary call.
-- The list needs at least one call, each naming an advertised tool other than `parallel`, with an object or no `input`.
-  Otherwise the whole request is refused with the entry at fault and nothing runs. There is no maximum.
+- The list needs at least one call, each naming an advertised tool other than `parallel`, with an object or no `input`
+  and no other field. A name written with the `mcp_opencode_host.` prefix is the same tool. Otherwise the whole request
+  is refused with the entry at fault and nothing runs. Vibe checks the schema first and refuses a missing `input`
+  itself. There is no maximum.
 - Each call is an ordinary park with its own id, card, permission rules and 45 s clock, and all are emitted together.
 - A `shell` call whose schema has `background` is handed over with `background: true` and no `timeout`, which would
   otherwise stop the command. An input that already sets `background: true`, or `persistent: true` where the schema has
@@ -916,7 +923,7 @@ Removed in 0.6.0.
   through `ctx.session.synthetic`. If the host refuses it, one `error` notice says so.
 - Call ids are nine random characters followed by `-host-<n>`. OpenCode cuts Mistral ids to nine alphanumerics, so the
   random part comes first. A chat that already contains duplicate ids from an older version is not repaired.
-- A declined call is answered `rejected by the user`, and the turn continues. The plugin learns of the decline from
+- A declined call is answered `rejected by the user`, followed by what to do next, and the turn continues. The plugin learns of the decline from
   `permission.replied`, not from the message text.
 - A call the user stops is posted with `resume: false`, so its result waits for the next prompt.
 - A session that ends or a plugin that is disposed loses its background call. One warning names it (`park.lost`).

@@ -517,7 +517,7 @@ export async function settleTurn(
  */
 export function withoutNote(prompt: string | undefined): string | undefined {
   return prompt?.replace(
-    /<opencode-system>\n(?:This block replaces the earlier one sent in this session\.\n)?You are Mistral Vibe[^\n]*\n[^\n]*\n<\/opencode-system>\n\n?/g,
+    /<opencode-system>\n(?:This block replaces the earlier one sent in this session\.\n)?You are Mistral Vibe[^\n]*\n(?:(?!<\/opencode-system>)[^\n]*\n)*?(?:A program stops after 60 s:|[^\n]*so you have none here\.)[^\n]*\n<\/opencode-system>\n\n?/g,
     "",
   )
 }

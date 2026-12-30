@@ -28,10 +28,10 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 
 - **A tool result is no longer lost when Vibe gives up on the call (#107).** A call that waited behind another could
-  pass Vibe's 60 s limit: the turn stopped, and the command's result never reached the model. In `"opencode"` mode the
+  pass Vibe's 60 s limit: the turn stopped, and the command's result never reached the model. The
   turn now goes on and the result arrives as a new message.
 - **On OpenCode 2.7.0 the model knows how to read a web page again.** That release replaced the `webfetch` tool with
-  `fetch` inside `execute`, and Vibe's own `web_fetch` is off in `"opencode"` mode. The session's opening note now gives
+  `fetch` inside `execute`, and Vibe's own `web_fetch` is off. The session's opening note now gives
   the call, unless your rules deny `webfetch`.
 - **The model now knows what to do when OpenCode's model lookup is hidden (#109).** A permission rule that denies
   `opencode_models` makes OpenCode answer `Unknown tool`. The `subagent` instructions now say so and tell the model to ask
@@ -39,10 +39,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
-- **A call to an OpenCode tool is no longer refused while another one is still running (#107).** In `"opencode"` mode the
+- **A call to an OpenCode tool is no longer refused while another one is still running (#107).** The
   model could not start a tool while an earlier call was waiting for approval or still running. Each call now has its
   own 45 s limit, and results come back as their own messages. A text result also returns to Vibe as soon as OpenCode
   publishes it.
+- **The text the model reads is shorter and written for small models.** The session's opening note, the `parallel` and
+  `subagent` descriptions, the bundled skill and the plugin's replies give one instruction per line or sentence, with
+  programs that run as written. The skill adds when to use `persistent: true`.
+- **`parallel` accepts a tool name written with its `mcp_opencode_host.` prefix.** An entry with arguments beside
+  `input` is now refused instead of running without them.
 - **Built and tested against the OpenCode 2.7.0 packages.** OpenCode 2.4.2 is still the oldest supported version.
 - `docs/TROUBLESHOOTING.md` explains that error, and why a subagent can have more or fewer tools than you expect (#108).
 

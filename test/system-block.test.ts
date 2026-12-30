@@ -38,7 +38,7 @@ function expectBlock(h: Harness, system: string): void {
   const sent = h.prompts().at(-1) ?? ""
   expect(sent).toContain("<opencode-system>")
   expect(sent).toContain(system)
-  expect(sent).toContain("Your tool list is Vibe's own")
+  expect(sent).toContain("Your other tools (`read_file`")
 }
 
 /** The edited first message was delivered with its block, and no other reply was expected. */
@@ -124,8 +124,8 @@ function expectCompactedResend(h: Harness, blockText: string): void {
 function expectToolNoteChange(h: Harness): void {
   const sent = h.prompts()
   expect(sent[1]!.startsWith(REOPENED)).toBe(true)
-  expect(sent[1]).toContain("`tools.mcp_opencode_host.shell`")
-  expect(sent[1]).not.toContain("`tools.mcp_opencode_host.read`")
+  expect(sent[1]).toContain("`shell` (not `bash`")
+  expect(sent[1]).not.toContain("`read` (not `read_file`)")
   expect(sent[1]!.endsWith("<user>\ntwo\n</user>")).toBe(true)
   expect(sent[2]).toBe("<user>\nthree\n</user>")
 }

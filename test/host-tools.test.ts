@@ -38,7 +38,7 @@ import {
   ROUTE_HEADER,
   SESSION_HEADER,
   STORAGE_SESSION,
-  SUBAGENT_STEER,
+  subagentSteer,
   bridgeRefusal,
   WAKE_CHANNEL,
 } from "../src/config.ts"
@@ -183,6 +183,9 @@ const STRAY_CAUSE_FIX =
   "The denylist still holds for every name it lists, so this is a tool name it does not know (a newer Vibe's own) " +
   "or one a layer above it put back: an agent profile's enabled_tools, or an enforced organisation/admin config. " +
   "Remove that override; for a tool only a newer Vibe has, update this plugin."
+
+/** What a declined call answers Vibe. */
+const REJECTED = "rejected by the user. Do not call it again; carry on without it, or ask the user what to do."
 
 /** The sentence a native call that ran earns, on the session error and on the toast. */
 const ran = (tool: string) =>
@@ -621,15 +624,15 @@ describe("the bridge attach", () => {
   })
 
   test("the subagent steer takes one decision path: call at once, look the id up only after the error", () => {
-    const steer = SUBAGENT_STEER
+    const steer = subagentSteer(true)
     // The background rule survives: it is the reason this steer exists at all.
     expect(steer).toContain("runs in the background")
-    expect(steer).toContain("Do not wait or poll for it")
+    expect(steer).toContain("do not wait or poll for it")
     // `model`: both accepted forms and the pass-as-written rule. Live,
     // `vibe-agent/zai-glm-5-3-flash#high` was recorded exactly, so the variant form is
     // carried verbatim rather than stripped.
     expect(steer).toContain("`provider/model` or `provider/model#variant`")
-    expect(steer).toContain("exactly as written")
+    expect(steer).toContain("copy it into `model` exactly")
     expect(steer).toContain("leave `model` out")
     // The lookup is the retry, never the first move. Live, "when an id is unclear ... look
     // it up" sent a parent hunting for a `models` tool although the user had written all
@@ -637,8 +640,8 @@ describe("the bridge attach", () => {
     const refusal = steer.indexOf("is not available.")
     expect(refusal).toBeGreaterThan(-1)
     expect(steer.indexOf("tools.opencode.models")).toBeGreaterThan(refusal)
-    expect(steer).toContain("only then")
-    expect(steer).toContain("starts nothing")
+    expect(steer).toContain("Only if the reply says")
+    expect(steer).toContain("nothing started")
     // `agent`: a subagent and never a primary agent, which is what `Agent orchestrator
     // cannot run as a subagent` reported live.
     expect(steer).toContain("a primary agent fails")
@@ -704,7 +707,7 @@ describe("the bridge attach", () => {
     const result = await mcpAnswer(h)
     expect(result.isError).toBe(true)
     expect(result.content[0]?.text).toContain("nope")
-    expect(result.content[0]?.text).toContain("not advertised")
+    expect(result.content[0]?.text).toContain("there is no tool \"nope\" here, so nothing ran")
     // Nothing carried the call: no native tool ran, and no park can be answered later.
     expect(h.entries("mcp-error")).toHaveLength(0)
     expect(h.sessions.parkCount).toBe(0)
@@ -1073,7 +1076,7 @@ describe("a parked bridged call", () => {
     // failed closed there. Vibe's `session/cancel` notice is deliberately not asserted:
     // it is best effort, and §3.5 terminates the job in this very window — the bridge is
     // a member — so the child can die before it reads what it was told.
-    expect(await abandonedWith(h, "fenced: aborted")).toContain("abandoned")
+    expect(await abandonedWith(h, "fenced: aborted")).toContain("was stopped")
     expect(h.sessions.parkCount).toBe(0)
     // The stream's one finish is the park's `tool-calls` — the step had already ended
     // there for the host.
@@ -1587,89 +1590,87 @@ describe("the opencode tool mode", () => {
     // The background rule stays, without the wait tool that mode switched off. Written out
     // rather than read back from `toolSteer`: the sentence the model acts on is the contract.
     expect(described.subagent).toBe(
-      "The child runs in the background and its result arrives as a new message only after this turn ends. " +
-        "Do not wait or poll for it: finish your remaining steps and end the turn. Put a model the user names in " +
-        "`model` exactly as written (`provider/model` or `provider/model#variant`) and call at once; leave `model` " +
-        'out when the user names none. A wrong id fails with `Model "<provider>/<id>" is not available.` and starts ' +
-        "nothing; only then run `await tools.opencode.models({ provider, query })` inside " +
-        "`tools.mcp_opencode_host.execute(...)` from `run_typescript`; if that says `Unknown tool`, the user's permissions " +
-        "hide it, so ask the user for the exact id. `agent` takes a subagent, such as OpenCode's built-in " +
-        `\`general\` or \`explore\`; a primary agent fails. ${tool("subagent").description!}`,
+      "The child runs in the background. Its result arrives later as a message: do not wait or poll for it. " +
+        "Do other work, or end your turn. `agent` is a subagent such as `general` or `explore`; a primary agent fails. " +
+        "If the user names a model, copy it into `model` exactly (`provider/model` or `provider/model#variant`) and call " +
+        'at once; otherwise leave `model` out. Only if the reply says `Model "<provider>/<id>" is not available.`, ' +
+        "nothing started: find the id with this program:\n" +
+        "```ts\nasync function main() {\n" +
+        "  return await tools.mcp_opencode_host.execute({ code: \"return await tools.opencode.models({ query: 'flash' })\" })\n" +
+        "}\n```\nIf that says `Unknown tool`, ask the user for the exact id. " +
+        tool("subagent").description!,
     )
   })
 
+  /** The sentence on Vibe's own tools, which stay in the model's list with every call denied. */
+  const OFF = "Your other tools (`read_file`, `write_file`, `edit`, `bash`, `skill`) are off. Never call them."
+  type Example = readonly [tool: string, input: string]
+  const READ: Example = ["read", '{ path: "." }']
+  const README: Example = ["read", '{ path: "README.md" }']
+  const STATUS: Example = ["shell", '{ command: "git status" }']
+  const LOG: Example = ["shell", '{ command: "git log -1" }']
+  const fenced = (call: string) => `\`\`\`ts\nasync function main() {\n  return await ${call}\n}\n\`\`\``
   /**
-   * The sentence the note opens with in this mode: the list the model can see, by name, the builtins a
-   * call to which is denied. Written out, because that list is the trap the note exists to close — the
-   * model reads a tool it has as a tool it can call.
+   * The note, written out: the form that runs with a whole program, the names, several calls at
+   * once, a result that comes later, the program's time, the tail. A session with none of the
+   * example tools gets the form with a placeholder.
    */
-  const DENIED =
-    "Your tool list is Vibe's own — `read_file`, `write_file`, `edit`, `bash`, `skill` — and every call to one of " +
-    "them is denied. Never call any of them."
-  /**
-   * The one literal example the note carries, and the only form that ran: a bare top-level
-   * `mcp_opencode_host.read` was rejected by the runtime as `unsupported top-level tool`.
-   */
-  const EXAMPLE =
-    "`{\"code\": \"async function main() { return await tools.mcp_opencode_host.read({ path: 'AGENTS.md' }) }\"}`"
-  /**
-   * The example a session with no `read` gets: the generic form, because a literal call on a tool the
-   * session does not have is a call the model cannot make.
-   */
-  const GENERIC =
-    "`{\"code\": \"async function main() { return await tools.mcp_opencode_host.<tool>({ ... }) }\"}`"
-  /** What the note says about the plugin's own `parallel`, which every session with tools has. */
-  const PARALLEL_LINE =
-    " Separate calls run one after another, even inside `Promise.all`: run independent ones with " +
-    "`tools.mcp_opencode_host.parallel({ calls: [{ tool: '<tool>', input: { ... } }] })`."
-  /** `"opencode"` mode's note: the denied list, the refused call, the form that runs, the tools, the tail. */
-  const NOTE = (tools: string, tail: string, example = EXAMPLE) =>
-    `${DENIED} A call named \`mcp_opencode_host.<tool>\` is refused as an unsupported top-level tool; ` +
-    `OpenCode's tools run only inside \`run_typescript\`, as ${example}. ` +
-    `\`search_tool_functions\` is not needed; the bridged tools are ${tools}. ` +
-    `A program has 60 s, and a call after that is not made: give a shell or subagent call that may ` +
-    `run long a program of its own. ` +
-    `Never sleep or poll; after starting background work, end the turn: the result arrives as a message.${PARALLEL_LINE}${tail}`
-  const NONE = `${DENIED} This request carried no OpenCode tools, so nothing is bridged for it.`
+  const NOTE = (names: string, examples: readonly Example[] = [], tail = "") => {
+    const [first, second] = examples
+    const how =
+      first === undefined
+        ? "Send it `async function main() { return await tools.mcp_opencode_host.<name>({ ... }) }`, " +
+          "with your tool's name and input."
+        : `Send it a program like this, and always \`return\` the result:\n${fenced(`tools.mcp_opencode_host.${first[0]}(${first[1]})`)}`
+    const several =
+      first === undefined || second === undefined
+        ? 'Several independent calls: make one call, `tools.mcp_opencode_host.parallel({ calls: [{ tool: "<name>", input: { ... } }] })`.'
+        : "Several independent calls: make one `parallel` call. Separate calls run one after another.\n" +
+          fenced(
+            "tools.mcp_opencode_host.parallel({ calls: [\n" +
+              `    { tool: "${first[0]}", input: ${first[1]} },\n` +
+              `    { tool: "${second[0]}", input: ${second[1]} },\n` +
+              "  ] })",
+          )
+    return [
+      `Use OpenCode's tools from inside \`run_typescript\`. ${how}`,
+      `Never call \`mcp_opencode_host.<name>\` as a tool of its own. ${OFF}`,
+      `Tools, each written \`tools.mcp_opencode_host.<name>\`: ${names}.`,
+      'To see a tool\'s input, call `search_tool_functions` with `{"mode":"details","functions":["mcp_opencode_host.<name>"]}`.',
+      several,
+      "A result marked running arrives later as a message. Do not run that call again. Do not sleep or poll. " +
+        "Do the work that does not need it; if there is none, end your turn.",
+      "A program stops after 60 s: do not put a second call after a slow one in the same program.",
+    ].join("\n") + tail
+  }
+  const NONE = `${OFF} This request carried no OpenCode tools, so you have none here.`
 
   test.each([
     [
       "read and shell",
       ["read", "shell"],
       undefined,
-      NOTE(
-        "`tools.mcp_opencode_host.read` for `read_file`, `tools.mcp_opencode_host.shell` for `bash`, `git_bash` or " +
-          "`powershell`",
-        "",
-      ),
+      NOTE("`parallel`, `read` (not `read_file`), `shell` (not `bash`, `git_bash` or `powershell`)", [READ, STATUS]),
     ],
-    [
-      "read only",
-      ["read"],
-      undefined,
-      // `shell` is not advertised, so Vibe's three command tools are not mapped to a tool this
-      // session lacks.
-      NOTE("`tools.mcp_opencode_host.read` for `read_file`", ""),
-    ],
-    [
-      "shell only",
-      ["shell"],
-      undefined,
-      // No `read` in the set, so the example is the generic form: a literal call on a tool this
-      // session does not have is a call the model cannot make.
-      NOTE("`tools.mcp_opencode_host.shell` for `bash`, `git_bash` or `powershell`", "", GENERIC),
-    ],
+    // `shell` is not advertised, so Vibe's three command tools are not mapped to a tool this
+    // session lacks.
+    ["read only", ["read"], undefined, NOTE("`parallel`, `read` (not `read_file`)", [READ, README])],
+    // No `read` in the set: a literal call on a tool this session does not have is a call the
+    // model cannot make.
+    ["shell only", ["shell"], undefined, NOTE("`parallel`, `shell` (not `bash`, `git_bash` or `powershell`)", [STATUS, LOG])],
     ["nothing carried", [], undefined, NONE],
     [
       "the bundled skill registered",
-      ["read"],
+      ["read", "skill"],
       "vibe-agent-host-tools",
       NOTE(
-        "`tools.mcp_opencode_host.read` for `read_file`",
-        " Load a listed skill by awaiting `tools.mcp_opencode_host.skill({ id: 'vibe-agent-host-tools' })` in " +
-          "`run_typescript`; read vibe-agent-host-tools before delegating, asking, or tracking todos.",
+        "`parallel`, `read` (not `read_file`), `skill`",
+        [READ, README],
+        "\nBefore you delegate or stop a background command, read the guide: " +
+          '`tools.mcp_opencode_host.skill({ id: "vibe-agent-host-tools" })`. Load other listed skills the same way.',
       ),
     ],
+    ["the skill registered and no `skill` tool", ["read"], "vibe-agent-host-tools", NOTE("`parallel`, `read` (not `read_file`)", [READ, README])],
   ])("the seed's note names what is advertised: %s", async (_what, names, skill, note) => {
     const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
     await h.ready()
@@ -1686,8 +1687,7 @@ ${SYSTEM}`)])
   const FETCHES = "Use `fetch` for HTTP requests. Imports, direct filesystem access, and timers aren't available."
   const FETCH_DENIED = "HTTP `fetch` is denied by permission policy. Imports and timers aren't available."
   const FETCH_LINE =
-    " No bridged tool replaces `web_fetch`: to read a URL, await " +
-    "`tools.mcp_opencode_host.execute({ code: \"return await (await fetch('<url>')).text()\" })` in `run_typescript`."
+    "\nTo read a web page: `tools.mcp_opencode_host.execute({ code: \"return await (await fetch('<url>')).text()\" })`."
 
   test.each([
     ["a host without `webfetch` whose `execute` fetches", ["execute"], FETCHES, FETCH_LINE],
@@ -1700,10 +1700,8 @@ ${SYSTEM}`)])
       prompt: systemPrompt(SYSTEM, "hello"),
       tools: names.map((name) => (name === "execute" ? { ...tool(name), description } : tool(name))),
     })
-    const bridged = names.includes("webfetch")
-      ? "`tools.mcp_opencode_host.execute`, `tools.mcp_opencode_host.webfetch` for `web_fetch`"
-      : "`tools.mcp_opencode_host.execute`"
-    expect(h.prompts()).toEqual([seed(`${IDENTITY}\n${NOTE(bridged, line, GENERIC)}\n${SYSTEM}`)])
+    const bridged = names.includes("webfetch") ? "`execute`, `parallel`, `webfetch` (not `web_fetch`)" : "`execute`, `parallel`"
+    expect(h.prompts()).toEqual([seed(`${IDENTITY}\n${NOTE(bridged, [], line)}\n${SYSTEM}`)])
     await h.dispose()
   })
 
@@ -1731,7 +1729,7 @@ ${SYSTEM}`)])
     const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
     await h.ready()
     await h.drive({ prompt: systemPrompt(CATALOGUE, "hello"), tools: [tool("skill")] })
-    const note = NOTE("`tools.mcp_opencode_host.skill` for `skill`", "", GENERIC)
+    const note = NOTE("`parallel`, `skill`")
     const rewritten = [
       "Skills provide specialized instructions and workflows for specific tasks.",
       "Use the `tools.mcp_opencode_host.skill({ id })` call to load a skill when a task matches its description.",
@@ -1756,7 +1754,7 @@ ${SYSTEM}`)])
     const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
     await h.ready()
     await h.drive({ prompt: systemPrompt(prose, "hello"), tools: [tool("skill")] })
-    const note = NOTE("`tools.mcp_opencode_host.skill` for `skill`", "", GENERIC)
+    const note = NOTE("`parallel`, `skill`")
     expect(h.prompts()).toEqual([seed(`${IDENTITY}\n${note}\n${prose}`)])
     await h.dispose()
   })
@@ -1830,7 +1828,7 @@ ${SYSTEM}`)])
     const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
     await h.ready()
     await h.drive({ prompt: systemPrompt(block.join("\n"), "hello"), tools: [tool("skill")] })
-    const note = NOTE("`tools.mcp_opencode_host.skill` for `skill`", "", GENERIC)
+    const note = NOTE("`parallel`, `skill`")
     expect(h.prompts()).toEqual([seed(`${IDENTITY}\n${note}\n${rewritten.join("\n")}`)])
     await h.dispose()
   })
@@ -2089,7 +2087,7 @@ describe("a native Vibe call in the opencode tool mode", () => {
 
   /** The part a refused call leaves: what the model asked for, and what it was told instead. */
   const refused = (tool: string) =>
-    `Vibe tried its own \`${tool}\`. Vibe's own tools are off here; the model was told to use OpenCode's tools.`
+    `Vibe tried its own \`${tool}\`, which is off here, so nothing ran. Use OpenCode's tools from \`run_typescript\`.`
 
   /** The terminal update a case scripts: the fields a `tool_call_update` carries. */
   type Terminal = {
@@ -2865,7 +2863,7 @@ describe("the provider stream hand-off", () => {
       await waitFor(() => (h.entries("mcp-result").length > 0 ? true : undefined))
       const abandoned = mcpResult(h)
       expect(abandoned.isError).toBe(true)
-      expect(abandoned.content[0]!.text).toContain("abandoned")
+      expect(abandoned.content[0]!.text).toContain("was stopped")
       expect(abandoned.content[0]!.text).toContain("turn ended")
       expect(
         h.events.some((entry) => entry.event === "park.abandoned" && String(entry.data?.reason) === "turn ended"),
@@ -2917,7 +2915,7 @@ describe("the provider stream hand-off", () => {
       // The abort reached the detached turn and failed its park closed there. Vibe's
       // notice is best effort and §3.5 terminates the job in this window, so whether the
       // child read it is not observable — the plugin's own record is what is pinned.
-      expect(await abandonedWith(h, "fenced: aborted")).toContain("abandoned")
+      expect(await abandonedWith(h, "fenced: aborted")).toContain("was stopped")
       expect(h.sessions.parkCount).toBe(0)
 
       // The close the cancel provoked, and the turn's own end, never touched the
@@ -3285,9 +3283,8 @@ describe("the hybrid park", () => {
   /** The sentence Vibe is given at the bound, verbatim: it is what the model acts on. */
   function stillRunning(tool: string, id: string): string {
     return (
-      `OpenCode is still running ${tool} as call ${id}: it is waiting for the user's approval or for the tool to ` +
-      `finish. Its result will arrive later as a message <background-result kind="tool" id="${id}" …>. Do not call ` +
-      `${tool} again for it; end your turn unless your remaining work does not depend on it.`
+      `\`${tool}\` is still running, or waiting for the user's approval. Do not call it again. Its result arrives ` +
+      `later as a message with id="${id}". Do the work that does not need it; if there is none, end your turn.`
     )
   }
 
@@ -3378,7 +3375,7 @@ describe("the hybrid park", () => {
       await declined(h, toolCallId)
       const answer = await mcpAnswer(h)
       expect(answer.isError).toBe(true)
-      expect(answer.content).toEqual([{ type: "text", text: "rejected by the user" }])
+      expect(answer.content).toEqual([{ type: "text", text: REJECTED }])
       // A decline is not a fence: Vibe's turn carries on from the answer.
       expect(h.events.some((event) => event.event === "turn.fenced")).toBe(false)
       const notice = carrier("subagent", toolCallId)
@@ -3417,7 +3414,7 @@ describe("the hybrid park", () => {
       // B is declined: that call is answered, and the first carrier wakes the session.
       await declined(h, secondId, "todowrite")
       const first = await mcpAnswer(h, 1)
-      expect(first.content).toEqual([{ type: "text", text: "rejected by the user" }])
+      expect(first.content).toEqual([{ type: "text", text: REJECTED }])
       // C arrives while the turn is detached, so it waits for the request the carrier opens.
       const waiting = await waitFor(() =>
         h.events.find((event) =>
@@ -3436,7 +3433,7 @@ describe("the hybrid park", () => {
       // C is declined too, and Vibe's last text is left for the next request.
       await declined(h, thirdId, "todowrite")
       const secondDecline = await mcpAnswer(h, 2)
-      expect(secondDecline.content).toEqual([{ type: "text", text: "rejected by the user" }])
+      expect(secondDecline.content).toEqual([{ type: "text", text: REJECTED }])
       await waitFor(() => (synthetic.calls.length > 1 ? true : undefined))
       // The last carrier request replays Vibe's answer and sends nothing to Vibe.
       const fourth = h.driveLive({
@@ -3504,7 +3501,7 @@ describe("the hybrid park", () => {
     try {
       // No `permission.replied` rejection: this is the stop, not a decline.
       stopped(h, toolCallId)
-      expect(await abandonedWith(h, "stopped in OpenCode")).toContain("abandoned")
+      expect(await abandonedWith(h, "stopped in OpenCode")).toContain("was stopped")
       expect(h.events.some((event) => event.event === "turn.fenced")).toBe(true)
       await turn1.done
     } finally {
@@ -3549,7 +3546,7 @@ describe("the hybrid park", () => {
         h.events.find((event) => event.event === "park.waiting" && event.data?.tool === "todowrite"),
       )
       const unstarted =
-        `vibe-agent: the bridged call todowrite (${waiting.data?.toolCallId}) was not started within 1.5 s; nothing ran.`
+        `vibe-agent: the bridged call todowrite (${waiting.data?.toolCallId}) was not started within 1.5 s; nothing ran. Call it again if it is still needed.`
       const refused = await mcpAnswer(h, 1)
       expect(refused.isError).toBe(true)
       expect(refused.content[0]!.text).toBe(unstarted)
@@ -4009,13 +4006,13 @@ describe("the hybrid park", () => {
           error: { type: "aborted", message: "Tool execution interrupted" },
         })
       }
-      expect((await resultFor(h, "B")).content).toEqual([{ type: "text", text: "rejected by the user" }])
+      expect((await resultFor(h, "B")).content).toEqual([{ type: "text", text: REJECTED }])
       for (const name of ["A", "C"]) {
         const result = await resultFor(h, name)
         expect(result.isError).toBe(true)
         expect(result.content[0]!.text).toBe(
           `vibe-agent: subagent (${id[name]}) was stopped because the user declined another call of the same step; ` +
-            "it may have partly run.",
+            "it may have partly run. Check before you call it again.",
         )
       }
       expect(h.events.some((event) => event.event === "turn.fenced")).toBe(false)
@@ -4294,6 +4291,20 @@ describe("the hybrid park", () => {
     }
   })
 
+  test("a listed name written as a program writes it is the same tool", async () => {
+    const calls = [
+      { tool: `${BRIDGE_PREFIX}.subagent`, input: input("A") },
+      { tool: `tools.${BRIDGE_PREFIX}.subagent`, input: input("B") },
+    ]
+    const h = subagentOnly([...listOf(calls), { gate: "never" }])
+    const { turn1 } = await onStream(h, ["A", "B"])
+    try {
+      expect(Object.keys(emitted(turn1))).toEqual(["A", "B"])
+    } finally {
+      await h.dispose()
+    }
+  })
+
   test("a failed and a denied call are listed beside the success, not instead of it", async () => {
     const { h, turn1, id } = await batched({}, "A", "B", "C")
     try {
@@ -4328,12 +4339,16 @@ describe("the hybrid park", () => {
   test("an invalid list is refused whole, naming the entry, and nothing in it runs", async () => {
     const good = sub("A")
     const cases: ReadonlyArray<readonly [calls: ReadonlyArray<object | string> | string, why: string]> = [
-      [[], "`parallel` takes a non-empty `calls` array"],
-      ["subagent", "`parallel` takes a non-empty `calls` array"],
-      [[good, "x"], "`parallel` call 2 is not a `{ tool, input }` object"],
-      [[good, { tool: "subagent", input: "x" }], "`parallel` call 2 has an `input` that is not an object"],
-      [[good, { tool: "shell", input: {} }], '`parallel` call 2 names "shell", which is not advertised in this session'],
-      [[good, { tool: "parallel", input: {} }], "`parallel` call 2 is `parallel` itself, which cannot nest"],
+      [[], "`parallel` needs a non-empty `calls` array"],
+      ["subagent", "`parallel` needs a non-empty `calls` array"],
+      [[good, "x"], "call 2 is not a `{ tool, input }` object"],
+      [[good, { tool: "subagent", input: "x" }], "call 2 has an `input` that is not an object"],
+      [[good, { tool: "shell", input: {} }], 'call 2 names "shell", which is not a tool here. Use one of: subagent'],
+      [[good, { tool: "parallel", input: {} }], "call 2 is `parallel` itself: list its calls in this list instead"],
+      [
+        [good, { tool: "subagent", description: "flat" }],
+        "call 2 has arguments beside `input`: put every argument of `subagent` inside `input`",
+      ],
     ]
     const h = subagentOnly([...cases.flatMap(([calls], index) => listOf(calls, `l${index}`)), { gate: "never" }])
     await h.ready()
@@ -4342,7 +4357,11 @@ describe("the hybrid park", () => {
       await waitFor(() => (h.entries("mcp-result").length === cases.length ? true : undefined))
       expect(h.entries("mcp-result").map((entry) => entry.result)).toEqual(
         cases.map(([, why]) => ({
-          content: [note(`vibe-agent: ${why}, so the whole list was refused and nothing ran.`)],
+          content: [
+            note(
+              `vibe-agent: ${why}. Nothing in the list ran. Send it again as \`{ calls: [{ tool: "<name>", input: { ... } }] }\`.`,
+            ),
+          ],
           isError: true,
         })),
       )
@@ -4670,15 +4689,15 @@ describe("the hybrid park", () => {
 
   const listed = (...rows: ReadonlyArray<readonly [tool: string, status: string, text: string]>) =>
     rows.flatMap(([tool, status, value], index) => [note(`[${index + 1}/${rows.length}] ${tool}: ${status}`), note(value)])
+  const NEXT = "Do the work that does not need it; if there is none, end your turn."
   const stillInBackground = (shellID: string) =>
-    `Still running in OpenCode's background as shell ${shellID}. Its result will arrive later as a message ` +
-    `<background-result kind="shell" id="${shellID}" …>. Do not run it again.`
+    `Still running in the background (shell ${shellID}). Do not run it again. Its result arrives later as a ` +
+    `message with id="${shellID}". ${NEXT}`
   const awaitingApproval = (tool: string) =>
-    `${tool} is waiting for the user's approval and has not started. Its result will arrive later as a message ` +
-    `<background-result …>. Do not call it again.`
+    `\`${tool}\` is waiting for the user's approval and has not run yet. Do not call it again. Its result arrives ` +
+    `later as a message. ${NEXT}`
   const notYetKnown = (tool: string) =>
-    `${tool} is still starting in OpenCode. Its result will arrive later as a message <background-result …>. ` +
-    `Do not call it again.`
+    `\`${tool}\` is still starting. Do not call it again. Its result arrives later as a message. ${NEXT}`
   const pending = (h: Harness, ...shellIDs: string[]) =>
     h.sessions.wakeIdsFor(SESSION, shellIDs.map((shellID) => `msg_${shellID}`))
 
@@ -5117,7 +5136,7 @@ describe("the hybrid park", () => {
     await h.ready()
     try {
       await h.drive({ prompt: userPrompt("hi"), tools: [shellTool(...fields)] })
-      expect(h.prompts()[0]!.includes("pass `background: true` to `tools.mcp_opencode_host.shell`")).toBe(offered)
+      expect(h.prompts()[0]!.includes("A slow command that ends: give `shell` `background: true`.")).toBe(offered)
     } finally {
       await h.dispose()
     }

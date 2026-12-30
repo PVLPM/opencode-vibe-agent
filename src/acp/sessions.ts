@@ -33,7 +33,7 @@ import {
   bridgeRefusal,
   hasField,
   parseMode,
-  SUBAGENT_STEER,
+  subagentSteer,
   type ApprovalMode,
   type SessionKind,
 } from "../config.ts"
@@ -414,7 +414,7 @@ const HEARD_LIMIT = 256
 const TOOL_EVENT_WAIT_MS = 5_000
 
 /** What a declined call answers Vibe (§4.6): D5's literal, on the MCP result and in the wake. */
-const REJECTED = "rejected by the user"
+const REJECTED = "rejected by the user. Do not call it again; carry on without it, or ask the user what to do."
 
 /**
  * How long a turn waits for the bridge's hello once a session is open (§4.6).
@@ -1140,19 +1140,28 @@ function listedCalls(
   advertised: ReadonlySet<string>,
 ): ReadonlyArray<{ readonly tool: string; readonly input: BridgeCall["input"] }> | string {
   const calls = isRecord(input) && Array.isArray(input.calls) ? input.calls : []
-  if (calls.length === 0) return "`parallel` takes a non-empty `calls` array"
+  if (calls.length === 0) return "`parallel` needs a non-empty `calls` array"
   const listed: Array<{ tool: string; input: BridgeCall["input"] }> = []
   for (const [index, entry] of calls.entries()) {
-    const name = `\`parallel\` call ${index + 1}`
-    const tool = isRecord(entry) ? entry.tool : undefined
-    if (!isRecord(entry) || !isString(tool)) return `${name} is not a \`{ tool, input }\` object`
+    const name = `call ${index + 1}`
+    if (!isRecord(entry) || !isString(entry.tool)) return `${name} is not a \`{ tool, input }\` object`
+    // The name as a program writes it is the same tool.
+    const tool = entry.tool.replace(PREFIXED, "")
+    if (Object.keys(entry).some((key) => key !== "tool" && key !== "input")) {
+      return `${name} has arguments beside \`input\`: put every argument of \`${tool}\` inside \`input\``
+    }
     if (entry.input !== undefined && !isRecord(entry.input)) return `${name} has an \`input\` that is not an object`
-    if (tool === PARALLEL_TOOL.name) return `${name} is \`parallel\` itself, which cannot nest`
-    if (!advertised.has(tool)) return `${name} names ${JSON.stringify(tool)}, which is not advertised in this session`
+    if (tool === PARALLEL_TOOL.name) return `${name} is \`parallel\` itself: list its calls in this list instead`
+    if (!advertised.has(tool)) {
+      return `${name} names ${JSON.stringify(tool)}, which is not a tool here. Use one of: ${[...advertised].filter((other) => other !== PARALLEL_TOOL.name).join(", ")}`
+    }
     listed.push({ tool, input: entry.input ?? {} })
   }
   return listed
 }
+
+/** A tool name written with the bridge's prefix. */
+const PREFIXED = new RegExp(`^(?:tools\\.)?${BRIDGE_PREFIX}[._]`)
 
 /** Whether a success event holds exactly what the continuation would: text, and nothing else. */
 function textOnly(outcome: Outcome): boolean {
@@ -1192,22 +1201,20 @@ const decodeRunningShell = Schema.decodeUnknownOption(
 
 /** What Vibe is told about a call the host has not finished (§4.6). */
 function unfinished(park: Park): string {
-  const later = "Its result will arrive later as a message"
+  const next = "Do the work that does not need it; if there is none, end your turn."
   if (park.shellID !== undefined) {
     return (
-      `Still running in OpenCode's background as shell ${park.shellID}. ${later} ` +
-      `<background-result kind="shell" id="${park.shellID}" …>. Do not run it again.`
+      `Still running in the background (shell ${park.shellID}). Do not run it again. Its result arrives later as a ` +
+      `message with id="${park.shellID}". ${next}`
     )
   }
   if (park.member?.detachable === true) {
-    const state = park.asking === true ? "waiting for the user's approval and has not started" : "still starting in OpenCode"
-    return `${park.tool} is ${state}. ${later} <background-result …>. Do not call it again.`
+    const state = park.asking === true ? "is waiting for the user's approval and has not run yet" : "is still starting"
+    return `\`${park.tool}\` ${state}. Do not call it again. Its result arrives later as a message. ${next}`
   }
   return (
-    `OpenCode is still running ${park.tool} as call ${park.toolCallId}: it is waiting for the user's ` +
-    `approval or for the tool to finish. ${later} ` +
-    `<background-result kind="tool" id="${park.toolCallId}" …>. Do not call ${park.tool} again for it; ` +
-    "end your turn unless your remaining work does not depend on it."
+    `\`${park.tool}\` is still running, or waiting for the user's approval. Do not call it again. Its result arrives ` +
+    `later as a message with id="${park.toolCallId}". ${next}`
   )
 }
 
@@ -5597,7 +5604,10 @@ export class Sessions {
         continue
       }
       seen.add(tool.name)
-      const steer = tool.name === "subagent" ? SUBAGENT_STEER : undefined
+      const steer =
+        tool.name === "subagent"
+          ? subagentSteer(passed.some((other) => other.name === "execute" && (allow.length === 0 || allow.includes("execute"))))
+          : undefined
       const description =
         steer === undefined
           ? tool.description
@@ -5984,7 +5994,8 @@ export class Sessions {
         call,
         transport,
         "not advertised",
-        `vibe-agent: the bridged call ${name} is not advertised in this session, so it was refused and nothing ran.`,
+        `vibe-agent: there is no tool ${name} here, so nothing ran. ` +
+          `Use one of: ${this.advertised(sessionID).map((tool) => tool.name).join(", ")}.`,
       )
       return
     }
@@ -5997,7 +6008,7 @@ export class Sessions {
         call,
         transport,
         "no live turn",
-        `vibe-agent: the bridged call ${call.tool} has no live Vibe turn in session ${sessionID} to carry it, so it was refused and nothing ran.`,
+        `vibe-agent: this turn is ending, so \`${call.tool}\` did not run. Do not call it again in this turn.`,
       )
       return
     }
@@ -6029,7 +6040,9 @@ export class Sessions {
     const advertised = this.advertised(sessionID)
     const calls = listedCalls(call.input, new Set(advertised.map((tool) => tool.name)))
     if (typeof calls === "string") {
-      const text = `vibe-agent: ${calls}, so the whole list was refused and nothing ran.`
+      const text =
+        `vibe-agent: ${calls}. Nothing in the list ran. Send it again as ` +
+        '`{ calls: [{ tool: "<name>", input: { ... } }] }`.'
       this.refuseCall(sessionID, call, transport, "invalid list", text)
       return
     }
@@ -6400,7 +6413,8 @@ export class Sessions {
     this.drop(park)
     const message =
       text ??
-      `vibe-agent: the bridged call \`${park.tool}\` (${park.toolCallId}) was abandoned (${reason}); its native execution is aborted with the step and any late result is discarded. Nothing may have run.`
+      `vibe-agent: \`${park.tool}\` (${park.toolCallId}) was stopped (${reason}) and its result is discarded. ` +
+        "It may not have run: check before you call it again."
     park.transport.reply(park.rpcId, {
       ok: false,
       isError: true,
@@ -6514,7 +6528,7 @@ export class Sessions {
     const seconds = (this.options.backgroundAfterMs ?? BACKGROUND_AFTER_MS) / 1_000
     const text =
       `vibe-agent: the bridged call ${park.tool} (${park.toolCallId}) was not started within ${seconds} s; ` +
-      `nothing ran.`
+      `nothing ran. Call it again if it is still needed.`
     this.declined(park, text, "not started")
     this.options.notify?.("warning", text)
   }
@@ -6592,7 +6606,7 @@ export class Sessions {
         this.declined(
           park,
           `vibe-agent: ${park.tool} (${park.toolCallId}) was stopped because the user declined another call of ` +
-            "the same step; it may have partly run.",
+            "the same step; it may have partly run. Check before you call it again.",
           "stopped by a declined call",
         )
       } else this.onAbandon(park, "stopped in OpenCode")
@@ -7496,8 +7510,8 @@ function refused(update: Notification): boolean {
  */
 function strayRefused(tool: string): string {
   return (
-    `Vibe tried its own \`${tool}\`. Vibe's own tools are off here; ` +
-    `the model was told to use OpenCode's tools.`
+    `Vibe tried its own \`${tool}\`, which is off here, so nothing ran. ` +
+    "Use OpenCode's tools from `run_typescript`."
   )
 }
 
