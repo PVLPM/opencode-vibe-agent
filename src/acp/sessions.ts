@@ -23,7 +23,6 @@ import {
   BACKGROUND_SOURCES,
   BRIDGE_PREFIX,
   COMPACT_COMMAND,
-  NATIVE_TOOL_NAMES,
   OPENCODE_META_TOOLS,
   PARALLEL_TOOL,
   PROVIDER_ID,
@@ -34,10 +33,9 @@ import {
   bridgeRefusal,
   hasField,
   parseMode,
-  toolSteer,
+  subagentSteer,
   type ApprovalMode,
   type SessionKind,
-  type ToolMode,
 } from "../config.ts"
 import { sanitize } from "../redact.ts"
 import type { NoticeOptions } from "../notify.ts"
@@ -68,7 +66,7 @@ import {
   type BridgeTool,
   type BridgeTransport,
 } from "./bridge.ts"
-import { answer, decide, map, saveFor, type AnnouncedCall, type Assert, type AssertRequest } from "./permission.ts"
+import { answer, decide, map, type AnnouncedCall, type Assert, type AssertRequest } from "./permission.ts"
 import { answerOf, mapElicitation } from "./elicitation.ts"
 import type { FormBridge, FormSource, FormSurface } from "./forms.ts"
 import { instructionSources } from "../model/instructions.ts"
@@ -78,6 +76,7 @@ import {
   NOTICE,
   ACP_IMAGE_TYPES,
   canonicalBase64,
+  backgroundWork,
   commandPrompt,
   content,
   decodedBytes,
@@ -320,7 +319,7 @@ export interface SessionOptions {
   /**
    * The host tools to bridge into Vibe (ARCHITECTURE §4.6). Absent means off: no
    * bridge, no park, no hooks. An empty array means automatic — whatever the host
-   * passes, minus `NATIVE_TOOL_NAMES` — and a non-empty array is an allowlist.
+   * passes — and a non-empty array is an allowlist.
    *
    * Note this is the *opposite* of the `hostTools` plugin option, where `[]` is the off
    * switch: the plugin never forwards that value, it resolves it to absent before this
@@ -330,13 +329,7 @@ export interface SessionOptions {
   /** How the private bridge is run; required when `hostTools` is set. */
   readonly bridge?: BridgeOptions
   /**
-   * Which tool set every session of this instance runs with (ARCHITECTURE §4.6). One child
-   * serves one mode: its environment is fixed at spawn, so a mode is a decision about the
-   * process, never a per-turn one.
-   */
-  readonly toolMode: ToolMode
-  /**
-   * Why `"opencode"` mode has no bridge (its `hostTools` option is off, or no JavaScript
+   * Why there is no bridge (its `hostTools` option is off, or no JavaScript
    * runtime runs the script). Absent while the bridge is expected: a session that never gets
    * a hello refuses on that instead.
    */
@@ -347,14 +340,6 @@ export interface SessionOptions {
    * is the explicit job-less opt-in. POSIX ignores it either way.
    */
   readonly containment?: "job" | "taskkill"
-  /**
-   * The host's permission surface (`ctx.permission.reply`), used to reject the
-   * one request an ask on a parked bridged call published, as soon as it is
-   * published (ARCHITECTURE §4.6). `permission.allows` is not forwarded to
-   * plugins, and the event names the request it is about, so nothing else is
-   * needed to answer exactly that one.
-   */
-  readonly permissionWatch?: PermissionWatch
   /**
    * Where a session asks for OpenCode's form surface (ARCHITECTURE §4.7). The
    * source answers with a bridge when this activation proved it is the same
@@ -373,14 +358,16 @@ export interface SessionOptions {
    */
   readonly backgroundAfterMs?: number
   /**
-   * How long `"opencode"` mode keeps a stream open for the host's first event about a call it
+   * How long a step keeps its stream open for the host's first event about a call it
    * carries, before closing it at the call (§4.6). A test seam like `cancelSettleMs`.
    */
   readonly toolEventWaitMs?: number
   /** `PARALLEL_GRACE_MS`, as a test seam like `cancelSettleMs`. */
   readonly parallelGraceMs?: number
+  /** `SHELL_FOREGROUND_MS`, as a test seam like `cancelSettleMs`. */
+  readonly shellForegroundMs?: number
   /**
-   * How long `"opencode"` mode waits for the bridge's hello once a session opens (§4.6);
+   * How long a turn waits for the bridge's hello once a session opens (§4.6);
    * absent uses `BRIDGE_HELLO_GRACE_MS`. A test seam in the same way as `cancelSettleMs`.
    */
   readonly bridgeHelloGraceMs?: number
@@ -404,11 +391,6 @@ export interface SyntheticMessage {
   readonly resume: boolean
 }
 
-/** The forwarded slice of the host's permission domain. */
-export interface PermissionWatch {
-  reply(sessionID: string, requestID: string, decision: "reject", message?: string): Promise<void>
-}
-
 /** How long `session/cancel` gets before the tree is retired. */
 const CANCEL_SETTLE_MS = 5_000
 
@@ -418,6 +400,13 @@ const CANCEL_SETTLE_MS = 5_000
  * injection takes up to ~1.9 s, so 45 s keeps a 15 s margin.
  */
 const BACKGROUND_AFTER_MS = 45_000
+
+/**
+ * The longest a `shell` call of its own stays in the foreground (§4.6): OpenCode then moves the
+ * command to its background, which settles the call and lets the step end. Under
+ * `BACKGROUND_AFTER_MS`, so the move comes before the plugin's own answer.
+ */
+const SHELL_FOREGROUND_MS = 40_000
 
 /**
  * How long a `parallel` reply waits, after the first result, for the calls that finish just
@@ -435,10 +424,10 @@ const HEARD_LIMIT = 256
 const TOOL_EVENT_WAIT_MS = 5_000
 
 /** What a declined call answers Vibe (§4.6): D5's literal, on the MCP result and in the wake. */
-const REJECTED = "rejected by the user"
+const REJECTED = "rejected by the user. Do not call it again; carry on without it, or ask the user what to do."
 
 /**
- * How long `"opencode"` mode waits for the bridge's hello once a session is open (§4.6).
+ * How long a turn waits for the bridge's hello once a session is open (§4.6).
  * The hello is not ordered against `session/new`'s answer: Vibe can answer that request
  * before its background MCP discovery spawns the bridge, so the wait covers the loaded
  * host's process spawn and pipe connect. The bridge's own `HOLD_MS` in `src/bridge.mjs`
@@ -633,7 +622,7 @@ interface Live {
    * the host closed the stream it was writing to.
    */
   detached: boolean
-  /** The host calls the open stream carries, which `"opencode"` mode ends it with (§4.6). */
+  /** The host calls the open stream carries, which the step ends with (§4.6). */
   readonly step: Set<Park>
   /** Every call of this turn, by ACP call id: announced, consumed and settled. */
   readonly calls: Map<string, Call>
@@ -644,6 +633,8 @@ interface Live {
   seen?: Seen
   /** Set once Vibe showed it took this prompt: evidence, or a successful response. */
   accepted?: boolean
+  /** The background list still owed once this prompt is accepted. */
+  background?: string
   /** The accepted-message count this prompt leaves behind, when the count is known. */
   messages?: number
   /** The journal coverage this accepted prompt leaves behind, when it is known. */
@@ -681,7 +672,7 @@ interface Live {
   stop?: Promise<void>
   /**
    * The error this turn owes a session even though its fence swallowed it: a native Vibe
-   * call that ran in `"opencode"` mode. A plain cancel leaves it absent, so a turn the user
+   * call that ran. A plain cancel leaves it absent, so a turn the user
    * ended stays silent, and a turn this plugin stopped still says why.
    */
   violation?: Refused
@@ -885,6 +876,8 @@ interface Entry {
   checkpoint?: {
     readonly seen: Seen
     readonly users: ReadonlyArray<{ readonly text: string; readonly images: ReadonlyArray<ImageBlock> }>
+    /** The pending notification ids the compaction request held (§3.9). */
+    readonly wakes: ReadonlyArray<string>
   }
   /**
    * The checkpoint this session's Vibe session was last compacted for (§3.3): Vibe is asked
@@ -935,6 +928,11 @@ interface Entry {
    * the context, which is what `systemSentAt` tells apart from a block sent after it.
    */
   compactions?: number
+  /**
+   * OpenCode's background list this Vibe session has not been sent yet: a command opened the
+   * prompt after the checkpoint (§3.4). Memory only.
+   */
+  background?: string
   /** The `compactions` count at which `system` was sent to the session. */
   systemSentAt?: number
   /**
@@ -1040,9 +1038,6 @@ interface Park {
   readonly toolCallId: string
   /** The native tool name, e.g. `subagent`. */
   readonly tool: string
-  /** The OpenCode action the native tool asserts at execution. */
-  readonly action: string
-  readonly resources: ReadonlyArray<string>
   readonly input: unknown
   readonly transport: BridgeTransport
   /**
@@ -1054,7 +1049,7 @@ interface Park {
    * told the result will arrive as a message, and it does, as a wake keyed by `toolCallId`.
    */
   /**
-   * `answered` is `"opencode"` mode's call that Vibe already has its result for, from the host's
+   * `answered` is a call Vibe already has its result for, from the host's
    * own tool event, kept so the continuation that repeats the result is recognised.
    */
   state: "waiting" | "injected" | "background" | "answered" | "resolved" | "failed"
@@ -1073,7 +1068,11 @@ interface Park {
   asking?: boolean
   /** Set on a call of a `parallel` list. */
   member?: Member
-  /** The background command this call of a list started: its end is the call's result. */
+  /** A `shell` call whose command OpenCode can run on without it: `background` is in the host's schema. */
+  detachable?: boolean
+  /** Its input was changed here so that the command goes to the background: a start is not its result. */
+  converted?: boolean
+  /** The background command this call started: OpenCode reports its end. */
   shellID?: string
   /** Whether the user declined that request, which is what makes a failure a decline. */
   declined?: boolean
@@ -1117,10 +1116,6 @@ interface Batch {
 interface Member {
   readonly batch: Batch
   readonly index: number
-  /** A `shell` call whose host schema has `background`: its command goes on without the reply. */
-  readonly detachable: boolean
-  /** Handed over with `background: true` here, so the start is not its result. */
-  readonly converted: boolean
 }
 
 /** What one of the host's tool events says became of a call. */
@@ -1164,19 +1159,28 @@ function listedCalls(
   advertised: ReadonlySet<string>,
 ): ReadonlyArray<{ readonly tool: string; readonly input: BridgeCall["input"] }> | string {
   const calls = isRecord(input) && Array.isArray(input.calls) ? input.calls : []
-  if (calls.length === 0) return "`parallel` takes a non-empty `calls` array"
+  if (calls.length === 0) return "`parallel` needs a non-empty `calls` array"
   const listed: Array<{ tool: string; input: BridgeCall["input"] }> = []
   for (const [index, entry] of calls.entries()) {
-    const name = `\`parallel\` call ${index + 1}`
-    const tool = isRecord(entry) ? entry.tool : undefined
-    if (!isRecord(entry) || !isString(tool)) return `${name} is not a \`{ tool, input }\` object`
+    const name = `call ${index + 1}`
+    if (!isRecord(entry) || !isString(entry.tool)) return `${name} is not a \`{ tool, input }\` object`
+    // The name as a program writes it is the same tool.
+    const tool = entry.tool.replace(PREFIXED, "")
+    if (Object.keys(entry).some((key) => key !== "tool" && key !== "input")) {
+      return `${name} has arguments beside \`input\`: put every argument of \`${tool}\` inside \`input\``
+    }
     if (entry.input !== undefined && !isRecord(entry.input)) return `${name} has an \`input\` that is not an object`
-    if (tool === PARALLEL_TOOL.name) return `${name} is \`parallel\` itself, which cannot nest`
-    if (!advertised.has(tool)) return `${name} names ${JSON.stringify(tool)}, which is not advertised in this session`
+    if (tool === PARALLEL_TOOL.name) return `${name} is \`parallel\` itself: list its calls in this list instead`
+    if (!advertised.has(tool)) {
+      return `${name} names ${JSON.stringify(tool)}, which is not a tool here. Use one of: ${[...advertised].filter((other) => other !== PARALLEL_TOOL.name).join(", ")}`
+    }
     listed.push({ tool, input: entry.input ?? {} })
   }
   return listed
 }
+
+/** A tool name written with the bridge's prefix. */
+const PREFIXED = new RegExp(`^(?:tools\\.)?${BRIDGE_PREFIX}[._]`)
 
 /** Whether a success event holds exactly what the continuation would: text, and nothing else. */
 function textOnly(outcome: Outcome): boolean {
@@ -1186,17 +1190,6 @@ function textOnly(outcome: Outcome): boolean {
     outcome.content.length > 0 &&
     outcome.content.every((part) => part.type === "text")
   )
-}
-
-/**
- * How a bridged tool's resource is read (ARCHITECTURE §4.6): the input field that names
- * it, and what to report when that field is absent. Used only for the unattended-ask
- * diagnostic and for matching `permission.asked`; admission itself reads no policy.
- * `subagent` names the agent it was asked to run — `general`, OpenCode's plain child,
- * when it named none — and every other tool names itself.
- */
-const RESOURCE_FIELDS: Readonly<Record<string, { readonly field: string; readonly fallback?: string }>> = {
-  subagent: { field: "agent", fallback: "general" },
 }
 
 /** MCP's own tool-name rule: what Vibe can announce back to the model. */
@@ -1211,6 +1204,9 @@ function hasMedia(content: RequestContent): boolean {
 
 /** A string value, decoded rather than probed. */
 const isString: (value: unknown) => value is string = Schema.is(Schema.String)
+
+/** A number, decoded rather than probed. */
+const isNumber = Schema.is(Schema.Number)
 
 /** A JSON object: not `null`, not an array. */
 const isRecord = Schema.is(Schema.Record(Schema.String, Schema.Unknown))
@@ -1227,22 +1223,22 @@ const decodeRunningShell = Schema.decodeUnknownOption(
 
 /** What Vibe is told about a call the host has not finished (§4.6). */
 function unfinished(park: Park): string {
-  const later = "Its result will arrive later as a message"
+  const next = "Do the work that does not need it; if there is none, end your turn."
   if (park.shellID !== undefined) {
     return (
-      `Still running in OpenCode's background as shell ${park.shellID}. ${later} ` +
-      `<background-result kind="shell" id="${park.shellID}" …>. Do not run it again.`
+      `Still running in the background (shell ${park.shellID}). Do not run it again. Its result arrives later as a ` +
+      `message with id="${park.shellID}". ${next}`
     )
   }
-  if (park.member?.detachable === true) {
-    const state = park.asking === true ? "waiting for the user's approval and has not started" : "still starting in OpenCode"
-    return `${park.tool} is ${state}. ${later} <background-result …>. Do not call it again.`
+  if (park.member !== undefined && park.detachable === true) {
+    const state = park.asking === true ? "is waiting for the user's approval and has not run yet" : "is still starting"
+    return `\`${park.tool}\` ${state}. Do not call it again. Its result arrives later as a message. ${next}`
   }
+  // A `shell` command may move to the background, and then reports under OpenCode's own shell id.
+  const id = park.detachable === true ? "" : ` with id="${park.toolCallId}"`
   return (
-    `OpenCode is still running ${park.tool} as call ${park.toolCallId}: it is waiting for the user's ` +
-    `approval or for the tool to finish. ${later} ` +
-    `<background-result kind="tool" id="${park.toolCallId}" …>. Do not call ${park.tool} again for it; ` +
-    "end your turn unless your remaining work does not depend on it."
+    `\`${park.tool}\` is still running, or waiting for the user's approval. Do not call it again. Its result arrives ` +
+    `later as a message${id}. ${next}`
   )
 }
 
@@ -1869,8 +1865,6 @@ export class Sessions {
    * capability, and no session may declare a server nothing is listening on.
    */
   private bridge?: Bridge
-  /** The tool set this instance's children run with (§4.6); one child serves one mode. */
-  private readonly mode: ToolMode
   /**
    * Sessions whose bridge has said hello (§4.6): the pipe is bound and the tool list handed
    * over. Kept for the instance's life, because a reopened session reuses the same child's
@@ -2047,16 +2041,8 @@ export class Sessions {
    */
   private spareWanted = false
   private readonly options: SessionOptions
-  /**
-   * `"opencode"` mode with the bridge it needs: the one branch point the hybrid park hangs
-   * off (§4.6). Read once, because the mode is a decision about the child, and a `"vibe"`
-   * session must behave exactly as it did before the hybrid existed.
-   */
-  private readonly hybrid: boolean
-
   constructor(options: SessionOptions) {
     this.options = options
-    this.mode = options.toolMode
     if (options.hostTools !== undefined) {
       if (!options.bridge) throw new Error("vibe-agent: `hostTools` is set but no bridge runtime was provided")
       this.bridge = new Bridge(options.bridge, {
@@ -2066,7 +2052,6 @@ export class Sessions {
         onClose: (transport) => this.onBridgeClose(transport),
       })
     }
-    this.hybrid = options.toolMode === "opencode" && this.bridge !== undefined
   }
 
   /** The last title Vibe reported for this OpenCode session (§3.3). */
@@ -2369,25 +2354,23 @@ export class Sessions {
    * What a new session's system block opens with: the identity paragraph every seed
    * carries, then the bridge note while the bridge is on (§4.6). With no bridge there is
    * nothing to reach, so naming those tools would name tools the session does not have.
-   * `"opencode"` mode's note names the set advertised right now, with the call form, because a name
-   * the model does not already hold is one it would look up or guess, and a guess at the top level
-   * is refused.
+   * The note names the set advertised right now, with the call form, because a name the model does
+   * not already hold is one it would look up or guess, and a guess at the top level is refused.
    */
   private seedNote(sessionID: string): string {
     if (this.bridge === undefined) return VIBE_IDENTITY
     // Sorted, so a host that reorders the tools it offers renders the same note, and the
     // block that note belongs to is not read as changed (§3.2).
     const tools = [...this.advertised(sessionID)].sort((a, b) => (a.name < b.name ? -1 : 1))
-    return `${VIBE_IDENTITY}\n${bridgeNote(this.mode, tools, this.skill)}`
+    return `${VIBE_IDENTITY}\n${bridgeNote(tools, this.skill)}`
   }
 
   /**
    * The bridged skill loader a seed's forwarded system block names (§4.6): OpenCode's own
-   * catalogue points at its `skill` tool, which the `"opencode"` child does not have. `"vibe"`
-   * mode keeps Vibe's own loader, and a request that did not carry `skill` has none to name.
+   * catalogue points at its `skill` tool, which the child does not have. A request that did not
+   * carry `skill` has none to name.
    */
   private skillTool(sessionID: string): string | undefined {
-    if (this.mode !== "opencode") return undefined
     const offered = this.advertised(sessionID).some((tool) => tool.name === "skill")
     return offered ? `${BRIDGE_PREFIX}.skill` : undefined
   }
@@ -2446,9 +2429,9 @@ export class Sessions {
     const sources = instructionSources(this.options.launcher.env, entry.cwd, entry.trust)
     const skillTool = this.skillTool(entry.sessionID)
     // The same loader the seed's block names, so a re-sent catalogue points at the tool the
-    // session can call (§4.6). A bare opencode-mode request's note is the one block it renders,
+    // session can call (§4.6). A bare request's note is the one block it renders,
     // so the seed records it and a later turn re-sends it when it changed or was compacted away.
-    const block = systemBlock(prompt, sources, note, skillTool, this.mode === "opencode")
+    const block = systemBlock(prompt, sources, note, skillTool)
     if (block === undefined) return sent
     const hash = textHash(block)
     const noteOnly = block === noteBlock(note, skillTool)
@@ -2575,7 +2558,7 @@ export class Sessions {
       this.note("compaction.unplaced", { sessionID, delivered: entry.seen.count, reason: "not-extended" })
       return
     }
-    entry.checkpoint = { seen: entry.seen, users: messages.slice(entry.seen.count) }
+    entry.checkpoint = { seen: entry.seen, users: messages.slice(entry.seen.count), wakes: folded }
     this.note("compaction.observed", {
       sessionID,
       delivered: entry.seen.count,
@@ -2594,14 +2577,14 @@ export class Sessions {
       )
     }
     this.launchable(input.sessionID)
-    // `"opencode"` mode's tools are all bridged ones (§4.6): a bridge that is not there leaves
-    // the session with nothing to call, so the turn is refused before a child is spawned, and
-    // the sentence names the cause and the mode that needs no bridge at all.
-    if (this.mode === "opencode" && this.bridge === undefined) {
+    // Every tool is a bridged one (§4.6): a bridge that is not there leaves the session with
+    // nothing to call, so the turn is refused before a child is spawned, and the sentence names
+    // the cause.
+    if (this.bridge === undefined) {
       throw this.refuseBridge(this.options.bridgeUnavailable ?? "the bridge is not running")
     }
     // What the host offered this request; the bridge advertises the same set.
-    if (this.bridge !== undefined && input.tools !== undefined) {
+    if (input.tools !== undefined) {
       this.tools.set(input.sessionID, input.tools)
       this.note("tools.received", { sessionID: input.sessionID, tools: input.tools.map((tool) => tool.name) })
       // Delegation follows the host: a request that carries no `subagent` leaves this
@@ -2623,19 +2606,17 @@ export class Sessions {
     // a tool result in any earlier message is history, not a continuation, and a
     // steer promoted into the running turn is recorded as a user message after the
     // just-written tool result.
-    if (this.bridge !== undefined) {
-      const parks = this.parksToResolve(input.sessionID, input.prompt)
-      if (parks.length > 0) return this.attach(input, parks)
-      const late = hostResultIds(input.prompt)
-      // A turn still running behind a closed stream takes this request instead: it may hold
-      // output, or a call waiting for a stream.
-      const detached = this.hybrid && this.entries.get(input.sessionID)?.live?.detached === true
-      if (late.length > 0 && !detached) return this.discardLate(input, late)
-      // A request that meets a turn whose stream already ended at a park is attached to that
-      // turn, never queued behind it: the turn is still running in Vibe, and this request is
-      // where its output goes (§4.6).
-      if (this.hybrid && this.meetsDetached(input)) return this.attach(input, [])
-    }
+    const parks = this.parksToResolve(input.sessionID, input.prompt)
+    if (parks.length > 0) return this.attach(input, parks)
+    const late = hostResultIds(input.prompt)
+    // A turn still running behind a closed stream takes this request instead: it may hold
+    // output, or a call waiting for a stream.
+    const detached = this.entries.get(input.sessionID)?.live?.detached === true
+    if (late.length > 0 && !detached) return this.discardLate(input, late)
+    // A request that meets a turn whose stream already ended at a park is attached to that
+    // turn, never queued behind it: the turn is still running in Vibe, and this request is
+    // where its output goes (§4.6).
+    if (this.meetsDetached(input)) return this.attach(input, [])
     this.note("turn.queued", { sessionID: input.sessionID })
     return this.serialised(input.sessionID, () => this.turn(input))
   }
@@ -3314,6 +3295,16 @@ export class Sessions {
                 : "lineage-moved"
         : undefined
     if (checkpoint) {
+      // A result the request no longer shows was folded into the checkpoint. It stays pending,
+      // and after a reload it must again not keep an idle child (§3.9).
+      for (const id of this.pendingWakes.get(sessionID) ?? []) {
+        if (input.messageIds?.includes(id) === false) this.summarised.add(id)
+      }
+      // One Vibe never had travels in `behind`, so this prompt is the one that delivers it.
+      if (continues) {
+        const folded = witnessed.wakes.filter((id) => this.pendingWakes.get(sessionID)?.has(id))
+        if (folded.length > 0) wakes = [...new Set([...(wakes ?? []), ...folded])]
+      }
       this.note("compaction.planned", {
         sessionID,
         delivered: entry.seen?.count ?? 0,
@@ -3369,9 +3360,6 @@ export class Sessions {
           sources(entry.trust),
           this.seedNote(sessionID),
           this.skillTool(sessionID),
-          // Only this mode denies the session its own tools, so only it owes a bare request the
-          // note that says how a call reaches one (§4.6).
-          this.mode === "opencode",
         ).seed,
       catchUp,
       foreign: carried,
@@ -4085,7 +4073,7 @@ export class Sessions {
         client = await this.connection(entry, live)
         opened = await this.open(client, entry, live)
       }
-      // The session is open; `"opencode"` mode needs its bridge to have said hello before a
+      // The session is open; the bridge has to have said hello before a
       // prompt can be sent, because that hello is what the tools arrived on (§4.6).
       await this.requireBridge(entry, client, live)
       // A row storage still marks in flight is reconciled against the replay this
@@ -4130,6 +4118,10 @@ export class Sessions {
         const fresh = carried.filter((block) => entry.heard?.includes(hash([block])) !== true)
         carried.splice(0, carried.length, ...fresh)
       }
+      // The jobs OpenCode listed as running are sent once to a session that continues past the
+      // checkpoint, unless the checkpoint itself is what is sent (§3.4).
+      let owed = plan.seedSession ? undefined : entry.background
+      if (plan.checkpoint) owed = carried.length === 0 ? undefined : backgroundWork(plan.all[0]!)
       // A witnessed checkpoint that swallowed nothing and has no ask after it still has
       // one message to deliver: the checkpoint itself, which is what the host now shows in
       // place of the history Vibe already holds (§3.4). Without it the request adds no user
@@ -4138,6 +4130,9 @@ export class Sessions {
       // A command prompt must open with the command for Vibe to run it (§3.2), so it carries
       // no system block; the re-send waits for the prompt after it.
       const command = plan.seedSession ? undefined : commandPrompt(carried)
+      const listed = command === undefined && carried.length > 0 ? owed : undefined
+      live.background = listed === undefined ? owed : undefined
+      if (listed !== undefined) carried.unshift(listed)
       // The system content OpenCode applies on every request reaches Vibe again only when it
       // changed, or when a compaction may have dropped it (§3.2, §3.3).
       const text = this.systemText(entry, live, input.prompt, plan, carried, command)
@@ -4299,6 +4294,7 @@ export class Sessions {
       const taken = live.accepted === true && !spent
       if (taken) this.commitWakes(entry, live)
       if (taken && live.covers !== undefined) entry.covers = [...live.covers]
+      if (taken) entry.background = live.background
       // The block this prompt carried belongs to the session only when Vibe took the prompt:
       // a refused, fenced or unproven turn left it nothing, so the retry sends it again. The
       // count it was sent at is kept too, so a compaction that landed during the turn is not
@@ -4905,7 +4901,7 @@ export class Sessions {
    * suppressed; its cumulative usage becomes the baseline (§3.6).
    */
   /**
-   * `"opencode"` mode's one fence over the bridge (§4.6): every tool the model has is an
+   * The one fence over the bridge (§4.6): every tool the model has is an
    * `mcp_opencode_host.*` tool, so a bridge that never said hello leaves the session with none.
    * The wait is bounded at the grace and paid once per session — Vibe can answer before its
    * background MCP discovery spawns the bridge, so the hello is not ordered against that answer
@@ -4914,7 +4910,7 @@ export class Sessions {
    * it so only the child that is still current can record a miss.
    */
   private async requireBridge(entry: Entry, client: AcpClient, live: Live): Promise<void> {
-    if (this.mode !== "opencode" || this.hellos.has(entry.sessionID)) return
+    if (this.hellos.has(entry.sessionID)) return
     if (this.unheard.has(entry.sessionID)) {
       throw this.refuseBridge("the bridge did not say hello after `session/new`")
     }
@@ -4957,7 +4953,7 @@ export class Sessions {
     return refusal
   }
 
-  /** The one refusal `"opencode"` mode raises. */
+  /** The refusal a turn earns when the bridge cannot serve it. */
   private refuseBridge(cause: string): Refused {
     return this.refuse(bridgeRefusal(cause))
   }
@@ -5035,6 +5031,7 @@ export class Sessions {
     // A checkpoint is a fact about the session being dropped: the seeded session carries
     // the host's text as a prompt instead, and is compacted for none of it (§3.4).
     entry.checkpoint = undefined
+    entry.background = undefined
     entry.mirrored = undefined
     entry.compactedSeen = undefined
     entry.compacted = undefined
@@ -5595,16 +5592,16 @@ export class Sessions {
   }
 
   /**
-   * Whether this call is one `"opencode"` mode has no place for: any native Vibe tool but
-   * the two meta tools, a denial or a success alike. A bridged name is never one, so the
-   * ask path can judge a call before `track` has told the two apart.
+   * Whether this call is one of Vibe's own tools, which are switched off: any native tool but the
+   * two meta tools, a denial or a success alike. A bridged name is never one, so the ask path can
+   * judge a call before `track` has told the two apart.
    */
   private isStray(tool: string): boolean {
-    return this.mode === "opencode" && !OPENCODE_META_TOOLS.has(tool) && !this.isBridged(tool)
+    return !OPENCODE_META_TOOLS.has(tool) && !this.isBridged(tool)
   }
 
   /**
-   * A native Vibe call in `"opencode"` mode, where Vibe's own tools are off. At its first
+   * A native Vibe call, while Vibe's own tools are off. At its first
    * sighting it is indistinguishable from one on its way to a refusal — `in_progress`, no
    * permission ask — so it is judged here, where the outcome says which it was.
    * A refusal is the model's mistake and costs the call a failed part: either the policy's
@@ -5630,39 +5627,14 @@ export class Sessions {
    * ones an explicit allowlist excludes. Empty is a legitimate answer — a first turn that passed
    * no tools advertises none — and there is no fallback list: what the host does not pass, Vibe
    * cannot call.
-   *
-   * `"vibe"` mode also drops the tools Vibe already has natively, because there the two sets
-   * meet and a duplicate would give the model two ways to do one thing; `"opencode"` mode keeps
-   * them, because its child environment switches Vibe's own off and the host's version is then
-   * the only one (§4.6).
-   *
-   * The host's `question` is dropped in `"vibe"` mode only, and only when this session really has
-   * the native tool: a child that advertised `elicitation.form` answers Vibe's own
-   * `ask_user_question` in OpenCode's question dock, so bridging `question` beside it would offer
-   * the model a second, 60 s-bound copy of the same user input (§4.7). An explicit `hostTools`
-   * list is the operator's decision and is left alone.
    */
   private advertised(sessionID: string): BridgeTool[] {
     const passed = this.tools.get(sessionID) ?? []
     const allow = this.options.hostTools ?? []
-    const exclusive = this.mode === "vibe"
     const seen = new Set<string>()
     const tools: BridgeTool[] = []
     for (const tool of passed) {
       if (tool.name.length === 0 || seen.has(tool.name)) continue
-      if (exclusive && NATIVE_TOOL_NAMES.has(tool.name)) continue
-      // Automatic mode drops `question` while this session's child can ask natively; an
-      // explicit list is left as the operator wrote it, and `"opencode"` mode has no native
-      // ask to prefer (§4.7).
-      if (
-        exclusive &&
-        allow.length === 0 &&
-        tool.name === "question" &&
-        this.entries.get(sessionID)?.forms !== undefined
-      ) {
-        this.skip(sessionID, tool.name, "the native question tool is served by form elicitation")
-        continue
-      }
       if (allow.length > 0 && !allow.includes(tool.name)) continue
       // One unusable descriptor would otherwise cost the whole list, so it is skipped on
       // its own — loudly, because the model simply never sees that tool.
@@ -5675,10 +5647,10 @@ export class Sessions {
         continue
       }
       seen.add(tool.name)
-      // A tool whose capability Vibe also has natively is steered in its own description,
-      // because the model chooses between the two by what it reads here — and `"opencode"`
-      // mode has no second tool to choose, so it steers only what both modes need said.
-      const steer = toolSteer(tool.name, this.mode)
+      const steer =
+        tool.name === "subagent"
+          ? subagentSteer(passed.some((other) => other.name === "execute" && (allow.length === 0 || allow.includes("execute"))))
+          : undefined
       const description =
         steer === undefined
           ? tool.description
@@ -5697,9 +5669,9 @@ export class Sessions {
     return tools
   }
 
-  /** Whether this plugin's `parallel` is this session's: `"opencode"` mode, and no host tool of that name. */
+  /** Whether this plugin's `parallel` is this session's: no host tool of that name. */
   private offersParallel(sessionID: string): boolean {
-    return this.hybrid && !(this.tools.get(sessionID) ?? []).some((tool) => tool.name === PARALLEL_TOOL.name)
+    return !(this.tools.get(sessionID) ?? []).some((tool) => tool.name === PARALLEL_TOOL.name)
   }
 
   /** Says once per session why one host tool is not advertised. */
@@ -5715,7 +5687,7 @@ export class Sessions {
     const tools = this.advertised(sessionID)
     this.note("tools.advertised", { sessionID, tools: tools.map((tool) => tool.name) })
     transport.tools(tools)
-    // `"opencode"` mode's fence reads this (§4.6): until a hello, the session has no tools.
+    // The bridge fence reads this (§4.6): until a hello, the session has no tools.
     this.hellos.add(sessionID)
     const due = this.unheard.get(sessionID)
     if (due !== undefined) this.note("bridge.hello-late", { sessionID, lateMs: Math.max(0, Date.now() - due) })
@@ -5771,7 +5743,7 @@ export class Sessions {
     for (const call of live.calls.values()) {
       if (call.settled || call.bridged) continue
       call.settled = true
-      // Announced and never settled still means it started, which in `"opencode"` mode is
+      // Announced and never settled still means it started, which is
       // the configuration error a call that ran leaves (D4).
       if (this.isStray(call.tool)) {
         this.stray(live, call, false)
@@ -5821,7 +5793,7 @@ export class Sessions {
   // --------------------------------------------------------------- permissions
 
   /**
-   * One ask, relayed to OpenCode's own actions and asserted through the public
+   * One ask, admitted for a bridged tool and otherwise asserted through the public
    * Effect entry, with the session's effective agent. Anything unmapped or
    * mismatched is answered cancelled; a granted request is `allow_once`, a denied
    * one is `reject_once`, and a plain rejection also stops the step.
@@ -5829,7 +5801,7 @@ export class Sessions {
   private async permission(entry: Entry, request: PermissionRequest): Promise<PermissionAnswer> {
     const live = entry.live
     if (!live || live.closing.value || live.fenced.value) return "cancelled"
-    const bare = { request, acpSessionId: entry.vibeSessionId ?? "", calls: live.calls, location: entry.cwd }
+    const bare = { request, acpSessionId: entry.vibeSessionId ?? "", calls: live.calls }
     const bridge = this.bridge
     const mapping =
       bridge === undefined
@@ -5843,14 +5815,15 @@ export class Sessions {
     // A request consumes its announcement: a second ask for the same call can
     // never be mapped again.
     if (call) call.consumed = true
-    // A native tool asking in `"opencode"` mode is the configuration error a call that ran
-    // is, one step earlier: nothing about it may reach the user's approval flow, and the turn
-    // stops here rather than at the call's terminal update (D4, §4.6). The announcement is
-    // what names the tool, so a bridged or meta call never lands here.
-    if (call !== undefined && this.isStray(call.tool)) {
-      this.note("permission.stray", { sessionID: entry.sessionID, tool: call.tool })
-      if (live.violation === undefined) live.violation = this.refuse(strayAsked(call.tool))
-      void this.fence(live, `native ${call.tool} asked`)
+    // A native tool asking is the configuration error a call that ran is, one step
+    // earlier: nothing about it may reach the user's approval flow, and the turn
+    // stops here rather than at the call's terminal update (D4, §4.6). The announcement
+    // names the tool, or the request itself does when nothing announced it.
+    const tool = call?.tool ?? (mapping.kind === "assert" ? mapping.tool : undefined)
+    if (tool !== undefined && this.isStray(tool)) {
+      this.note("permission.stray", { sessionID: entry.sessionID, tool })
+      if (live.violation === undefined) live.violation = this.refuse(strayAsked(tool))
+      void this.fence(live, `native ${tool} asked`)
       return answer(request.options, "rejected")
     }
     if (mapping.kind === "refuse") {
@@ -5868,20 +5841,17 @@ export class Sessions {
     }
     // No `source` is sent: the host uses it to attribute a rejection to the
     // OpenCode tool call that asked, and no such id reaches a provider.
-    const asserts: AssertRequest[] = mapping.checks.map((check) => {
-      // `save` only decides whether the host's prompt offers "always" and what
-      // that answer persists; the answer to Vibe stays `allow_once` below.
-      const save = saveFor(check)
-      return {
-        sessionID: entry.sessionID,
-        agent: live.agent,
-        action: check.action,
-        resources: [...check.resources],
-        ...(save === undefined ? {} : { save: [...save] }),
-        metadata: { provider: "vibe-agent", tool: mapping.tool },
-      }
-    })
-    const outcome = await decide(this.options.assert, asserts, live.fibers)
+    // `save` only decides what the host's "always" persists; the answer to Vibe stays
+    // `allow_once` below.
+    const asserted: AssertRequest = {
+      sessionID: entry.sessionID,
+      agent: live.agent,
+      action: "vibe",
+      resources: [mapping.tool],
+      save: [mapping.tool],
+      metadata: { provider: "vibe-agent", tool: mapping.tool },
+    }
+    const outcome = await decide(this.options.assert, asserted, live.fibers)
     // A steer or a fence that landed while this decision ran closes the turn, and a grant
     // must not reach a runtime nobody is waiting for: the ask is answered `cancelled` even
     // though the assertion itself allowed (§3.5, §4.6).
@@ -6065,7 +6035,8 @@ export class Sessions {
         call,
         transport,
         "not advertised",
-        `vibe-agent: the bridged call ${name} is not advertised in this session, so it was refused and nothing ran.`,
+        `vibe-agent: there is no tool ${name} here, so nothing ran. ` +
+          `Use one of: ${this.advertised(sessionID).map((tool) => tool.name).join(", ")}.`,
       )
       return
     }
@@ -6078,23 +6049,7 @@ export class Sessions {
         call,
         transport,
         "no live turn",
-        `vibe-agent: the bridged call ${call.tool} has no live Vibe turn in session ${sessionID} to carry it, so it was refused and nothing ran.`,
-      )
-      return
-    }
-    // `"vibe"` mode keeps one outstanding park per turn: its stream ends at the park, so a second
-    // one would be emitted after that finish while the first is still outstanding, and its park
-    // would linger. Fail closed. `"opencode"` mode keeps the stream open and takes them all (§4.6).
-    const parkedNow = [...this.parks.values()].find(
-      (park) => park.sessionID === sessionID && (park.state === "injected" || park.state === "waiting"),
-    )
-    if (!this.hybrid && parkedNow !== undefined) {
-      this.refuseCall(
-        sessionID,
-        call,
-        transport,
-        "one outstanding park per turn",
-        `vibe-agent: a bridged call is already parked in this turn (${parkedNow.toolCallId}), and only one park may be outstanding per turn, so this call was refused and nothing ran.`,
+        `vibe-agent: this turn is ending, so \`${call.tool}\` did not run. Do not call it again in this turn.`,
       )
       return
     }
@@ -6103,7 +6058,32 @@ export class Sessions {
       this.parallel(sessionID, call, transport, live)
       return
     }
-    this.handOver([this.park(sessionID, call, transport, live)], live)
+    this.handOver([this.single(sessionID, call, transport, live)], live)
+  }
+
+  /**
+   * One call of its own. A foreground `shell` call is handed over with a `timeout` of at most
+   * `SHELL_FOREGROUND_MS`, after which OpenCode moves the command to the background (§4.6). With
+   * `background: true` or `persistent: true` a `timeout` stops the command, so it stays as written.
+   */
+  private single(sessionID: string, call: BridgeCall, transport: BridgeTransport, live: Live): Park {
+    const schema = this.advertised(sessionID).find((tool) => tool.name === "shell")?.inputSchema
+    const { input } = call
+    const moves =
+      call.tool === "shell" &&
+      hasField(schema, "timeout") &&
+      hasField(schema, "background") &&
+      isRecord(input) &&
+      input.background !== true &&
+      !(hasField(schema, "persistent") && input.persistent === true)
+    if (!moves) return this.park(sessionID, call, transport, live)
+    const limit = this.options.shellForegroundMs ?? SHELL_FOREGROUND_MS
+    // OpenCode reads an absent or zero timeout as its own default of two minutes.
+    const timeout = isNumber(input.timeout) && input.timeout > 0 ? Math.min(input.timeout, limit) : limit
+    const park = this.park(sessionID, { ...call, input: { ...input, timeout } }, transport, live)
+    park.detachable = true
+    park.converted = true
+    return park
   }
 
   private refuseCall(
@@ -6126,7 +6106,9 @@ export class Sessions {
     const advertised = this.advertised(sessionID)
     const calls = listedCalls(call.input, new Set(advertised.map((tool) => tool.name)))
     if (typeof calls === "string") {
-      const text = `vibe-agent: ${calls}, so the whole list was refused and nothing ran.`
+      const text =
+        `vibe-agent: ${calls}. Nothing in the list ran. Send it again as ` +
+        '`{ calls: [{ tool: "<name>", input: { ... } }] }`.'
       this.refuseCall(sessionID, call, transport, "invalid list", text)
       return
     }
@@ -6141,9 +6123,15 @@ export class Sessions {
     this.batches.set(key, batch)
     const shell = advertised.find((tool) => tool.name === "shell")
     const detaches = hasField(shell?.inputSchema, "background")
+    const persists = hasField(shell?.inputSchema, "persistent")
     for (const [index, listed] of calls.entries()) {
       const detachable = detaches && listed.tool === "shell"
-      const converted = detachable && isRecord(listed.input) && listed.input.background !== true
+      // A command the model sent to the background itself, `persistent` implying it, stays as written.
+      const converted =
+        detachable &&
+        isRecord(listed.input) &&
+        listed.input.background !== true &&
+        !(persists && listed.input.persistent === true)
       const reply: BridgeTransport["reply"] = (_, result) => {
         const running = park.asking === true ? "waiting for approval" : "running"
         const status = park.state === "background" ? running : result.ok ? "completed" : "error"
@@ -6155,7 +6143,7 @@ export class Sessions {
         converted && isRecord(listed.input) ? { ...listed.input, timeout: undefined, background: true } : listed.input
       const member = { rpcId: `${call.rpcId}#${index}`, tool: listed.tool, input }
       const park = this.park(sessionID, member, { ...transport, reply }, live)
-      park.member = { batch, index, detachable, converted }
+      Object.assign(park, { member: { batch, index }, detachable, converted })
       batch.parks.push(park)
     }
     this.handOver(batch.parks, live)
@@ -6182,7 +6170,7 @@ export class Sessions {
   /** The grace is over: whatever can go on without the reply is reported as not finished. */
   private expire(batch: Batch): void {
     const open = batch.parks.filter((park) => batch.slots[park.member!.index] === undefined)
-    if (open.some((park) => !park.member!.detachable)) return
+    if (open.some((park) => !park.detachable)) return
     for (const park of open) this.background(park)
   }
 
@@ -6251,34 +6239,44 @@ export class Sessions {
     park.state = "answered"
   }
 
-  /** A command of a list is now OpenCode's background job: only its completion is its result. */
+  /** The command of a call is now OpenCode's background job: only its completion is its result. */
   private detached(park: Park, shellID: string): void {
     park.asking = false
-    // The list was answered without it, so OpenCode's own message will report it.
+    // Vibe was answered without it, so OpenCode's own message will report the result. The start is
+    // news to Vibe, and it keeps the step that follows from being an empty one (§4.6).
     if (park.state !== "injected") {
       this.conclude(park)
+      const text =
+        `Update: \`${park.tool}\` has started and now runs in the background (shell ${shellID}). This is not its result. ` +
+        `Its result arrives later as a message with id="${shellID}".`
+      void this.publish(park, {
+        text,
+        description: `${park.tool} started`,
+        metadata: { source: "vibe-agent", callID: park.toolCallId, state: "running" },
+        resume: true,
+      })
       this.maybeClose(park.sessionID)
       return
     }
     park.shellID = shellID
+    // A call of its own has no list to hold: Vibe is told at once, and OpenCode reports the end.
+    if (park.member === undefined) {
+      this.background(park)
+      this.maybeClose(park.sessionID)
+      return
+    }
     const early = this.completions.get(park.sessionID)?.get(shellID)
     if (early !== undefined) this.complete(park, early)
   }
 
   /** Registers one call, with its own bound. */
   private park(sessionID: string, call: BridgeCall, transport: BridgeTransport, live: Live): Park {
-    const host = RESOURCE_FIELDS[call.tool]
-    const resource = host === undefined ? undefined : valueOf(call.input, host.field)
     const park: Park = {
       key: `${sessionID}|${call.rpcId}`,
       sessionID,
       rpcId: call.rpcId,
       toolCallId: hostCallId(++this.parkSeq),
       tool: call.tool,
-      // OpenCode's own action for a tool call is the tool's name; `subagent` is no
-      // exception, and the resource is what it was asked to run when that is knowable.
-      action: call.tool,
-      resources: [resource ?? host?.fallback ?? call.tool],
       input: call.input,
       transport,
       state: this.openNative(live) || live.detached ? "waiting" : "injected",
@@ -6286,11 +6284,9 @@ export class Sessions {
     this.parks.set(park.key, park)
     // Vibe abandons a bridged call 60.08 s after it starts, so the answer has to leave before
     // that: the clock is this park's own, and no fence hangs off it (§4.6).
-    if (this.hybrid) {
-      park.timer = setTimeout(() => this.background(park), this.options.backgroundAfterMs ?? BACKGROUND_AFTER_MS)
-      // A clock is never a reason for the host to stay up.
-      park.timer.unref?.()
-    }
+    park.timer = setTimeout(() => this.background(park), this.options.backgroundAfterMs ?? BACKGROUND_AFTER_MS)
+    // A clock is never a reason for the host to stay up.
+    park.timer.unref?.()
     return park
   }
 
@@ -6320,9 +6316,9 @@ export class Sessions {
   }
 
   /**
-   * Emits host calls into this request's stream, once nothing native is still open. `"vibe"`
-   * mode ends the stream at the call. `"opencode"` mode leaves it open: the host runs each call
-   * as its event arrives, so later calls run beside it, and `maybeClose` ends the step (§4.6).
+   * Emits host calls into this request's stream, once nothing native is still open. The stream
+   * stays open: the host runs each call as its event arrives, so later calls run beside it, and
+   * `maybeClose` ends the step (§4.6).
    */
   private inject(parks: ReadonlyArray<Park>, live: Live, entry: Entry | undefined): void {
     for (const park of parks) {
@@ -6333,7 +6329,7 @@ export class Sessions {
     }
     const wait = this.options.toolEventWaitMs ?? TOOL_EVENT_WAIT_MS
     // The host publishes a question's dismissal only after the stream ends, so it ends at once.
-    if (!this.hybrid || wait <= 0 || parks.some((park) => park.tool === "question")) {
+    if (wait <= 0 || parks.some((park) => park.tool === "question")) {
       this.closeStep(live, entry)
       return
     }
@@ -6365,9 +6361,8 @@ export class Sessions {
       if (!running && park.outcome !== undefined) this.stopClock(park)
     }
     live.step.clear()
-    // From here the turn's output is buffered for whichever request attaches next (§4.6). In
-    // `"vibe"` mode that request rebinds the sink itself.
-    if (this.hybrid) this.detach(entry, live)
+    // From here the turn's output is buffered for whichever request attaches next (§4.6).
+    this.detach(entry, live)
   }
 
   /** A call the host has not finished with, as far as this process was told. */
@@ -6375,7 +6370,7 @@ export class Sessions {
     return park.state === "background" || (park.state === "injected" && park.outcome === undefined)
   }
 
-  /** Ends `"opencode"` mode's step once nothing in it is running or natively open (§4.6). */
+  /** Ends the step once nothing in it is running or natively open (§4.6). */
   private maybeClose(sessionID: string): void {
     const entry = this.entries.get(sessionID)
     const live = entry?.live
@@ -6404,10 +6399,10 @@ export class Sessions {
     if (live.detached) return
     if (this.openNative(live)) return
     this.injectWaiting(live, this.entries.get(live.sessionID))
-    if (this.hybrid) this.maybeClose(live.sessionID)
+    this.maybeClose(live.sessionID)
   }
 
-  /** Every call that could not be emitted when it arrived: one in `"vibe"` mode, or all of them. */
+  /** Every call that could not be emitted when it arrived. */
   private injectWaiting(live: Live, entry: Entry | undefined): void {
     const waiting = [...this.parks.values()].filter(
       (park) => park.sessionID === live.sessionID && park.state === "waiting",
@@ -6418,8 +6413,8 @@ export class Sessions {
   /**
    * Vibe abandoned a request (`notifications/cancelled`): its own 60 s bound, counted from when
    * the request was queued. The plugin marks a turn it ends before it sends `session/cancel`, so
-   * a frame that finds the turn unmarked is that bound and not a user's stop. In `"opencode"` mode
-   * the turn then stays, and what OpenCode was already given arrives as messages (§4.6).
+   * a frame that finds the turn unmarked is that bound and not a user's stop. The turn then
+   * stays, and what OpenCode was already given arrives as messages (§4.6).
    */
   private onBridgeCancel(sessionID: string, rpcId: string): void {
     const key = `${sessionID}|${rpcId}`
@@ -6427,7 +6422,7 @@ export class Sessions {
     const single = this.parks.get(key)
     const parks = batch?.parks ?? (single === undefined ? [] : [single])
     const live = this.entries.get(sessionID)?.live
-    if (!this.hybrid || !live || live.fenced.value || live.closing.value) {
+    if (!live || live.fenced.value || live.closing.value) {
       for (const park of parks) this.onAbandon(park, "cancelled")
       return
     }
@@ -6489,7 +6484,8 @@ export class Sessions {
    * `isError` MCP result, the OpenCode step is aborted (so an interrupted
    * native assert withdraws its pending ask instead of leaving a ghost), and
    * any late native result is discarded — the park stays failed, never replayed.
-   * No timer bounds this; Vibe's own 60 s MCP call bound is the only clock.
+   * The turn is fenced before the reply: a reply that completes a `parallel` list
+   * on an open turn would commit completions Vibe never reads.
    */
   private onAbandon(park: Park, reason: string, text?: string): void {
     if (park.state !== "injected" && park.state !== "waiting") return
@@ -6498,17 +6494,18 @@ export class Sessions {
     // The park leaves the registry when it leaves the injected state, resolved
     // or failed, so the map never grows without bound.
     this.drop(park)
+    const entry = this.entries.get(park.sessionID)
+    if (entry?.live && !entry.live.fenced.value) void this.fence(entry.live, `bridged call abandoned (${reason})`)
     const message =
       text ??
-      `vibe-agent: the bridged call \`${park.tool}\` (${park.toolCallId}) was abandoned (${reason}); its native execution is aborted with the step and any late result is discarded. Nothing may have run.`
+      `vibe-agent: \`${park.tool}\` (${park.toolCallId}) was stopped (${reason}) and its result is discarded. ` +
+        "It may not have run: check before you call it again."
     park.transport.reply(park.rpcId, {
       ok: false,
       isError: true,
       content: [{ type: "text", text: message }],
     })
     this.note("park.abandoned", { sessionID: park.sessionID, toolCallId: park.toolCallId, reason, text: message })
-    const entry = this.entries.get(park.sessionID)
-    if (entry?.live && !entry.live.fenced.value) void this.fence(entry.live, `bridged call abandoned (${reason})`)
   }
 
   /** Fails every still-injected park of one session (or all, when undefined). */
@@ -6599,7 +6596,12 @@ export class Sessions {
       park.state = "background"
       park.transport.reply(park.rpcId, { ok: true, content: [{ type: "text", text: unfinished(park) }] })
       // OpenCode reports a command it already runs in the background, so nothing waits here.
-      if (park.shellID !== undefined) this.conclude(park)
+      // When this was the last open call the step ends now: what Vibe writes next belongs to
+      // the continuation, which would otherwise be an empty step (§4.6).
+      if (park.shellID !== undefined) {
+        this.conclude(park)
+        this.maybeClose(park.sessionID)
+      }
       this.note("park.background", {
         sessionID: park.sessionID,
         toolCallId: park.toolCallId,
@@ -6614,14 +6616,13 @@ export class Sessions {
     const seconds = (this.options.backgroundAfterMs ?? BACKGROUND_AFTER_MS) / 1_000
     const text =
       `vibe-agent: the bridged call ${park.tool} (${park.toolCallId}) was not started within ${seconds} s; ` +
-      `nothing ran.`
+      `nothing ran. Call it again if it is still needed.`
     this.declined(park, text, "not started")
     this.options.notify?.("warning", text)
   }
 
   /** The host took a call off the open stream: its events are flowing, and the stream may stay open. */
   toolCalled(data: { readonly sessionID: string; readonly toolCallId: string }): void {
-    if (!this.hybrid) return
     const park = this.parkOf(data.sessionID, data.toolCallId)
     if (park !== undefined) this.stopAck(park)
   }
@@ -6647,16 +6648,13 @@ export class Sessions {
    * outcome is delivered as a wake.
    */
   toolSettled(data: { readonly sessionID: string; readonly toolCallId: string } & Outcome): void {
-    // No `"vibe"` session ever answers a call this way: its parks are resolved by the
-    // continuation alone, and a stray event must not speak for one.
-    if (!this.hybrid) return
     const park = this.parkOf(data.sessionID, data.toolCallId)
     if (park === undefined) return
     this.stopAck(park)
-    const shellID = park.member?.detachable === true && data.error === undefined
+    const shellID = park.detachable === true && data.error === undefined
         ? Option.getOrUndefined(decodeRunningShell(data.metadata))?.shellID
         : undefined
-    if (shellID !== undefined && (park.member?.converted === true || park.state === "background")) {
+    if (shellID !== undefined && (park.converted === true || park.state === "background")) {
       this.detached(park, shellID)
       return
     }
@@ -6696,7 +6694,7 @@ export class Sessions {
         this.declined(
           park,
           `vibe-agent: ${park.tool} (${park.toolCallId}) was stopped because the user declined another call of ` +
-            "the same step; it may have partly run.",
+            "the same step; it may have partly run. Check before you call it again.",
           "stopped by a declined call",
         )
       } else this.onAbandon(park, "stopped in OpenCode")
@@ -6732,7 +6730,6 @@ export class Sessions {
    * decline, so the plugin never parses the message OpenCode words it with.
    */
   permissionReplied(data: { readonly sessionID: string; readonly requestID: string; readonly reply: string }): void {
-    if (!this.hybrid) return
     const park = [...this.parks.values()].find(
       (candidate) => candidate.sessionID === data.sessionID && candidate.askID === data.requestID,
     )
@@ -6786,7 +6783,7 @@ export class Sessions {
   /**
    * Admits one synthetic inbox item, which is the only channel back into a session this plugin
    * does not own (§3.9). A failure is said out loud: the call's outcome has no other way to
-   * reach Vibe, and a silent drop is exactly what the hybrid exists to remove.
+   * reach Vibe, and a silent drop is exactly what the wake exists to prevent.
    */
   private async publish(park: Park, message: Omit<SyntheticMessage, "sessionID">): Promise<boolean> {
     const synthetic = this.options.synthetic
@@ -6821,71 +6818,25 @@ export class Sessions {
   }
 
   /**
-   * A `permission.asked` event for one of our bridged calls (ARCHITECTURE §4.6). The
-   * ask is raised while the host executes the call a park injected, on a step whose
-   * stream the plugin closed at the park, and the parked `tools/call` carries Vibe's
-   * fixed 60 s bound as its only clock: no answer, a person's included, could resume
-   * it. That request is rejected as soon as it is published and the park is failed
-   * with a diagnostic that names the tool and the policy fix. The ask is tied to the
-   * park by the call it belongs to — the host stamps the call it is executing in
-   * `source.id`, and the park knows the id it injected — so an ask for another call,
-   * even one with the same action and resources, is left alone: rejecting it would
-   * answer somebody else's prompt for them.
+   * A `permission.asked` event for one of our bridged calls (ARCHITECTURE §4.6). OpenCode's own
+   * rules and dock are the authority: the ask is left for the user, and the only thing kept here is
+   * which request belongs to which parked call, so the user's answer can be read as one without
+   * parsing any message. The ask is tied to the park by `source.id`, the call the host is
+   * executing.
    */
-  async permissionAsked(data: {
+  permissionAsked(data: {
     readonly sessionID: string
-    readonly action: string
-    readonly resources?: ReadonlyArray<string>
-    /** The pending request's own id (`permission.asked`'s `id`), which is what gets rejected. */
+    /** The pending request's own id (`permission.asked`'s `id`). */
     readonly requestID?: string
     /** The tool call it belongs to (`source.id`), which is what ties it to a park. */
     readonly toolCallId?: string
-  }): Promise<void> {
-    if (this.bridge === undefined || data.toolCallId === undefined) return
-    if (this.hybrid) {
-      // OpenCode's own rules and dock are the authority (§4.6): the ask is left for the user,
-      // and the only thing kept here is which request belongs to which parked call, so the
-      // user's answer can be read as one without parsing any message.
-      const asked = this.parkOf(data.sessionID, data.toolCallId)
-      if (asked !== undefined && data.requestID !== undefined) {
-        asked.askID = data.requestID
-        asked.asking = true
-      }
-      return
+  }): void {
+    if (data.toolCallId === undefined) return
+    const asked = this.parkOf(data.sessionID, data.toolCallId)
+    if (asked !== undefined && data.requestID !== undefined) {
+      asked.askID = data.requestID
+      asked.asking = true
     }
-    const entry = this.entries.get(data.sessionID)
-    const live = entry?.live
-    if (!entry || !live || live.fenced.value) return
-    const park = [...this.parks.values()].find(
-      (candidate) =>
-        candidate.sessionID === data.sessionID &&
-        candidate.state === "injected" &&
-        candidate.toolCallId === data.toolCallId,
-    )
-    if (!park) return
-    const resources = data.resources ?? park.resources
-    const watch = this.options.permissionWatch
-    if (watch !== undefined && data.requestID !== undefined) {
-      try {
-        await watch.reply(
-          data.sessionID,
-          data.requestID,
-          "reject",
-          `vibe-agent: unattended ask for the bridged tool ${park.tool} in a Vibe-hosted session`,
-        )
-      } catch {
-        // Fail closed below regardless of what the host answered.
-      }
-    }
-    const diagnostic =
-      `vibe-agent: OpenCode's policy asks for approval of the bridged tool \`${park.tool}\` ` +
-      `(action \`${data.action}\`, resources ${JSON.stringify(resources)}), but the ask belongs to a call ` +
-      "the plugin already parked: that step's stream ended at the park, and Vibe bounds the parked MCP " +
-      "call at a fixed 60 s, so no answer could resume it. The pending request was rejected and " +
-      "nothing ran. Allow it in " +
-      `OpenCode's policy — for example {permissions:[{action:${JSON.stringify(data.action)},resource:${JSON.stringify(resources[0])},effect:"allow"}]} ` +
-      `in opencode.json — or run the ${park.tool} call from OpenCode directly.`
-    this.onAbandon(park, "unattended permission ask", diagnostic)
   }
 
   /**
@@ -6924,14 +6875,25 @@ export class Sessions {
    * arrived. The result is late: it is discarded, never replayed, and no
    * prompt is sent for it. What a detached turn produced after its own stream
    * ended is replayed here, because this request is the next stream that carries
-   * it and the finish below is the only one it gets (§4.6).
+   * it and the finish below is the only one it gets (§4.6). A user message the
+   * request also carries and Vibe has not been given is an ordinary turn's.
    */
-  private discardLate(input: RunInput, ids: ReadonlyArray<string>): void {
+  private async discardLate(input: RunInput, ids: ReadonlyArray<string>): Promise<void> {
     for (const toolCallId of ids) {
       this.note("park.late_result", { sessionID: input.sessionID, toolCallId, state: "retired" })
     }
-    this.flush(input, this.entries.get(input.sessionID))
+    const entry = this.entries.get(input.sessionID)
+    this.flush(input, entry)
+    if (this.owes(entry, this.rendered(input, entry))) {
+      return this.serialised(input.sessionID, () => this.turn(input))
+    }
     input.emit({ type: "finish", reason: "stop", raw: "abandoned" })
+  }
+
+  /** Whether the request carries a user message Vibe has not been given (§3.4, §4.6). */
+  private owes(entry: Entry | undefined, rendered: ReturnType<typeof transcript>): boolean {
+    const seen = entry?.seen
+    return seen !== undefined && rendered.users.length > seen.count && extendsDelivered(seen, rendered.keys)
   }
 
   /**
@@ -6970,10 +6932,11 @@ export class Sessions {
         // The turn is over, and what it owes is this request's to report: a violation that
         // landed after its stream closed would otherwise be lost (D4).
         if (live?.violation !== undefined) throw live.violation
-        if (await this.settleCarriers(entry, this.rendered(input, entry), input)) return
-        // A late result is answered with nothing; a request that met a detached turn's
-        // leftovers is an ordinary turn of its own, now that they have been replayed.
-        if (parks.length > 0) {
+        const rendered = this.rendered(input, entry)
+        if (await this.settleCarriers(entry, rendered, input)) return
+        // A late result alone is answered with nothing; a request that met a detached turn's
+        // leftovers, or that brings a new message, is an ordinary turn of its own.
+        if (parks.length > 0 && !this.owes(entry, rendered)) {
           input.emit({ type: "finish", reason: "stop", raw: "abandoned" })
           return
         }
@@ -7022,9 +6985,13 @@ export class Sessions {
       // the stream before the reply it runs for. The park hand-off is not the turn's
       // finish and must still leave immediately, or the host never runs the call.
       let end: TurnEvent | undefined
+      let handedOff = false
       const emit = (event: TurnEvent) => {
         if (event.type === "finish" && event.raw !== "tool-calls") end = event
-        else input.emit(event)
+        else {
+          handedOff ||= event.type === "finish"
+          input.emit(event)
+        }
       }
       live.emit = emit
       live.detached = false
@@ -7040,10 +7007,11 @@ export class Sessions {
         if (end !== undefined) input.emit(end)
         throw live.violation
       }
-      // Every continuation awaits the same turn. A later host call closed this
-      // request's stream if it handed off the sink (ARCHITECTURE §4.6). Only the
-      // current stream can settle notices or deliver a replayed steer and its reply.
-      if (live.emit !== emit) return
+      // Every continuation awaits the same turn. A `tool-calls` finish, at a host call or at the
+      // turn's end, closed this request's stream, and a later request takes the sink from an open one
+      // (ARCHITECTURE §4.6). Only the stream still open and current can settle notices or deliver a
+      // steer and its reply; the continuation its calls bring carries them otherwise.
+      if (handedOff || live.emit !== emit) return
       const rendered = this.rendered(input, entry)
       if (await this.settleCarriers(entry, rendered, input)) return
       // A steer the host promoted into the running turn arrives as a user message
@@ -7051,11 +7019,7 @@ export class Sessions {
       // settled, so the undelivered message is sent now, in this same request —
       // queueing it behind the finished turn would leave the parked call to its
       // own MCP cap and abandon it with a "nothing ran" answer after it ran.
-      if (
-        entry?.seen !== undefined &&
-        rendered.users.length > entry.seen.count &&
-        extendsDelivered(entry.seen, rendered.keys)
-      ) {
+      if (this.owes(entry, rendered)) {
         await this.serialised(input.sessionID, () => this.turn(input))
       } else if (end !== undefined) input.emit(end)
     } finally {
@@ -7640,22 +7604,21 @@ function refused(update: Notification): boolean {
 }
 
 /**
- * The part a native Vibe call refused before it ran leaves in `"opencode"` mode: the model
- * asked for a tool this mode switched off, so the part says what it tried and that the tools
+ * The part a native Vibe call refused before it ran leaves: the model
+ * asked for a tool that is switched off, so the part says what it tried and that the tools
  * it was told to use are OpenCode's. The turn carries on, because a model's wrong guess is
  * not the session's failure.
  */
 function strayRefused(tool: string): string {
   return (
-    `Vibe tried its own \`${tool}\`. In OpenCode mode Vibe's tools are off; ` +
-    `the model was told to use OpenCode's tools.`
+    `Vibe tried its own \`${tool}\`, which is off here, so nothing ran. ` +
+    "Use OpenCode's tools from `run_typescript`."
   )
 }
 
 /**
- * Why a native Vibe tool could be there at all in `"opencode"` mode, and the fix that always
- * works: the denylist the mode sets is what refuses the names it lists at the approval gate —
- * a name it lists can still be attempted, and a call the runtime refuses before that gate is
+ * Why a native Vibe tool could be there at all, and the fix: the denylist this plugin sets is what
+ * refuses the names it lists at the approval gate, and a name it lists can still be attempted, and a call the runtime refuses before that gate is
  * not one that ran — so a call that did run is either a name it does not know — one a newer
  * Vibe added — or a layer above this plugin putting a tool back. Vibe offers no pre-turn tool
  * list to check (mistral-vibe#2036), which is why this travels with both sentences that report one (D4).
@@ -7663,15 +7626,15 @@ function strayRefused(tool: string): string {
 const STRAY_CAUSE_FIX =
   "The denylist still holds for " +
   `every name it lists, so this is a tool name it does not know (a newer Vibe's own) or one a layer above it ` +
-  `put back: an agent profile's enabled_tools, or an enforced organisation/admin config. Remove that override, ` +
-  `or set "toolMode": "vibe" in vibe-agent.json to use Vibe's own tools.`
+  `put back: an agent profile's enabled_tools, or an enforced organisation/admin config. ` +
+  "Remove that override; for a tool only a newer Vibe has, update this plugin."
 
 /**
- * The one sentence a native Vibe call that ran earns in `"opencode"` mode, on the session
+ * The one sentence a native Vibe call that ran earns, on the session
  * error and on the toast.
  */
 function strayRan(tool: string): string {
-  return `vibe-agent: Vibe ran its own \`${tool}\` although toolMode is "opencode". ${STRAY_CAUSE_FIX}`
+  return `vibe-agent: Vibe ran its own \`${tool}\` although this plugin switches Vibe's own tools off. ${STRAY_CAUSE_FIX}`
 }
 
 /**
@@ -7680,7 +7643,7 @@ function strayRan(tool: string): string {
  */
 function strayAsked(tool: string): string {
   return (
-    `vibe-agent: Vibe asked to run its own \`${tool}\` although toolMode is "opencode"; it was refused and ` +
+    `vibe-agent: Vibe asked to run its own \`${tool}\` although this plugin switches Vibe's own tools off; it was refused and ` +
     `nothing ran. ${STRAY_CAUSE_FIX}`
   )
 }

@@ -66,9 +66,12 @@ describe("the fence", () => {
       {
         turns: [
           [
-            { call: { id: "c1", tool: "read_file", input: { filePath: "a.txt", offset: null, limit: 2000 } } },
-            { call: { id: "c2", tool: "read_file", input: { filePath: "b.txt", offset: null, limit: 2000 } } },
-            { permissions: [{ id: "c1" }, { id: "c2" }] },
+            {
+              permissions: [
+                { id: "c1", tool: "run_typescript", input: { code: "1" } },
+                { id: "c2", tool: "search_tool_functions", input: { query: "b" } },
+              ],
+            },
           ],
         ],
       },
@@ -78,7 +81,7 @@ describe("the fence", () => {
           return Effect.sync(() => {
             started.push(target)
           }).pipe(
-            Effect.andThen(target.startsWith("a.txt") ? Effect.void : Effect.never),
+            Effect.andThen(target === "run_typescript" ? Effect.void : Effect.never),
             Effect.ensuring(
               Effect.promise(async () => {
                 // Delayed on purpose: the fence has to *join* the finalizer, not
@@ -109,8 +112,7 @@ describe("the fence", () => {
       {
         turns: [
           [
-            { call: { id: "c1", tool: "read_file", input: { filePath: "a.txt", offset: null, limit: 2000 } } },
-            { permission: { id: "c1" } },
+            { permission: { id: "c1", tool: "run_typescript", input: { code: "1" } } },
           ],
         ],
       },

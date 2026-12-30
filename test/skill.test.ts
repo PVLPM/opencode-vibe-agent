@@ -126,7 +126,7 @@ describe("the shipped SKILL.md", () => {
     // this section exists for: a bare top-level `mcp_opencode_host.<tool>` is refused by
     // the runtime, and the same program that loads a schema is where the call is made.
     expect(loaded.skill.content).toContain("search_tool_functions")
-    expect(loaded.skill.content).toContain('functions: ["mcp_opencode_host.subagent"')
+    expect(loaded.skill.content).toContain('"functions":["mcp_opencode_host.subagent"]')
     expect(loaded.skill.content).toContain("await tools.mcp_opencode_host.<tool>({ ... })")
     expect(loaded.skill.content).not.toContain("never inside `run_typescript`")
   })

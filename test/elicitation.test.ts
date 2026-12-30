@@ -406,7 +406,6 @@ describe("elicitation roundtrip", () => {
       started: h.events.filter((event) => event.event === "child.started").length,
       metadata: created.input.metadata,
       answer: h.entries("elicitation-answer")[0]?.answer,
-      // An advertised capability is what drops the host's `question` from the bridge.
       bridged: tools?.includes("question"),
     }
     await h.dispose()
@@ -415,7 +414,7 @@ describe("elicitation roundtrip", () => {
 
   test("an adopted spare answers the question it advertised, like a fresh child", async () => {
     // The pre-start spare advertises `elicitation.form` in its own handshake, so the
-    // session that adopts it drops the host `question` from the bridge. A child whose
+    // session that adopts it can be asked natively. A child whose
     // callbacks were wired for a session it never had can only decline, which left that
     // session advertising a native question tool that answered nothing.
     const answer = (forms: MemoryForms, id: string) => forms.answer(id, { q0: "A" })
@@ -427,7 +426,7 @@ describe("elicitation roundtrip", () => {
       started: 0,
       metadata: { kind: "question" },
       answer: { action: "accept", content: { q0: "A" } },
-      bridged: false,
+      bridged: true,
     })
     // The same question on a child this session spawned itself: one answer either way.
     expect(fresh).toEqual({ ...adopted, adopted: 0, started: 1 })
@@ -492,17 +491,6 @@ describe("elicitation roundtrip", () => {
     await h.dispose()
   })
 
-  test("with a form surface the host question tool is not bridged", async () => {
-    const forms = new MemoryForms()
-    const h = harness({ turns: [[{ text: "ok" }]] }, { hostTools: [], forms })
-    await h.ready()
-    await h.drive({ prompt: userPrompt("hello"), tools: [QUESTION_TOOL, ...PASSED_TOOLS] })
-    const tools = await waitFor(() => toolsOf(h.entries("mcp-tools")[0]))
-    expect(tools).toContain("subagent")
-    expect(tools).not.toContain("question")
-    await h.dispose()
-  })
-
   test("without a form surface the host question tool stays bridged", async () => {
     const h = harness({ turns: [[{ text: "ok" }]] }, { hostTools: [] })
     await h.ready()
@@ -560,22 +548,11 @@ describe("elicitation roundtrip", () => {
     expect(running()).toBe(0)
   })
 
-  test("an explicit hostTools list naming question keeps it bridged", async () => {
-    // An explicit list is the operator's decision (§4.7); only automatic mode drops it.
-    const forms = new MemoryForms()
-    const h = harness({ turns: [[{ text: "ok" }]] }, { hostTools: ["question"], forms })
-    await h.ready()
-    await h.drive({ prompt: userPrompt("hello"), tools: [QUESTION_TOOL, ...PASSED_TOOLS] })
-    const tools = await waitFor(() => toolsOf(h.entries("mcp-tools")[0]))
-    expect(tools).toEqual(["question"])
-    await h.dispose()
-  })
-
-  test("`opencode` mode keeps question on the bridge although the child can ask natively", async () => {
-    // That mode's child environment switches Vibe's own `ask_user_question` off (§4.6), so the
+  test("question stays on the bridge although the child can ask natively", async () => {
+    // The child environment switches Vibe's own `ask_user_question` off (§4.6), so the
     // form surface has nothing to answer and the bridged copy is the only way to ask the user.
     const forms = new MemoryForms()
-    const h = harness({ turns: [[{ text: "ok" }]] }, { hostTools: [], forms, toolMode: "opencode" })
+    const h = harness({ turns: [[{ text: "ok" }]] }, { hostTools: [], forms })
     await h.ready()
     await h.drive({ prompt: userPrompt("hello"), tools: [QUESTION_TOOL, ...PASSED_TOOLS] })
     const tools = await waitFor(() => toolsOf(h.entries("mcp-tools")[0]))

@@ -31,6 +31,8 @@ import {
   type Harness,
   type LiveTurn,
   type Settled,
+  withoutNote,
+  notices,
 } from "./lib/harness.ts"
 
 /** One bridged `subagent` call, as the host passes it and Vibe asks for it. */
@@ -129,15 +131,15 @@ function seeded(h: Harness, second: Settled, warning: string): void {
   expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
   // The whole visible history was seeded into it, not the one message this request
   // carries: a session that started empty would answer out of nothing.
-  expect(h.prompts()).toEqual([
+  expect(h.prompts().map(withoutNote)).toEqual([
     "<opencode-transcript>\n<user>\none\n</user>\n</opencode-transcript>",
     "<opencode-transcript>\n<user>\none\n</user>\n<user>\ntwo\n</user>\n</opencode-transcript>",
   ])
   // What the fallback cost is said once, where the user reads it, and it is not an error:
   // the turn ran and the conversation is intact.
-  expect(h.notified).toHaveLength(1)
-  expect(h.notified[0]?.level).toBe("warning")
-  expect(h.notified[0]?.message).toBe(warning)
+  expect(notices(h)).toHaveLength(1)
+  expect(notices(h)[0]?.level).toBe("warning")
+  expect(notices(h)[0]?.message).toBe(warning)
 }
 
 describe("a session with nothing to do", () => {
@@ -345,7 +347,7 @@ describe("the turn after a retirement", () => {
     expect(loaded[0]?.sessionId).toBe(created[0]?.sessionId)
     // The lineage was not re-seeded: the second request carries only the new message,
     // where a seed would have carried the whole transcript again.
-    expect(h.prompts()).toEqual([
+    expect(h.prompts().map(withoutNote)).toEqual([
       "<opencode-transcript>\n<user>\none\n</user>\n</opencode-transcript>",
       "<user>\ntwo\n</user>",
     ])

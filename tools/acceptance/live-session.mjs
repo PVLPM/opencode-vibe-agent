@@ -13,7 +13,7 @@
 //     --prompt-file <file.md> --out <dir> [--port 4790] [--deadline-ms 600000] \
 //     [--work <dir>] [--instructions <file>] [--agent-instructions <text>] \
 //     [--host-tools off|auto|<name,name>] [--pass-env <NAME>] [--vibe-home <dir>] \
-//     [--claude-config-dir <dir>] [--tool-mode opencode|vibe] \
+//     [--claude-config-dir <dir>] \
 //     [--permission default|allow|ask] [--answer once|always|reject,...] \
 //     [--answer-delay-ms <ms>] [--linger-ms <ms>] \
 //     [--second-prompt-file <file>] [--second-agent <name>] \
@@ -26,8 +26,7 @@
 // given on the command line come back. `--child-model` defaults to the leg-C primary, so a
 // single-purpose run such as the instructions leg needs no child of its own.
 //
-// `--tool-mode` writes the plugin option `toolMode` and is left unset by default, so the
-// plugin's own default applies. `--permission ask` has OpenCode ask for `shell` and `edit`,
+// `--permission ask` has OpenCode ask for `shell` and `edit`,
 // and every ask a listed session publishes is recorded. `--answer` replies to those asks in
 // the order the rig first observes them, each after `--answer-delay-ms` counted from that
 // observation (the asks are polled every 500 ms); asks past the list stay unanswered and are
@@ -190,7 +189,6 @@ function parseArgs(argv) {
       case "--agent-instructions": args.agentInstructions = next(); break
       case "--host-tools": args.hostTools = next(); break
       case "--permission": args.permission = next(); break
-      case "--tool-mode": args.toolMode = next(); break
       case "--answer": args.answer = next(); break
       case "--answer-delay-ms": args.answerDelayMs = Number(next()); break
       case "--linger-ms": args.lingerMs = Number(next()); break
@@ -383,9 +381,6 @@ async function main() {
   if (Array.isArray(hostTools) && hostTools.some((name) => name.includes("/") || name.includes("#"))) {
     throw new Error("a host tool name may not contain a slash or a hash")
   }
-  if (args.toolMode !== undefined && args.toolMode !== "opencode" && args.toolMode !== "vibe") {
-    throw new Error('--tool-mode is "opencode" or "vibe"')
-  }
   if (args.permission !== undefined && !["default", "allow", "ask"].includes(args.permission)) {
     throw new Error('--permission is "default", "allow" or "ask"')
   }
@@ -464,12 +459,10 @@ async function main() {
   const xdg = path.join(runDir, "xdg")
   const configFile = path.join(xdg, "config", "opencode", "opencode.json")
   // The plugin's own options, built the way live-drive.mjs builds them. By default no
-  // `hostTools`: the automatic list is the thing under test. `--tool-mode` writes `toolMode`;
-  // unset is the plugin's default. Every model OpenCode could pick by itself is pinned to an
+  // `hostTools`: the automatic list is the thing under test. Every model OpenCode could pick by itself is pinned to an
   // allowed id, so nothing falls back to the owner's default.
   const pluginOptions = { binary: vibeAcp, bridgeBinary }
   if (hostTools !== undefined) pluginOptions.hostTools = hostTools
-  if (args.toolMode !== undefined) pluginOptions.toolMode = args.toolMode
   // The mid-session switch target: its own system text, but the session's model, so the second
   // prompt still routes to this provider. An absent agent is an absent key, not an empty entry.
   const secondAgentConfig = {}
@@ -502,10 +495,8 @@ async function main() {
     // `--permission default` is the run that observes what OpenCode's own policy does with a
     // bridged call when nothing allows it: the drawing board has no rule, so the answer is
     // whatever this build asks by default. `--permission ask` publishes an ask for `shell` and
-    // `edit`, which a run answers with `--answer`. In `toolMode: "opencode"` a bridged call's
-    // ask reaches OpenCode's own permission surface and asking is a usable policy; under
-    // `toolMode: "vibe"` the plugin rejects it and the park fails (ARCHITECTURE §4.6), so
-    // every other run allows the bridged tools explicitly.
+    // `edit`, which a run answers with `--answer`. A bridged call's ask reaches OpenCode's own
+    // permission surface; every other run allows the bridged tools explicitly.
     ...(args.permission === "default"
       ? {}
       : {
@@ -1069,7 +1060,6 @@ async function main() {
       modelBudgetViolations: [...outside, ...levelViolations],
       stuckInSelfWait: stuck,
       stoppedBecause: stopReason,
-      toolMode: args.toolMode ?? null,
       lingerMs,
       parentTurnEndedAt: lingerFrom === 0 ? null : new Date(lingerFrom).toISOString(),
       turnEnds: turnEnds(tapText()),

@@ -8,7 +8,7 @@ import { Schema } from "effect"
 import { NOTICE } from "../src/model/prompt.ts"
 import { applyBranchEvent } from "../src/plugin.ts"
 import { running } from "../src/runtime/process.ts"
-import { conversation, finish, harness, MemoryStorage, text, waitFor, type HarnessOptions } from "./lib/harness.ts"
+import { conversation, finish, harness, MemoryStorage, text, waitFor, type HarnessOptions, withoutNote } from "./lib/harness.ts"
 
 type UserItem = string | { readonly id: string; readonly text: string }
 
@@ -300,7 +300,7 @@ function seededWith(
 function editedInPlace(h: ReturnType<typeof harness>, parts: Awaited<ReturnType<typeof send>>) {
   noFreshSession(h)
   expect(h.prompts().at(-1)).toContain("two edited")
-  expect(h.prompts().at(-1)).not.toContain("one")
+  expect(withoutNote(h.prompts().at(-1))).not.toContain("one")
   expect(text(parts)).toBe("c")
 }
 
@@ -570,7 +570,7 @@ describe("native branch", () => {
     // only the message after the boundary.
     noFreshSession(h)
     expect(h.prompts().at(-1)).toContain("three")
-    expect(h.prompts().at(-1)).not.toContain("one")
+    expect(withoutNote(h.prompts().at(-1))).not.toContain("one")
     expect(h.prompts().at(-1)).not.toContain("two")
     expect(text(parts)).toBe("c")
     // The child's own counts start at the fork: two parent entries plus its own
@@ -604,7 +604,7 @@ describe("native branch", () => {
     const parts = await say(h, "session-2", "one", "two", { id: "m4", text: "four" })
     noFreshSession(h)
     expect(h.prompts().at(-1)).toContain("four")
-    expect(h.prompts().at(-1)).not.toContain("one")
+    expect(withoutNote(h.prompts().at(-1))).not.toContain("one")
     expect(h.prompts().at(-1)).not.toContain("two")
     expect(text(parts)).toBe("d")
     await h.dispose()
@@ -622,7 +622,7 @@ describe("native branch", () => {
     noFreshSession(h)
     expect(h.prompts().at(-1)).toContain("two")
     expect(h.prompts().at(-1)).toContain("three")
-    expect(h.prompts().at(-1)).not.toContain("one")
+    expect(withoutNote(h.prompts().at(-1))).not.toContain("one")
     await h.dispose()
   })
 
@@ -698,7 +698,7 @@ describe("native branch", () => {
     expect(settled.error).toBeUndefined()
     expect(received(h, "_rewind/to")[0]?.messageId).toBe("u2")
     expect(text(next.parts)).toBe("c")
-    expect(h.prompts().some((prompt) => prompt.includes("two edited") && !prompt.includes("one"))).toBe(true)
+    expect(h.prompts().map((p) => withoutNote(p)!).some((prompt) => prompt.includes("two edited") && !prompt.includes("one"))).toBe(true)
     const later = await after.done
     expect(later.error).toBeUndefined()
     expect(text(after.parts)).toBe("d")
@@ -923,7 +923,7 @@ describe("native branch", () => {
     expect(text(settled.parts)).toBe("c")
     expect(rewinds(h)).toEqual(["u2"])
     noFreshSession(h)
-    expect(h.prompts().at(-1)).toBe("<user>\ntwo edited\n</user>")
+    expect(withoutNote(h.prompts().at(-1))).toBe("<user>\ntwo edited\n</user>")
 
     // The cleared undo never cuts a later prompt either.
     const parts = await send(h, "session-1", "one", edited, "three")
@@ -1358,7 +1358,7 @@ describe("native branch", () => {
     // The child's history holds that answer too, and the fork already delivered it: the
     // first turn continues the forked session instead of re-seeding it over the answer.
     noFreshSession(h)
-    expect(h.prompts().at(-1)).toBe("<user>\nthree\n</user>")
+    expect(withoutNote(h.prompts().at(-1))).toBe("<user>\nthree\n</user>")
     // SAFETY: the row the child's first turn wrote, read back by shape (§3.1).
     const child = h.storage.values.get("session/session-2") as StoredRow | undefined
     expect(child?.foreign).toEqual(["a2"])
@@ -1381,7 +1381,7 @@ describe("native branch", () => {
 
     const parts = await say(h, "session-2", "recall A", "one", "recall B", "two", "recall C", "four")
     noFreshSession(h)
-    expect(h.prompts().at(-1)).toBe("<user>\nrecall C\n</user>\n<user>\nfour\n</user>")
+    expect(withoutNote(h.prompts().at(-1))).toBe("<user>\nrecall C\n</user>\n<user>\nfour\n</user>")
     expect(text(parts)).toBe("d")
     await h.dispose()
   })
@@ -1528,7 +1528,7 @@ describe("native branch", () => {
     noFreshSession(h)
     // The copied entry carried that provider's answer, so the child holds it already and its
     // first prompt is the new message alone (§3.4).
-    expect(h.prompts().at(-1)).toBe("<user>\nthree\n</user>")
+    expect(withoutNote(h.prompts().at(-1))).toBe("<user>\nthree\n</user>")
     // SAFETY: the row the child's first turn wrote, read back by shape (§3.1).
     expect((h.storage.values.get("session/session-2") as StoredRow | undefined)?.foreign).toEqual(["a2"])
     expect(text(parts)).toBe("c")

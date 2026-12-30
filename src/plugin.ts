@@ -25,7 +25,6 @@ import {
   AGENT_HEADER,
   commandText,
   DEFAULT_APPROVAL_MODE,
-  DEFAULT_TOOL_MODE,
   decideHostTools,
   INBOX_EVENTS,
   KIND_HEADER,
@@ -46,9 +45,8 @@ import {
   isContainment,
   isPrestart,
   layerEnv,
-  toolModeEnv,
+  toolEnv,
   type HostToolsDecision,
-  type ToolMode,
 } from "./config.ts"
 import {
   Sessions,
@@ -248,16 +246,11 @@ export default Plugin.define({
             "and a child orphaned by a host crash is not cleaned up",
         )
       }
-      // Which tool set this instance runs (ARCHITECTURE §4.6): absent is `"opencode"`, and one
-      // child serves one mode, because the environment below is fixed at spawn. There is no
-      // implicit fallback — a mode that cannot start refuses its turns and says which mode to
-      // use instead.
-      const toolMode = merged.settings.toolMode ?? DEFAULT_TOOL_MODE
-      // What `"opencode"` mode changes about the child (§4.6), merged on the one
+      // Vibe's own tools are switched off and OpenCode's are bridged in (§4.6), on the one
       // environment every child of this activation is spawned with: a session, the spare and a
-      // discovery child all carry it. `"vibe"` mode gets the user's own environment untouched.
-      // The settings file's `env` goes under those levers, so it cannot undo the mode (§3.12).
-      const env = toolModeEnv(toolMode, layerEnv(baseEnv, merged.settings.env ?? {}))
+      // discovery child all carry it. The settings file's `env` goes under those levers, so it
+      // cannot undo them (§3.12).
+      const env = toolEnv(layerEnv(baseEnv, merged.settings.env ?? {}))
 
       // The host's storage domain is Effect-based; the session registry is plain
       // promises, so this is the one adapter between them.
@@ -288,9 +281,7 @@ export default Plugin.define({
       // The host-tool bridge (ARCHITECTURE §4.6): on by default, off for `null` and `[]`.
       // An explicit array is an allowlist; absent is automatic, and automatic means the
       // empty array — the session advertises what each request actually carried.
-      const decision = decideHostTools(merged.settings.hostTools, toolMode)
-      const narrowing = hostToolsNarrowing(decision, toolMode, merged.settings.toolMode !== undefined)
-      if (narrowing !== undefined) notifier.notify("warning", narrowing)
+      const decision = decideHostTools(merged.settings.hostTools)
       const wiring = wireBridge(
         decision,
         decision.mode === "off" ? undefined : bridgeBinaryOption(merged.settings.bridgeBinary, env),
@@ -298,11 +289,10 @@ export default Plugin.define({
       )
       if (wiring.disabled !== undefined) notifier.notify("warning", wiring.disabled)
       const bridge = wiring.bridge
-      // Why `"opencode"` mode would have no tools at all (§4.6). Its turns all refuse on this,
-      // so the sentence has to name the cause the operator can act on; a listener that cannot
-      // bind is left to the session's own hello check, because activation learns that after the
-      // registry exists.
-      const bridgeCause = toolMode === "opencode" ? bridgeUnavailable(decision, wiring) : undefined
+      // Why there would be no tools at all (§4.6). Every turn refuses on this, so the sentence has
+      // to name the cause the operator can act on; a listener that cannot bind is left to the
+      // session's own hello check, because activation learns that after the registry exists.
+      const bridgeCause = bridgeUnavailable(decision, wiring)
       const hostTools =
         bridge === undefined ? undefined : decision.mode === "allow" ? [...decision.tools] : []
       // The question surface (§4.7). It is this host's own form API, not a second
@@ -381,29 +371,13 @@ export default Plugin.define({
           ctx.permission.assert(input as unknown as Parameters<typeof ctx.permission.assert>[0]),
         ...(hostTools === undefined ? undefined : { hostTools }),
         ...(bridge === undefined ? undefined : { bridge }),
-        // Which tools every session of this instance runs with, and — in `"opencode"` mode only —
-        // why there is no bridge to serve them (§4.6).
-        toolMode,
+        // Why there is no bridge to serve this instance's tools (§4.6).
         bridgeUnavailable: bridgeCause,
         forms,
         containment,
-        // The permission surface, used only to reject the one request an unattended ask
-        // for a bridged tool published, as soon as it is published.
         ...(bridge === undefined
           ? {}
           : {
-              permissionWatch: {
-                reply: async (sessionID: string, requestID: string, decision: "reject", message?: string) => {
-                  await Effect.runPromise(
-                    ctx.permission.reply({
-                      sessionID,
-                      requestID,
-                      decision,
-                      ...(message === undefined ? undefined : { message }),
-                    } as unknown as Parameters<typeof ctx.permission.reply>[0]),
-                  )
-                },
-              },
               // The one channel a backgrounded bridged call's result reaches Vibe through
               // (§3.9, §4.6): an inbox item, drained into the request the host builds next.
               synthetic: (message: SyntheticMessage) =>
@@ -580,36 +554,28 @@ export default Plugin.define({
           ),
       )
 
-      // With the bridge up, an ask for one of our bridged calls means one thing per
-      // mode (ARCHITECTURE §4.6). In `"vibe"` mode a Vibe-hosted session has no
-      // OpenCode UI, so the ask is rejected as soon as it is published and the park
-      // fails with the diagnostic; in `"opencode"` mode it is left to OpenCode's own
-      // dock, and the hybrid subscription below reads the answer. With the bridge off
-      // — the option off, no runtime, or a listener that could not bind — nothing
-      // subscribes and no ask is ever touched.
+      // With the bridge up, OpenCode's own dock answers the ask a bridged call raises (§4.6): the
+      // plugin only notes which request belongs to which parked call, and reads the answer in the
+      // subscription below. With the bridge off — the option off, no runtime, or a listener that
+      // could not bind — nothing subscribes.
       if (hostBridge) {
         yield* Effect.forkScoped(
           ctx.event
             .subscribe({ types: ["permission.asked"] })
             .pipe(
               Stream.runForEach((event) =>
-                Effect.promise(async () => {
-                  // The request's own id and the tool call it belongs to: the plugin rejects
-                  // exactly that request, and only when the call is a park it injected.
+                Effect.sync(() => {
+                  // The request's own id and the tool call it belongs to.
                   const data = (event as {
                     data?: {
                       id?: string
                       sessionID?: string
-                      action?: string
-                      resources?: ReadonlyArray<string>
                       source?: { id?: string }
                     }
                   }).data
-                  if (data?.sessionID === undefined || data.action === undefined) return
-                  await sessions.permissionAsked({
+                  if (data?.sessionID === undefined) return
+                  sessions.permissionAsked({
                     sessionID: data.sessionID,
-                    action: data.action,
-                    resources: data.resources,
                     requestID: data.id,
                     toolCallId: data.source?.id,
                   })
@@ -620,12 +586,12 @@ export default Plugin.define({
         )
       }
 
-      // The hybrid park (§4.6): OpenCode's own rules and dock answer every ask a bridged call
+      // The host-tool park (§4.6): OpenCode's own rules and dock answer every ask a bridged call
       // raises, and its own tool events carry what became of it. One subscription, because
       // the order matters — a `permission.replied` rejection is published before the
       // `session.tool.failed` that follows it, and that pair is what tells a decline from a
       // user stop without reading either message.
-      if (hostBridge && toolMode === "opencode") {
+      if (hostBridge) {
         yield* Effect.forkScoped(
           ctx.event
             .subscribe({ types: ["permission.replied", "session.tool.called", "session.tool.success", "session.tool.failed"] })
@@ -1859,36 +1825,21 @@ export function wireBridge(
 }
 
 /**
- * Why `"opencode"` mode has no bridge to serve its tools, or `undefined` when it has one. Every
- * tool of that mode is a bridged one, so a bridge that is off is a session with no tools at all,
- * and the refusal sentence has to say which of the two configured it (§4.6, §3.12).
+ * Why there is no bridge to serve this instance's tools, or `undefined` when it has one. Every
+ * tool is a bridged one, so a bridge that is off is a session with no tools at all, and the
+ * refusal sentence has to say which of the two configured it (§4.6, §3.12).
  */
 export function bridgeUnavailable(
   decision: HostToolsDecision,
   wiring: ReturnType<typeof wireBridge>,
 ): string | undefined {
-  if (decision.mode === "off") return 'the "hostTools" option turns the bridge off'
+  if (decision.mode === "off") {
+    return 'the "hostTools" option is null or [], which turns the bridge off; delete it, or list the tool names to bridge'
+  }
   if (wiring.bridge === undefined) {
     return "no JavaScript runtime was found to run it; set the plugin option `bridgeBinary`, or put `node` on PATH"
   }
   return undefined
-}
-
-/**
- * The warning an explicit `hostTools` list earns while nothing named the mode (§4.6): in
- * `"opencode"` mode that list is the session's whole tool set, so a list written to add one
- * tool to Vibe's own — what 0.4.x meant by it — silently takes every other one away.
- */
-export function hostToolsNarrowing(
-  decision: HostToolsDecision,
-  mode: ToolMode,
-  declared: boolean,
-): string | undefined {
-  if (declared || mode !== "opencode" || decision.mode !== "allow") return undefined
-  return (
-    'hostTools.narrowed an explicit "hostTools" list is now the whole tool set of the default "opencode" mode, ' +
-    'so every tool it does not name cannot be called; set "toolMode": "vibe" to keep 0.4.x behaviour'
-  )
 }
 
 /**

@@ -369,6 +369,22 @@ describe("what activation publishes", () => {
   })
 })
 
+describe('a config that still says toolMode "vibe"', () => {
+  test("it activates, warns once through the notifier, and leaves the file as written", async () => {
+    const config = JSON.stringify({ toolMode: "vibe", paidUsageWarning: false })
+    writeFileSync(settingsFile, config, "utf8")
+    const rig = domain()
+    const { exit } = await activate({ ...QUIET, toolMode: "vibe" }, rig.domain)
+    expect(exit._tag).toBe("Success")
+    await settled()
+
+    const removed = rig.published.filter((entry) => entry.data.message.includes('toolMode "vibe" was removed in 0.6.0'))
+    expect(removed.map((entry) => entry.data.level)).toEqual(["warning"])
+    expect(readFileSync(settingsFile, "utf8")).toBe(config)
+    rmSync(settingsFile, { force: true })
+  })
+})
+
 describe("the catalogue a cold activation discovers", () => {
   test("the reload republishes the discovered models, never the empty list the activation started on", async () => {
     // With no cache, activation serves nothing and forks the discovery. The provider it serves

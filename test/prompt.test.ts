@@ -301,20 +301,13 @@ describe("the note a seed opens with", () => {
 })
 
 describe("a seed whose request carries no system message", () => {
-  // A subagent session can reach the provider with no system message at all. In "opencode" mode
-  // the note is the only place a session learns that a call goes through `run_typescript`, so the
+  // A subagent session can reach the provider with no system message at all. The note is the only place a session learns that a call goes through `run_typescript`, so the
   // seed owes it one; measured 2026-12-20, two children seeded bare invented tool denials.
-  test("carries the note when the mode owes it one", () => {
-    const seed = transcript(users("one"), undefined, "NOTE-LINE", undefined, true).seed
+  test("carries the note", () => {
+    const seed = transcript(users("one"), undefined, "NOTE-LINE").seed
     expect(seed).toContain("<opencode-system>")
     expect(seed).toContain("NOTE-LINE")
     expect(seed.indexOf("<opencode-system>")).toBeLessThan(seed.indexOf("<user>"))
-  })
-
-  test("still carries none without that obligation", () => {
-    const seed = transcript(users("one"), undefined, "NOTE-LINE").seed
-    expect(seed).not.toContain("NOTE-LINE")
-    expect(seed).not.toContain("<opencode-system>")
   })
 
   test("does not add a second block when the request carried one", () => {
@@ -322,7 +315,7 @@ describe("a seed whose request carries no system message", () => {
       { role: "system", content: "HOST-SYSTEM" },
       { role: "user", content: [{ type: "text", text: "one" }] },
     ]
-    const seed = transcript(prompt, undefined, "NOTE-LINE", undefined, true).seed
+    const seed = transcript(prompt, undefined, "NOTE-LINE").seed
     expect(seed).toContain("HOST-SYSTEM")
     expect(seed).toContain("NOTE-LINE")
     expect(seed.split("<opencode-system>").length - 1).toBe(1)

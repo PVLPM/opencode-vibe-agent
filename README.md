@@ -75,25 +75,11 @@ After Vibe gains a model, run `/vibe-refresh-models` to pick it up without resta
 
 ## Tools and permissions
 
-`toolMode` decides whose tools the model uses.
+The model works with the tools OpenCode offers the session: files, shell, search, web, `subagent`, `question`, your
+OpenCode skills and MCP servers. OpenCode runs each call and applies your permission rules. Vibe's own tools, skills and
+connectors are turned off.
 
-| | `"opencode"` (default) | `"vibe"` |
-| --- | --- | --- |
-| Files, shell, search, web | OpenCode's tools | Vibe's tools |
-| Skills and MCP servers | the ones set up in OpenCode | Vibe's own, plus the ones OpenCode passes |
-| Permission rules | OpenCode's rules cover every OpenCode tool call | OpenCode sees only what Vibe asks about |
-
-**In `"vibe"` mode, your OpenCode rules do not cover everything.** Vibe runs some operations without asking, including reads
-inside the project and shell commands on its own allowlist, and OpenCode never sees them. An agent with `edit` and `shell`
-denied is therefore not guaranteed to be read-only in that mode.
-
-To switch, create `vibe-agent.json` in `~/.config/opencode` (the same path under `%USERPROFILE%` on Windows) and restart:
-
-```json
-{ "toolMode": "vibe" }
-```
-
-See [Tool modes](docs/USAGE.md#tool-modes) and [Permissions in vibe mode](docs/USAGE.md#permissions-in-vibe-mode).
+See [Tools](docs/USAGE.md#tools).
 
 ## Billing
 
@@ -132,7 +118,7 @@ See also [Known limitations](docs/TROUBLESHOOTING.md#known-limitations).
 ## Documentation
 
 - [Configuration](docs/CONFIGURATION.md): every setting, model limits and approval modes
-- [Usage](docs/USAGE.md): tool modes, permissions, commands, images, sessions, compaction and cost
+- [Usage](docs/USAGE.md): tools, permissions, commands, images, sessions, compaction and cost
 - [Troubleshooting](docs/TROUBLESHOOTING.md): common problems, logs, limitations, stored files and removal
 - [Contributing](CONTRIBUTING.md), [Development](docs/DEVELOPMENT.md) and [Architecture](docs/ARCHITECTURE.md)
 - [Changelog](CHANGELOG.md)
