@@ -54,6 +54,9 @@ later as its own message. Its `timeout` is removed, because it would stop a back
 such as `read`, are waited for, up to 45 seconds. Stopping the session does not stop a background command; stop it from
 OpenCode.
 
+The reply reaches the model when its program ends. If the program fails, is stopped or runs out of its 60 seconds after
+the reply, the model does not get the results that reply held. They stay in the session in OpenCode.
+
 OpenCode delivers new messages between steps. While a call answered as still running is unfinished, the results of the
 other calls of that step wait for it.
 

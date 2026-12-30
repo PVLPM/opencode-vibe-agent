@@ -9,7 +9,8 @@
 // are outside what a run shows. `parallel` has the canned model write one program that awaits three of OpenCode's
 // shell calls together; it reports whether they overlapped, which Vibe's stdio MCP client decides, and does not assert it.
 // The `parallel-*` scenarios send several commands through the plugin's `parallel` tool and report when each result
-// reached the model.
+// reached the model; `parallel-bound`, `-mixed`, `-approval` and `-stop` cover Vibe's 60 s bound, failed
+// calls, a late approval and a user stop.
 //
 //   node tools/acceptance/canned-live.mjs --vibe-acp <vibe-acp> --opencode <opencode> \
 //     [--plugin-root <worktree>] [--only undo,parallel] [--out <dir>] [--port 4810] [--keep]
@@ -187,6 +188,7 @@ fs.writeFileSync(
       { package: slash(plugin), options: { binary: slash(args["vibe-acp"]), bridgeBinary: slash(process.execPath) } },
     ],
     agents: Object.fromEntries(agents.map((agent) => [agent, { model }])),
+    permissions: [{ action: "shell", resource: "*needs-approval*", effect: "ask" }],
   }),
 )
 fs.writeFileSync(path.join(opencodeConfig, "vibe-agent.json"), JSON.stringify({ env: { CANNED_LIVE_KEY: PROVIDER_KEY } }))
@@ -410,6 +412,35 @@ setTimeout(() => { mark("end"); console.log("slept-" + name) }, Number(ms))
   return { statuses }
 }
 
+/** A command that prints `slept-<name>` after `ms` and ends with `code`. */
+const sleeper = (name, ms, code = 0) =>
+  `node -e "setTimeout(()=>{console.log('slept-'+'${name}');process.exit(${code})},${ms})"`
+const shellCall = (command) => ({ tool: "shell", input: { command } })
+const bridged = (calls) => `await tools.mcp_opencode_host.parallel({ calls: ${JSON.stringify(calls)} })`
+
+/** The requests of one prompt's conversation: when each arrived and what Vibe, not the model, said in it. */
+function watched(prompt) {
+  const earlier = requests.length
+  const asked = Date.now()
+  const told = (entry) =>
+    JSON.stringify(entry.body.messages.filter((message) => message.role !== "system" && message.role !== "assistant"))
+  // OpenCode's title request has no tools and quotes a part of the conversation.
+  const ours = () =>
+    requests.slice(earlier).filter((entry) => (entry.body.tools?.length ?? 0) > 0 && told(entry).includes(prompt))
+  const first = (needle) => ours().find((entry) => told(entry).includes(needle))
+  const last = () => told(ours().reduce((a, b) => (b.body.messages.length > a.body.messages.length ? b : a)))
+  return {
+    asked,
+    first,
+    copies: (needle) => last().split(needle).length - 1,
+    last,
+    report: (label, needle) => {
+      const entry = first(needle)
+      console.log(`NOTE ${prompt} ${label} reached the model ${entry ? `${((entry.at - asked) / 1000).toFixed(1)} s` : "never"}`)
+    },
+  }
+}
+
 /** `a` and `b` are two OpenCode processes on one database and one Vibe home. */
 const SCENARIOS = {
   async undo(a) {
@@ -559,6 +590,100 @@ return results`,
   async "parallel-instant"(a) {
     const { statuses } = await listed(a, "Q-3", [["one", 0], ["two", 0], ["three", 0]])
     check("one reply with all three instant results", statuses.filter((row) => row.endsWith("completed")).length === 3, statuses)
+  },
+  async "parallel-bound"(a) {
+    programs.set(
+      "B-1",
+      `const run = (command) => tools.mcp_opencode_host.shell({ command })
+return JSON.stringify(await Promise.allSettled([run(${JSON.stringify(sleeper("bound-one", 35_000))}), run(${JSON.stringify(sleeper("bound-two", 35_000))})]))`,
+    )
+    const session = await create(a, "parallel-bound")
+    const model = watched("B-1")
+    await send(a, session, "B-1")
+    await until(() => model.first("slept-bound-two"), "the cancelled call's result", 200_000)
+    await sleep(10_000)
+    model.report("the program's result", "slept-bound-one")
+    model.report("the cancelled call's result", "slept-bound-two")
+    console.log(`NOTE B-1 Vibe said: ${model.last().match(/mcp_opencode_host\.shell ran[^"\\]*/)?.[0]}`)
+    for (const name of ["bound-one", "bound-two"]) {
+      check(`B-1: ${name} reached the model once`, model.copies(`slept-${name}`) === 1, model.last())
+    }
+    const shown = JSON.stringify(await messages(a, session))
+    check("B-1: the turn was not fenced", !RESTART_NOTICE.test(shown) && !shown.includes('"outcome":"failed"'), shown)
+    const after = await turn(a, session, "N-1")
+    check("B-1: the session answers the next prompt", /canned-reply-\d+/.test(after) && !RESTART_NOTICE.test(after), after)
+  },
+  async "parallel-mixed"(a) {
+    const calls = [
+      { tool: "read", input: { path: "no-such-file.txt" } },
+      shellCall(sleeper("quick", 0)),
+      shellCall(sleeper("exit", 0, 3)),
+      shellCall(sleeper("slow", 20_000)),
+    ]
+    programs.set("M-X", `return ${bridged(calls)}`)
+    const session = await create(a, "parallel-mixed")
+    const model = watched("M-X")
+    await turn(a, session, "M-X")
+    await until(() => ["quick", "exit", "slow"].every((name) => model.first(`slept-${name}`)), "every result", 100_000)
+    await sleep(5_000)
+    const reply = model.first("[1/4] read:")
+    check("M-X: the list was answered", reply !== undefined, model.last())
+    model.report("the reply", "[1/4] read:")
+    console.log(`NOTE M-X statuses: ${model.last().match(/\[\d+\/\d+\] [a-z]+: [a-z ]+/g)?.join(", ")}`)
+    console.log(`NOTE M-X reply: ${model.last().slice(model.last().indexOf("[1/4]"), model.last().indexOf("[1/4]") + 900)}`)
+    check("M-X: the reply did not wait for the bound", reply.at - model.asked < 30_000, reply.at - model.asked)
+    for (const name of ["quick", "exit", "slow"]) {
+      model.report(name, `slept-${name}`)
+      check(`M-X: ${name} reached the model once`, model.copies(`slept-${name}`) === 1, model.last())
+    }
+  },
+  async "parallel-approval"(a) {
+    programs.set("A-1", `return ${bridged([shellCall(sleeper("free", 0)), shellCall(sleeper("needs-approval", 0))])}`)
+    const session = await create(a, "parallel-approval")
+    const model = watched("A-1")
+    await send(a, session, "A-1")
+    const ask = await until(async () => (await a("GET", `/session/${session}/permission`)).data?.[0], "the ask")
+    await until(() => model.first("[2/2] shell:"), "the reply", 100_000)
+    model.report("the reply", "[2/2] shell:")
+    console.log(`NOTE A-1 statuses: ${model.last().match(/\[\d+\/\d+\] shell: [a-z ]+/g)?.join(", ")}`)
+    await sleep(Math.max(0, 55_000 - (Date.now() - model.asked)))
+    check("A-1: no result before the approval", model.first("slept-needs-approval") === undefined, model.last())
+    console.log(`NOTE A-1 approved at ${((Date.now() - model.asked) / 1000).toFixed(1)} s`)
+    ok(await a("POST", `/session/${session}/permission/${ask.id}/reply`, { decision: "once" }), "approve")
+    await until(() => model.first("slept-needs-approval"), "the approved result", 100_000)
+    await sleep(10_000)
+    model.report("the approved result", "slept-needs-approval")
+    for (const name of ["free", "needs-approval"]) {
+      check(`A-1: ${name} reached the model once`, model.copies(`slept-${name}`) === 1, model.last())
+    }
+  },
+  async "parallel-stop"(a) {
+    const mark = path.join(run, "stop-mark.txt")
+    const script = path.join(run, "survivor.cjs")
+    fs.writeFileSync(
+      script,
+      `setTimeout(() => { require("node:fs").writeFileSync(${JSON.stringify(mark)}, "ran"); console.log("slept-survivor") }, 25000)`,
+    )
+    programs.set(
+      "S-1",
+      `await tools.mcp_opencode_host.parallel({ calls: ${JSON.stringify([shellCall(sleeper("before", 0)), shellCall(`node ${slash(script)}`)])} })
+return await tools.mcp_opencode_host.shell({ command: ${JSON.stringify(sleeper("holding", 40_000))} })`,
+    )
+    const session = await create(a, "parallel-stop")
+    const model = watched("S-1")
+    await send(a, session, "S-1")
+    await sleep(10_000)
+    await interrupt(a, session)
+    console.log(`NOTE S-1 stopped at ${((Date.now() - model.asked) / 1000).toFixed(1)} s`)
+    await sleep(40_000)
+    console.log(`NOTE S-1 the command ${fs.existsSync(mark) ? "finished after the stop" : "did not finish"}`)
+    model.report("the command's result, without a new prompt", "slept-survivor")
+    const shown = await messages(a, session)
+    console.log(`NOTE S-1 OpenCode's messages, newest first: ${shown.map((m) => `${m.type}${m.outcome ? `(${m.outcome})` : ""}${m.metadata?.source ? `[${m.metadata.source}]` : ""}`).join(", ")}`)
+    await turn(a, session, "S-2")
+    model.report("the command's result, after a new prompt", "slept-survivor")
+    console.log(`NOTE S-1 copies in the last context: before ${model.copies("slept-before")}, survivor ${model.copies("slept-survivor")}`)
+    console.log(`NOTE S-1 last context: ${model.last().slice(-1500)}`)
   },
   async "two-compact"(a, b) {
     const session = await create(a, "two-compact")

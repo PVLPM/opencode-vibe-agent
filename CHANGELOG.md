@@ -12,7 +12,8 @@ All notable changes to this project are documented here. The format follows
   `parallel` tool that takes a list of calls. OpenCode runs them together, each with its own card and permission rules,
   and the list is answered in the order given. Where the host's `shell` takes `background`, a shell command in the
   list runs in OpenCode's background: the reply comes with the first result, and each command still running reports
-  in a message of its own. A user stop does not stop those commands.
+  in a message of its own. A user stop does not stop those commands. If the model's program fails, is stopped or runs
+  out of time after the list was answered, the model does not get the results that reply held; they stay in OpenCode.
 
 ### Fixed
 
