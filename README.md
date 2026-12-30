@@ -10,9 +10,8 @@ select a model from the **Vibe Agent** (`vibe-agent`) provider, as you would any
 
 ![An OpenCode session on a Vibe model calling OpenCode tools, loading a skill, and running three subagents](https://raw.githubusercontent.com/PVLPM/opencode-vibe-agent/main/docs/media/demo.gif)
 
-Vibe decides what to do next, and by default OpenCode's tools do the work. File edits, shell commands and subagents show up
-in OpenCode as usual and follow your OpenCode permission rules. You can [switch to Vibe's own tools](#tools-and-permissions)
-instead.
+Vibe decides what to do next, and OpenCode's tools do the work. File edits, shell commands and subagents show up in
+OpenCode as usual and follow your OpenCode permission rules.
 
 ## Requirements
 
@@ -38,7 +37,7 @@ instead.
    opencode plugin add opencode-vibe-agent
    ```
 
-   Or add it to `~/.config/opencode/opencode.json` yourself. Append a version, as in `opencode-vibe-agent@0.5.5`, to pin a
+   Or add it to `~/.config/opencode/opencode.json` yourself. Append a version, as in `opencode-vibe-agent@0.6.0`, to pin a
    release.
 
    ```json
