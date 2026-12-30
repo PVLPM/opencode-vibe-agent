@@ -516,6 +516,7 @@ function parallelLines(prefix: string, tools: readonly NotedTool[]): readonly st
   return [
     "Several independent calls: make one `parallel` call. Separate calls run one after another.",
     fenced(program(`tools.${prefix}.parallel({ calls: [\n${entries.join("\n")}\n  ] })`)),
+    "`parallel` returns one text listing every call, not an array. `return` it as it is.",
   ]
 }
 
@@ -561,7 +562,7 @@ function toolHead(prefix: string, offered: readonly NotedTool[]): string {
     how,
     `Never call \`${prefix}.<name>\` as a tool of its own. ${off}`,
     `Tools, each written \`tools.${prefix}.<name>\`: ${bridgedTools(offered)}.`,
-    `To see a tool's input, call \`search_tool_functions\` with \`{"mode":"details","functions":["${prefix}.<name>"]}\`.`,
+    `To see a tool's input, call \`search_tool_functions\` with \`{"mode":"details","functions":["${prefix}.<name>"]}\`. A program has no \`search()\` function.`,
     ...parallelLines(prefix, offered),
     ...shellLines(offered),
     "A result marked running arrives later as a message. Do not run that call again. Do not sleep or poll. " +

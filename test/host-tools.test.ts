@@ -1631,12 +1631,14 @@ describe("the opencode tool mode", () => {
               `    { tool: "${first[0]}", input: ${first[1]} },\n` +
               `    { tool: "${second[0]}", input: ${second[1]} },\n` +
               "  ] })",
-          )
+          ) +
+          "\n`parallel` returns one text listing every call, not an array. `return` it as it is."
     return [
       `Use OpenCode's tools from inside \`run_typescript\`. ${how}`,
       `Never call \`mcp_opencode_host.<name>\` as a tool of its own. ${OFF}`,
       `Tools, each written \`tools.mcp_opencode_host.<name>\`: ${names}.`,
-      'To see a tool\'s input, call `search_tool_functions` with `{"mode":"details","functions":["mcp_opencode_host.<name>"]}`.',
+      'To see a tool\'s input, call `search_tool_functions` with `{"mode":"details","functions":["mcp_opencode_host.<name>"]}`. ' +
+        "A program has no `search()` function.",
       several,
       "A result marked running arrives later as a message. Do not run that call again. Do not sleep or poll. " +
         "Do the work that does not need it; if there is none, end your turn.",
