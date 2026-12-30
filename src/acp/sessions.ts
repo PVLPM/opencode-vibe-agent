@@ -76,6 +76,7 @@ import {
   NOTICE,
   ACP_IMAGE_TYPES,
   canonicalBase64,
+  backgroundWork,
   commandPrompt,
   content,
   decodedBytes,
@@ -632,6 +633,8 @@ interface Live {
   seen?: Seen
   /** Set once Vibe showed it took this prompt: evidence, or a successful response. */
   accepted?: boolean
+  /** The background list still owed once this prompt is accepted. */
+  background?: string
   /** The accepted-message count this prompt leaves behind, when the count is known. */
   messages?: number
   /** The journal coverage this accepted prompt leaves behind, when it is known. */
@@ -923,6 +926,11 @@ interface Entry {
    * the context, which is what `systemSentAt` tells apart from a block sent after it.
    */
   compactions?: number
+  /**
+   * OpenCode's background list this Vibe session has not been sent yet: a command opened the
+   * prompt after the checkpoint (§3.4). Memory only.
+   */
+  background?: string
   /** The `compactions` count at which `system` was sent to the session. */
   systemSentAt?: number
   /**
@@ -4096,6 +4104,10 @@ export class Sessions {
         const fresh = carried.filter((block) => entry.heard?.includes(hash([block])) !== true)
         carried.splice(0, carried.length, ...fresh)
       }
+      // The jobs OpenCode listed as running are sent once to a session that continues past the
+      // checkpoint, unless the checkpoint itself is what is sent (§3.4).
+      let owed = plan.seedSession ? undefined : entry.background
+      if (plan.checkpoint) owed = carried.length === 0 ? undefined : backgroundWork(plan.all[0]!)
       // A witnessed checkpoint that swallowed nothing and has no ask after it still has
       // one message to deliver: the checkpoint itself, which is what the host now shows in
       // place of the history Vibe already holds (§3.4). Without it the request adds no user
@@ -4104,6 +4116,9 @@ export class Sessions {
       // A command prompt must open with the command for Vibe to run it (§3.2), so it carries
       // no system block; the re-send waits for the prompt after it.
       const command = plan.seedSession ? undefined : commandPrompt(carried)
+      const listed = command === undefined && carried.length > 0 ? owed : undefined
+      live.background = listed === undefined ? owed : undefined
+      if (listed !== undefined) carried.unshift(listed)
       // The system content OpenCode applies on every request reaches Vibe again only when it
       // changed, or when a compaction may have dropped it (§3.2, §3.3).
       const text = this.systemText(entry, live, input.prompt, plan, carried, command)
@@ -4265,6 +4280,7 @@ export class Sessions {
       const taken = live.accepted === true && !spent
       if (taken) this.commitWakes(entry, live)
       if (taken && live.covers !== undefined) entry.covers = [...live.covers]
+      if (taken) entry.background = live.background
       // The block this prompt carried belongs to the session only when Vibe took the prompt:
       // a refused, fenced or unproven turn left it nothing, so the retry sends it again. The
       // count it was sent at is kept too, so a compaction that landed during the turn is not
@@ -5001,6 +5017,7 @@ export class Sessions {
     // A checkpoint is a fact about the session being dropped: the seeded session carries
     // the host's text as a prompt instead, and is compacted for none of it (§3.4).
     entry.checkpoint = undefined
+    entry.background = undefined
     entry.mirrored = undefined
     entry.compactedSeen = undefined
     entry.compacted = undefined

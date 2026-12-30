@@ -500,6 +500,26 @@ export function isCheckpoint(rendered: string): boolean {
   return blockLines(rendered)?.[0]?.startsWith(CHECKPOINT_OPEN) === true
 }
 
+/** OpenCode's note on the background list (`compaction-background.ts`, v2.7.0). */
+const BACKGROUND_NOTE =
+  "<background-work> lists this session's background jobs that were running when this checkpoint was written; " +
+  "each sends a <background-result> when it finishes."
+
+/**
+ * The list of jobs still running that OpenCode puts in a checkpoint, as Vibe is told it (§3.4).
+ * Read by position only: OpenCode writes it last, before the closing tag, and names it on the
+ * line above the summary. The summary and recent text are each followed by their own closing
+ * tag, so a list quoted inside them is never read.
+ */
+export function backgroundWork(rendered: string): string | undefined {
+  if (!isCheckpoint(rendered)) return undefined
+  const lines = blockLines(rendered)!
+  if (lines[1]?.includes(BACKGROUND_NOTE) !== true) return undefined
+  if (lines.at(-2) !== "</background-work>" || lines.at(-1) !== "</conversation-checkpoint>") return undefined
+  const list = lines.slice(lines.lastIndexOf("<background-work>"), -1).join("\n")
+  return `${BACKGROUND_NOTE} A job whose <background-result> follows below has already finished.\n\n${list}`
+}
+
 /**
  * The names Vibe runs a prompt's opening command for, lowercased the way it lowercases
  * them (`.upstream/mistral-vibe/vibe/acp/commands/controller.py:127`). Only the four this

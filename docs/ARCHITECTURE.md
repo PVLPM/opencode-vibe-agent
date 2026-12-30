@@ -383,6 +383,11 @@ Undos are applied in order:
 - Otherwise the turn seeds from the checkpoint's text and logs why.
 - This is held in memory, so a plugin restart between the compaction and the next turn seeds.
 - The checkpoint ends the journal mapping, so a later fork or undo in that session seeds.
+- OpenCode 2.7.0 lists the session's running background jobs in the checkpoint. A continuing session is sent that list
+  and OpenCode's note once, ahead of the next message, with a line saying that a job whose result follows has finished.
+  A command goes alone, so the list waits for the prompt after it. It is not added when the checkpoint itself is sent,
+  whether as a seed or because there is nothing else to send. It is read only from where OpenCode writes it: the note on
+  the checkpoint's second line and the list right before the closing tag.
 
 #### What is recorded
 
