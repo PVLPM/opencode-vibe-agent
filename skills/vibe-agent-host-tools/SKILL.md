@@ -1,30 +1,26 @@
 ---
 name: vibe-agent-host-tools
-description: Use when a Vibe session inside OpenCode needs OpenCode's own tools: which tool mode this session runs in, delegating with mcp_opencode_host.subagent instead of agents.spawn, a model id written as provider/model#variant, a wrong model id that says it is not available, running a long command, tracking todos with todowrite, asking the user with question, loading a skill, or deciding whether to wait for a background child.
+description: Use when a Vibe session inside OpenCode needs OpenCode's own tools: delegating with mcp_opencode_host.subagent instead of agents.spawn, a model id written as provider/model#variant, a wrong model id that says it is not available, running a long command, tracking todos with todowrite, asking the user with question, loading a skill, or deciding whether to wait for a background child.
 ---
 
 # Vibe host tools
 
 You are a Vibe session running inside OpenCode. OpenCode's tools are bridged into this session as `mcp_opencode_host.<tool>`, and a bridged call is made inside `run_typescript`, by awaiting it on `tools` as `await tools.mcp_opencode_host.<tool>({ ... })`. The bridged set is what the user sees, what OpenCode's permissions act on, and what reads the user's OpenCode configuration.
 
-## Which tool mode this session runs in
+## Vibe's own tools
 
-The plugin runs one mode per process. Read this session's opening note: in `opencode` mode it names every bridged tool the session has and says Vibe's own tools are off; in `vibe` mode it points at the bridge and leaves Vibe's tools as they are.
-
-Bridged tools are not in your visible tool list, so a name missing from it is not absent. In `opencode` mode the note is the list; in `vibe` mode a missing name is worth one `search_tool_functions` lookup, as below.
-
-What `opencode` mode means in practice: the bridged `read`, `write`, `edit`, `shell`, `grep` and the rest are your file and shell tools, while Vibe's own (`read_file`, `write_file`, `edit`, `bash`, `grep`, `web_fetch`, `todo`, `ask_user_question`, `skill`, `task`) stay registered but are denied when called — one wasted step, never a result. `agents.spawn` and Vibe's own wait tool are off. In `vibe` mode Vibe's own tools do the reading, editing, shell and web work and the bridged set is the smaller group named below.
+This session's opening note names every bridged tool it has. Vibe's own tools are off. The bridged `read`, `write`, `edit`, `shell`, `grep` and the rest are your file and shell tools, while Vibe's own (`read_file`, `write_file`, `edit`, `bash`, `grep`, `web_fetch`, `todo`, `ask_user_question`, `skill`, `task`) stay registered but are denied when called — one wasted step, never a result. `agents.spawn` and Vibe's own wait tool are off.
 
 ## Find a bridged tool
 
-In `opencode` mode the session's opening note names every bridged tool it has. A bridged tool is never a top-level tool: a call named `mcp_opencode_host.<tool>` is refused as an unsupported top-level tool, and the call that runs is `await tools.mcp_opencode_host.<tool>({ ... })` inside `run_typescript`. The names cover OpenCode's `read`, `write`, `edit`, `patch`, `glob`, `grep`, `shell`, `webfetch`, `websearch`, `todowrite`, `question`, `skill`, `subagent` and `execute` — and `list` on a host that offers a tool by that name, which OpenCode 2.5.1 does not. As many as the request carried, and no more. A tool that is absent is absent for this session, so read the note rather than assume.
+A bridged tool is never a top-level tool: a call named `mcp_opencode_host.<tool>` is refused as an unsupported top-level tool, and the call that runs is `await tools.mcp_opencode_host.<tool>({ ... })` inside `run_typescript`. The names cover OpenCode's `read`, `write`, `edit`, `patch`, `glob`, `grep`, `shell`, `webfetch`, `websearch`, `todowrite`, `question`, `skill`, `subagent` and `execute` — and `list` on a host that offers a tool by that name, which OpenCode 2.5.1 does not. As many as the request carried, and no more. A tool that is absent is absent for this session, so read the note rather than assume.
 
-In `vibe` mode bridged tools load on demand. When `mcp_opencode_host.subagent` is not in your visible tool list, look the name up with `search_tool_functions` itself, then call it the same way, inside `run_typescript`. One `details` call loads several schemas:
+To see a bridged tool's input, look its schema up with `search_tool_functions` itself, inside `run_typescript`. One `details` call loads several schemas:
 
 - `search_tool_functions({ mode: "best_match", query: "subagent" })` lists candidates.
 - `search_tool_functions({ mode: "details", functions: ["mcp_opencode_host.subagent", "mcp_opencode_host.execute"] })` loads both.
 
-Which tools are bridged follows the request. The plugin passes through what OpenCode offers — in `vibe` mode minus the tools Vibe already has — and the `hostTools` option can narrow the set further. Other `mcp_opencode_host.*` tools can appear from the user's own OpenCode MCP servers and plugins; read each one's own description for its input.
+Which tools are bridged follows the request. The plugin passes through what OpenCode offers, and the `hostTools` option can narrow the set further. Other `mcp_opencode_host.*` tools can appear from the user's own OpenCode MCP servers and plugins; read each one's own description for its input.
 
 ## Which tool to reach for
 
@@ -39,13 +35,11 @@ Which tools are bridged follows the request. The plugin passes through what Open
 
 Reach it as `await tools.mcp_opencode_host.execute({ code })` inside `run_typescript`; the `code` that program runs is `await tools.<namespace>.<tool>({ ... })`.
 
-In `vibe` mode Vibe's own `agents.spawn` stays the cheap choice for a short helper on your own model that the user does not need to watch; it does not exist in `opencode` mode, where `subagent` is the only way to delegate.
-
 ## Long commands and background work
 
 Never sleep and never poll for background work.
 
-In `opencode` mode a command goes through `tools.mcp_opencode_host.shell`, awaited in `run_typescript`. A call still running after 45 s is answered as running, and its result arrives as a message.
+A command goes through `tools.mcp_opencode_host.shell`, awaited in `run_typescript`. A call still running after 45 s is answered as running, and its result arrives as a message.
 
 - Where this session's `shell` takes `background: true`, use it for a command you expect to be slow and whose result your next step does not need. It returns at once and the result arrives as a message. An explicit `timeout` beside it stops the command.
 - Use `parallel` for several calls whose results you need now.

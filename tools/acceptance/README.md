@@ -32,7 +32,6 @@ copy through a tap wrapper, because `opencode serve` does not forward a plugin's
 
 | Flag | Effect |
 |---|---|
-| `--tool-mode opencode\|vibe` | writes the plugin option `toolMode`; unset leaves the plugin default |
 | `--permission ask` | OpenCode asks for `shell` and `edit`; `--permission default` leaves its own policy alone |
 | `--answer once,always,reject` | answers the asks of every session the run lists, in the order the rig first observes them, each after `--answer-delay-ms` (default 0) counted from that observation; asks past the list stay unanswered |
 | `--linger-ms <ms>` | keeps streaming after the parent turn ends, so a wake turn is captured |

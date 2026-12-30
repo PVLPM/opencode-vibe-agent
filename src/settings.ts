@@ -21,7 +21,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import type { PluginOptions } from "@opencode/plugin"
-import { DEFAULT_TOOL_MODE, decideHostTools, isToolMode, type ToolMode } from "./config.ts"
+import { decideHostTools } from "./config.ts"
 
 /** The file this plugin owns, inside OpenCode's global config directory. */
 const SETTINGS_FILE = "vibe-agent.json"
@@ -65,8 +65,6 @@ interface Draft {
   prestart?: boolean
   containment?: ContainmentMode
   hostTools?: readonly string[] | null
-  /** Which set of tools every session of this instance runs with (ARCHITECTURE §4.6). */
-  toolMode?: ToolMode
   bridgeBinary?: string
   allowPayg?: boolean
   paidUsageWarning?: boolean
@@ -98,6 +96,8 @@ export interface ParsedSettings {
    * ignored entry, because nothing is partly ignored when nothing was read.
    */
   readonly unreadable?: true
+  /** What the file's `toolMode` said, when it was one of the two values 0.5 accepted. */
+  readonly toolMode?: "opencode" | "vibe"
 }
 
 /**
@@ -150,6 +150,7 @@ export function parseSettings(text: string): ParsedSettings {
 
   const draft: Draft = {}
   const warnings: string[] = []
+  let toolMode: ParsedSettings["toolMode"]
   // In the file's own order, so the warning reads the way the file does.
   for (const key of Object.keys(file)) {
     if (!SETTINGS_KEYS.has(key)) {
@@ -209,18 +210,15 @@ export function parseSettings(text: string): ParsedSettings {
           warnings.push('"hostTools" must be null or an array of host tool names, so it is ignored')
           break
         }
-        // What the names mean is judged by `resolveOptions`, once the mode is settled: whether a
-        // host name Vibe already has can be bridged is a fact about the mode, and the mode may
-        // come from the options as well as from this file (§4.6).
         draft.hostTools = value
         break
       }
       case "toolMode": {
-        if (!isToolMode(raw)) {
-          warnings.push('"toolMode" must be "opencode" or "vibe", so it is ignored')
+        if (raw !== "opencode" && raw !== "vibe") {
+          warnings.push('"toolMode" must be "opencode", so it is ignored')
           break
         }
-        draft.toolMode = raw
+        toolMode = raw
         break
       }
       case "allowPayg": {
@@ -281,7 +279,7 @@ export function parseSettings(text: string): ParsedSettings {
       }
     }
   }
-  return { settings: draft, warnings }
+  return { settings: draft, warnings, ...(toolMode === undefined ? undefined : { toolMode }) }
 }
 
 /**
@@ -357,15 +355,21 @@ export function idleTimeoutMs(value: PluginSettings["idleTimeout"]): number | un
 }
 
 /** `decideHostTools`'s refusal, in the file's own voice, or `undefined` when the list is usable. */
-function hostToolsRefusal(tools: readonly string[], mode: ToolMode): string | undefined {
+function hostToolsRefusal(tools: readonly string[]): string | undefined {
   try {
-    decideHostTools(tools, mode)
+    decideHostTools(tools)
     return undefined
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     return `"hostTools" is not usable: ${message.replace(/^vibe-agent: /, "")}`
   }
 }
+
+/** What a config that still asks for the removed mode is told, once (§3.12). */
+const TOOL_MODE_REMOVED =
+  'vibe-agent: toolMode "vibe" was removed in 0.6.0. Vibe now runs with OpenCode\'s tools, and OpenCode\'s permission ' +
+  "rules apply to them. Vibe's own skills and MCP servers are not used: set up the ones you need in OpenCode. " +
+  'You can delete the "toolMode" setting.'
 
 /**
  * The `binary` a setting names, or `undefined` when it names none. A value that is not a
@@ -420,6 +424,8 @@ export interface ResolveInput {
 export interface ResolvedOptions {
   readonly settings: PluginSettings
   readonly warnings: readonly string[]
+  /** `"toolMode": "opencode"` is written somewhere, which declares an explicit `hostTools` list meant. */
+  readonly opencodeNamed: boolean
 }
 
 /**
@@ -449,20 +455,17 @@ export function resolveOptions(input: ResolveInput): ResolvedOptions {
       )
     } else draft.idleTimeout = value
   }
-  // `toolMode` works from either place too, and a value that is neither mode earns its own
-  // warning instead of quietly running the default (§4.6). `null` and `undefined` are both
+  // `toolMode` is read only to say what became of it (§4.6). `null` and `undefined` are both
   // "not set", the reading `optionFailure` gives them.
   const toolMode = options.toolMode
-  if (draft.toolMode === undefined && toolMode != null) {
-    if (isToolMode(toolMode)) draft.toolMode = toolMode
-    else warnings.push('vibe-agent: the plugin option "toolMode" must be "opencode" or "vibe", so it is ignored')
+  if (toolMode != null && toolMode !== "opencode" && toolMode !== "vibe") {
+    warnings.push('vibe-agent: the plugin option "toolMode" must be "opencode", so it is ignored')
   }
-  // `hostTools` is judged here, once the mode is settled (§4.6, §3.12): whether a name Vibe
-  // already has can be bridged depends on the mode, and the mode may come from the options. A
-  // list this mode cannot use is one warning and an absent key, never a throw at activation.
-  const mode = draft.toolMode ?? DEFAULT_TOOL_MODE
+  const named = [input.file.toolMode, toolMode]
+  if (named.includes("vibe")) warnings.push(TOOL_MODE_REMOVED)
+  // A list this build cannot use is one warning and an absent key, never a throw at activation.
   if (draft.hostTools !== undefined && draft.hostTools !== null) {
-    const refusal = hostToolsRefusal(draft.hostTools, mode)
+    const refusal = hostToolsRefusal(draft.hostTools)
     if (refusal !== undefined) {
       warnings.push(`vibe-agent: ${refusal}`)
       draft.hostTools = undefined
@@ -474,7 +477,7 @@ export function resolveOptions(input: ResolveInput): ResolvedOptions {
     if (value === undefined || value === null) continue
     warnings.push(ignoredOption(key, input.path))
   }
-  return { settings: draft, warnings }
+  return { settings: draft, warnings, opencodeNamed: named.includes("opencode") }
 }
 
 /**

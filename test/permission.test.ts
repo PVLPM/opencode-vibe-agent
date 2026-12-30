@@ -259,12 +259,50 @@ describe("the resources an approval may save (§4.2)", () => {
   })
 })
 
+/**
+ * What can still reach the relay while Vibe's own tools are off (§4.6): the two tools Vibe keeps,
+ * and a request that carries its own call because nothing announced it.
+ */
+describe("what still reaches the relay", () => {
+  test("an ask for a meta tool is relayed as the generic action", async () => {
+    const h = harness(
+      {
+        turns: [
+          [
+            { call: { id: "m1", tool: "run_typescript", input: { code: "1" } } },
+            { permission: { id: "m1" } },
+            { text: "done" },
+          ],
+        ],
+      },
+      { hostTools: [] },
+    )
+    await h.ready()
+    await driveTurn(h.sessions, { prompt: userPrompt("go") })
+    expect(h.assertions.map((seen) => [seen.input.action, seen.input.resources])).toEqual([["vibe", ["run_typescript"]]])
+    expect(answered(h, "m1")).toBe("allow_once")
+    await h.dispose()
+  })
+
+  test("an unannounced ask for a native tool is put to OpenCode's rules, and a denial is a reject", async () => {
+    const h = harness(
+      { turns: [[{ permission: { id: "s1", tool: "bash", input: { command: "ls" } } }, { text: "done" }]] },
+      { hostTools: [], assert: denying },
+    )
+    await h.ready()
+    await driveTurn(h.sessions, { prompt: userPrompt("go") })
+    expect(answered(h, "s1")).toBe("reject_once")
+    await h.dispose()
+  })
+})
+
 describe("the relay end to end", () => {
-  const askCall = { call: { id: "c1", tool: "bash" as const, input: { command: "npm test" } } }
-  const askPermission = { permission: { id: "c1" } }
+  // Nothing announced these calls, so each request carries its own (§4.1): the one shape in
+  // which a native tool's ask is still put to OpenCode.
+  const askPermission = { permission: { id: "c1", tool: "bash", input: { command: "npm test" } } }
 
   test("an allowed ask is answered allow_once, with the session's own binding", async () => {
-    const h = harness({ turns: [[askCall, askPermission, { text: "done" }]] })
+    const h = harness({ turns: [[askPermission, { text: "done" }]] })
     const sent = await driveTurn(h.sessions, { prompt: userPrompt("run the tests"), agent: "build" })
     expect(sent.length).toBeGreaterThan(0)
     const assertion = h.assertions[0]!.input
@@ -277,7 +315,7 @@ describe("the relay end to end", () => {
   })
 
   test("an allowed ask offers its exact resource to \"always\"", async () => {
-    const h = harness({ turns: [[askCall, askPermission, { text: "done" }]] })
+    const h = harness({ turns: [[askPermission, { text: "done" }]] })
     await driveTurn(h.sessions, { prompt: userPrompt("run the tests") })
     // What the host persists on "always" is the resource the prompt shows, and
     // the answer to Vibe is still a one-time grant.
@@ -290,8 +328,7 @@ describe("the relay end to end", () => {
     const h = harness({
       turns: [
         [
-          { call: { id: "c1", tool: "bash", input: { command: "rm -rf build/*" } } },
-          askPermission,
+          { permission: { id: "c1", tool: "bash", input: { command: "rm -rf build/*" } } },
           { text: "done" },
         ],
       ],
@@ -306,14 +343,14 @@ describe("the relay end to end", () => {
   })
 
   test("a deny rule answers the reject option", async () => {
-    const h = harness({ turns: [[askCall, askPermission, { text: "done" }]] }, { assert: denying })
+    const h = harness({ turns: [[askPermission, { text: "done" }]] }, { assert: denying })
     await driveTurn(h.sessions, { prompt: userPrompt("run the tests") }).catch(() => undefined)
     expect(answered(h, "c1")).toBe("reject_once")
     await h.dispose()
   })
 
   test("a plain rejection answers the reject option and fences the step", async () => {
-    const h = harness({ turns: [[askCall, askPermission, { afterMs: 5_000 }, { text: "done" }]] }, { assert: rejecting, cancelSettleMs: 300 })
+    const h = harness({ turns: [[askPermission, { afterMs: 5_000 }, { text: "done" }]] }, { assert: rejecting, cancelSettleMs: 300 })
     const result = await h.settle({ prompt: userPrompt("run the tests") })
     expect(answered(h, "c1")).toBe("reject_once")
     expect(h.events.some((entry) => entry.event === "turn.fenced")).toBe(true)
@@ -327,7 +364,7 @@ describe("the relay end to end", () => {
   test("an abort while asking removes the pending request", async () => {
     // An assertion that never answers is what a pending OpenCode prompt is.
     const seen: Parameters<typeof asking>[0] = []
-    const h = harness({ turns: [[askCall, askPermission, { afterMs: 10_000 }, { text: "done" }]] }, {
+    const h = harness({ turns: [[askPermission, { afterMs: 10_000 }, { text: "done" }]] }, {
       assert: asking(seen),
       cancelSettleMs: 300,
     })
@@ -349,10 +386,8 @@ describe("the relay end to end", () => {
       {
         turns: [
           [
-            askCall,
             askPermission,
-            { call: { id: "c2", tool: "write_file", input: { filePath: "a.txt", content: "x" } } },
-            { permission: { id: "c2" } },
+            { permission: { id: "c2", tool: "write_file", input: { filePath: "a.txt", content: "x" } } },
             { text: "done" },
           ],
         ],
@@ -369,33 +404,19 @@ describe("the relay end to end", () => {
     await h.dispose()
   })
 
-  test("a silent operation never reaches the relay", async () => {
-    // Vibe runs reads and allowlisted commands without asking; nothing may appear
-    // in OpenCode for them.
-    const h = harness({
-      turns: [
-        [
-          { call: { id: "s1", tool: "read_file", input: { filePath: "a.txt" } } },
-          { update: { id: "s1", status: "completed", text: "contents" } },
-          { call: { id: "s2", tool: "bash", input: { command: "ls" } } },
-          { update: { id: "s2", status: "completed", text: "a.txt" } },
-          { text: "done" },
-        ],
-      ],
-    })
-    await driveTurn(h.sessions, { prompt: userPrompt("look around") })
-    expect(h.assertions).toHaveLength(0)
-    expect(h.entries("permission-answer")).toHaveLength(0)
-    await h.dispose()
-  })
-
   test("an outside-directory ask asserts the directory before the action", async () => {
     const h = harness(
       {
         turns: [
           [
-            { call: { id: "c1", tool: "read_file", input: { filePath: "/elsewhere/target.txt" } } },
-            { permission: { id: "c1", scope: ["outside_directory"] } },
+            {
+              permission: {
+                id: "c1",
+                scope: ["outside_directory"],
+                tool: "read_file",
+                input: { filePath: "/elsewhere/target.txt" },
+              },
+            },
             { text: "done" },
           ],
         ],
@@ -422,7 +443,7 @@ describe("the relay end to end", () => {
     const h = harness({
       turns: [
         [
-          askCall,
+          { call: { id: "c1", tool: "run_typescript", input: { code: "1" } } },
           // Two asks for the same announcement: one maps, the other cannot.
           { permissions: [{ id: "c1" }, { id: "c1" }] },
           { text: "done" },

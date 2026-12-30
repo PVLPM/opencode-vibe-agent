@@ -19,10 +19,9 @@ import {
   bridgeRefusal,
   isContainment,
   isPrestart,
-  isToolMode,
   layerEnv,
-  toolModeEnv,
-  toolSteer,
+  toolEnv,
+  SUBAGENT_STEER,
 } from "../src/config.ts"
 
 /** The manifest this package ships as, read independently of the plugin. */
@@ -107,27 +106,13 @@ describe("the containment option", () => {
   })
 })
 
-describe("the toolMode option", () => {
-  // Absent is the default and either name is usable; anything else is a value the settings
-  // decoder ignores with one warning, which words it with these same two names.
-  test.each([
-    [undefined, true],
-    ["opencode", true],
-    ["vibe", true],
-    ["native", false],
-    ["", false],
-    [true, false],
-    [null, false],
-  ])("isToolMode(%p) is %p", (value, expected) => {
-    expect(isToolMode(value)).toBe(expected)
-  })
-
-  test("`opencode` mode sets its six variables, and never VIBE_ENABLE_MCP", () => {
+describe("the environment the child is started with", () => {
+  test("it sets its six variables, and never VIBE_ENABLE_MCP", () => {
     // ARCHITECTURE §4.6: the allowlist is what keeps the session-declared
     // bridge advertised, the denylist is what still holds once an agent profile replaces
     // `enabled_tools`, and `VIBE_ENABLE_MCP=false` is absent because it marks every MCP server
     // disabled — the bridge included.
-    const env = toolModeEnv("opencode", { PATH: "/bin", VIBE_ENABLED_TOOLS: '["mine"]' })
+    const env = toolEnv({ PATH: "/bin", VIBE_ENABLED_TOOLS: '["mine"]' })
     expect(env.PATH).toBe("/bin")
     expect(env.VIBE_ENABLED_TOOLS).toBe('["opencode_host_*"]')
     expect(JSON.parse(env.VIBE_DISABLED_TOOLS!)).toEqual([
@@ -165,19 +150,14 @@ describe("the toolMode option", () => {
     ])
   })
 
-  test("`vibe` mode leaves the user's own environment alone, VIBE_* variables included", () => {
-    const env = { PATH: "/bin", VIBE_ENABLED_TOOLS: '["mine"]' }
-    expect(toolModeEnv("vibe", env)).toBe(env)
-  })
-
-  test("configured variables win over the launcher's, and `opencode` mode's levers win over both", () => {
+  test("configured variables win over the launcher's, and the levers win over both", () => {
     const configured = layerEnv({ VIBE_HOME: "/old", KEEP: "1" }, { VIBE_HOME: "/new", VIBE_ENABLED_TOOLS: '["bash"]' })
     expect(configured).toEqual({ KEEP: "1", VIBE_HOME: "/new", VIBE_ENABLED_TOOLS: '["bash"]' })
-    expect(toolModeEnv("opencode", configured).VIBE_ENABLED_TOOLS).toBe('["opencode_host_*"]')
+    expect(toolEnv(configured).VIBE_ENABLED_TOOLS).toBe('["opencode_host_*"]')
   })
 
-  test("no spelling of a lever survives `opencode` mode, because Vibe reads them without case", () => {
-    const env = toolModeEnv("opencode", { VIBE_ENABLED_TOOLS: '["grep"]', vibe_enabled_tools: '["bash"]' })
+  test("no spelling of a lever survives, because Vibe reads them without case", () => {
+    const env = toolEnv({ VIBE_ENABLED_TOOLS: '["grep"]', vibe_enabled_tools: '["bash"]' })
     expect(env.VIBE_ENABLED_TOOLS).toBe('["opencode_host_*"]')
     expect(env.vibe_enabled_tools).toBeUndefined()
   })
@@ -188,37 +168,21 @@ describe("the toolMode option", () => {
     expect(layerEnv({ Path: "old" }, { PATH: "new" }, false)).toEqual({ Path: "old", PATH: "new" })
   })
 
-  test("the refusal names the cause, and the mode that needs no bridge", () => {
+  test("the refusal names the cause and the fix", () => {
     expect(bridgeRefusal("the bridge did not say hello after `session/new`")).toBe(
-      'vibe-agent: toolMode "opencode" needs the OpenCode tool bridge, which could not start (the bridge did not ' +
-        'say hello after `session/new`). Set "toolMode": "vibe" (plugin option or vibe-agent.json) to use ' +
-        "Vibe's own tools.",
+      "vibe-agent: the OpenCode tool bridge could not start (the bridge did not say hello after `session/new`), " +
+        "so Vibe has no tools and nothing was sent. Fix that cause and restart OpenCode.",
     )
   })
 })
 
 describe("the steer a bridged tool carries", () => {
-  test("`opencode` mode has no second tool to steer away from, so only `subagent` is steered", () => {
-    // Vibe's own todo, ask and skill tools are switched off by the child environment, so a
-    // sentence pointing at them would name a tool the model cannot call.
-    expect(["todowrite", "question", "skill"].map((name) => toolSteer(name, "opencode"))).toEqual([
-      undefined,
-      undefined,
-      undefined,
-    ])
-    expect(toolSteer("codesearch", "opencode")).toBeUndefined()
-    expect(toolSteer("todowrite", "vibe")).toContain("instead of your built-in `todo` tool")
-  })
-
-  test("the `subagent` steer drops the wait tool that mode switched off, and names the bridged execute", () => {
-    const steer = toolSteer("subagent", "opencode")!
+  test("the `subagent` steer names no wait tool, which is switched off, and names the bridged execute", () => {
+    const steer = SUBAGENT_STEER
     expect(steer).toContain("Do not wait or poll for it: finish your remaining steps and end the turn.")
     // Not "wait tool": `await tools.opencode.models` carries that pair of words itself.
     expect(steer).not.toContain("including with your own wait tool")
     // The retry is one bridged tool inside another: a top-level `mcp_opencode_host.execute` is refused.
     expect(steer).toContain("inside `tools.mcp_opencode_host.execute(...)` from `run_typescript`")
-    const vibe = toolSteer("subagent", "vibe")!
-    expect(vibe).toContain("including with your own wait tool")
-    expect(vibe).toContain("inside `execute`")
   })
 })

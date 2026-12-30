@@ -25,10 +25,8 @@ Terms used throughout:
 ## 1. Product
 
 An OpenCode V2 provider plugin that runs Mistral's official Vibe runtime, `vibe-acp`, over ACP. Vibe keeps its own agent
-loop, context, `AGENTS.md` handling, sessions, compaction and caching. `toolMode` decides whose tools it uses (§4.6):
-
-- `"opencode"`, the default, switches Vibe's tools off and bridges every OpenCode tool into its loop.
-- `"vibe"` keeps Vibe's shell, file, search, skill and MCP tools and bridges the OpenCode tools Vibe lacks.
+loop, context, `AGENTS.md` handling, sessions, compaction and caching. The plugin switches Vibe's tools off and bridges
+every OpenCode tool into its loop (§4.6).
 
 The plugin does the integration OpenCode cannot do itself: provider registration, model and level discovery, permission
 relay, streaming, usage, cancellation, the tool bridge and process cleanup. Optional Vibe configuration stays with the
@@ -43,7 +41,7 @@ the ACP client's filesystem and terminal capabilities (§3.1).
    practical result is the same.
 2. The plugin writes no Vibe configuration file and never answers a permission request with a session or permanent
    grant.
-3. OpenCode evaluates every approval request Vibe sends (§4). Nothing is presented as enforced that is not enforced, and
+3. OpenCode's rules decide every bridged call (§4). Nothing is presented as enforced that is not enforced, and
    what bypasses OpenCode is documented at setup.
 4. Fail closed only for the user's own billing limit (§5) and containment (§3.5). Everything else fails softly, with an
    explanation. `containment: "taskkill"` is the one opt-out: it exists only on Windows and gives up the guarantee that
@@ -85,8 +83,8 @@ the ACP client's filesystem and terminal capabilities (§3.1).
   next turn spawns a child and reopens the session with `session/load`.
 - The child uses the user's own Vibe home (`~/.vibe` or `VIBE_HOME`). The plugin generates no home, tool policy or trust
   store.
-- Its environment is OpenCode's, then the settings file's `env` (§3.12), then the variables `"opencode"` mode sets
-  (§4.6). Vibe selects the credential itself, exactly as it would in a terminal, `MISTRAL_API_KEY` included (§5).
+- Its environment is OpenCode's, then the settings file's `env` (§3.12), then the variables that switch Vibe's own tools
+  off (§4.6). Vibe selects the credential itself, exactly as it would in a terminal, `MISTRAL_API_KEY` included (§5).
 - `clientCapabilities` advertises no filesystem or terminal. The only capability advertised is `elicitation.form`, when
   the child can show a form in OpenCode's question dock (§4.7).
 
@@ -215,8 +213,8 @@ running.
   in the user turn because ACP cannot append to Vibe's system prompt
   ([mistral-vibe#1703](https://github.com/mistralai/mistral-vibe/issues/1703)). The plugin never sets
   `system_prompt_id`, which would switch off Vibe's per-model prompt tuning.
-- A request without a system message still seeds a block with the note alone in `"opencode"` mode, where the note is the
-  only explanation of how to call a tool. In `"vibe"` mode it seeds no block.
+- A request without a system message still seeds a block with the note alone, because the note is the only explanation
+  of how to call a tool.
 
 #### Instruction files Vibe reads itself
 
@@ -537,9 +535,7 @@ OpenCode publishes each background result as a synthetic `session.inbox.enqueued
 subagent, a code-mode job, generated media, or a bridged call this plugin answered as still running (§4.6). The plugin
 delivers it to Vibe as a message.
 
-- An item counts when its `source` is in `BACKGROUND_SOURCES`. Its text is never inspected. The set is the same in both
-  tool modes.
-- Its identity is the notification id. Nothing is deduplicated by content or child session.
+- An item counts when its `source` is in `BACKGROUND_SOURCES`. Its text is never inspected. - Its identity is the notification id. Nothing is deduplicated by content or child session.
 - The id goes into the pending set, stored in the row. On each request the `context` hook publishes the pending ids that
   request carries, with the request's message ids, under `event.options["wakes"]`. `doStream` reads them back from
   `providerOptions["vibe-agent"]`.
@@ -642,7 +638,7 @@ Accepted values:
 | `args` | an array of non-empty strings |
 | `prestart`, `allowPayg`, `paidUsageWarning` | a boolean |
 | `containment` | `"job"` or `"taskkill"` |
-| `toolMode` | `"opencode"` or `"vibe"` |
+| `toolMode` | `"opencode"`; `"vibe"`, removed in 0.6.0, raises a warning that says so |
 | `hostTools` | an array of tool names, or `null` |
 | `idleTimeout` | minutes as a non-negative number, or `false` |
 | `thinking` | a level name or `null` |
@@ -651,7 +647,6 @@ Accepted values:
 
 - An unknown key or a value that does not fit is ignored. One warning lists every ignored entry, and the rest of the
   file applies. `thinkingByModel` and `env` are refused whole when one entry is wrong.
-- `toolMode` is settled before `hostTools`, because it decides which names can be bridged (§4.6).
 - `env` applies to every `vibe-acp` the activation starts, in the order §3.1 gives. On Windows a name replaces the
   host's whatever its case. Finding `vibe-acp` uses the host's environment only; finding `node` for the bridge uses the
   merged one.
@@ -660,8 +655,10 @@ Accepted values:
 
 ### 4.1 Ownership
 
-Vibe runs its own tools and decides which operations need approval. This applies to `"vibe"` mode; §4.6 covers
-`"opencode"` mode.
+OpenCode owns every tool call: each runs as OpenCode's own tool, under its permission check (§4.6). Vibe's own tools are
+switched off, and the request Vibe sends before a bridged call is answered by the plugin.
+
+A request Vibe sends about anything else is relayed:
 
 - Each `session/request_permission` is matched to its `tool_call` by session and `toolCallId`, and relayed to OpenCode's
   `ctx.permission.assert` with the effective agent and session. OpenCode applies its rules and saved approvals and shows
@@ -670,6 +667,9 @@ Vibe runs its own tools and decides which operations need approval. This applies
   check still applies.
 - The answer to Vibe is `allow_once` on allow, the reject option on a denial or decline, and cancelled on an abort.
   "Always" is stored by OpenCode as a project rule, never by Vibe.
+
+A request for one of Vibe's own tools whose call was announced is refused without reaching OpenCode (§4.6). The relay
+therefore serves `search_tool_functions`, `run_typescript` and unannounced requests.
 
 ### 4.2 Relay
 
@@ -694,56 +694,44 @@ Vibe runs its own tools and decides which operations need approval. This applies
 
 ### 4.3 What OpenCode does and does not decide
 
-In `"vibe"` mode OpenCode decides only the requests Vibe sends, on the resources they state. It does not repeat its own
-tools' checks, such as shell parsing or redirect checks, and it never sees what Vibe runs without asking:
+OpenCode's rules decide every bridged call, which goes through OpenCode's own tool and its permission check.
 
-- reads and searches inside the workspace, allowlisted shell commands (even in `ask` mode), skills, todos, process
-  output, listing and stopping, and scratchpad reads;
-- anything the user's Vibe configuration, skills or MCP servers allow;
-- whatever the approval mode approves by itself (§4.4).
-
-README.md states this gap at setup, and USAGE.md lists it.
-
-In `"opencode"` mode every bridged call goes through OpenCode's own tool and its permission check, so OpenCode's rules
-decide.
+For a request Vibe sends, OpenCode decides on the resources it states. It does not repeat its own tools' checks, such as
+shell parsing or redirect checks. It never sees an operation Vibe performs without asking, which needs one of Vibe's own
+tools to have been put back by an agent profile or an organisation's configuration (§4.6).
 
 ### 4.4 Approval mode
 
 The per-model option `mode` can be set per agent: `ask` (default), `accept-edits` (edits inside the workspace),
-`smart-approve` (a Vibe utility model decides first) or `auto-approve` (everything). `smart-approve` may use another
+`smart-approve` (a Vibe utility model decides first) or `auto-approve` (everything). It only affects what Vibe would otherwise ask or run
+itself (§4.3). `smart-approve` may use another
 provider and credential, which §5's account read does not describe.
 
 ### 4.5 Roles
 
-There are no enforced read-only Vibe roles. In `"vibe"` mode, `ask` with OpenCode deny rules for `edit` and `shell`
-refuses the edits and commands Vibe asks about. That is not a read-only guarantee (§4.3).
+There are no enforced read-only Vibe roles. OpenCode deny rules for `edit` and `shell` refuse the bridged calls, which
+is not a read-only guarantee against a Vibe tool that runs anyway (§4.6).
 
 ### 4.6 Host-tool bridge (on by default)
 
 #### Which tools are bridged
 
 - Each Vibe session is offered the tools OpenCode passed in that request, in OpenCode's order.
-- `"vibe"` mode leaves out the names in `NATIVE_TOOL_NAMES`, because Vibe has its own: `bash`, `shell`, `read`, `write`,
-  `edit`, `patch`, `multiedit`, `apply_patch`, `grep`, `webfetch`, `websearch` and `task`. `"opencode"` mode leaves out
-  nothing.
-- `hostTools` as an array is an allowlist. `[]` or `null` turns the bridge off. A name OpenCode does not pass has no
-  effect. In `"vibe"` mode, naming a tool Vibe already has is refused with a warning, and the setting is ignored.
-- In `"opencode"` mode an allowlist is the session's whole tool set. A list set while `toolMode` is not named raises the
-  `hostTools.narrowed` warning, because under 0.4.x the same list only added tools to Vibe's own.
+- `hostTools` as an array is an allowlist and the session's whole tool set. `[]` or `null` turns the bridge off. A name
+  OpenCode does not pass has no effect.
+- A list set while `toolMode` is not named raises the `hostTools.narrowed` warning, because under 0.4.x the same list
+  only added tools to Vibe's own.
 - A tool is skipped, with one `tools.skipped` note, when its name does not fit MCP's `^[A-Za-z0-9_-]{1,64}$` or its
   input schema is not an object.
-- `question` is not bridged automatically when the child can show Vibe's own question (§4.7).
 - The list is fixed when the Vibe session opens, because Vibe ignores `tools/list_changed`. A call for a tool the
   session does not advertise is refused.
 - `tools.bridged <sessionID> <names>` records once per Vibe session what it was offered.
 
 #### Tool descriptions and the skill
 
-- In `"vibe"` mode, `todowrite`, `question` and `skill` are described as the ones to prefer over Vibe's, because they
-  use OpenCode's interface and skill folders.
-- `subagent` says in both modes that its child runs in the background, that the result arrives as a message after the
-  turn ends, and that the model must not wait or poll. It also explains the `model` and `agent` arguments, and how to
-  list models through `execute` after one was refused.
+- `subagent` says that its child runs in the background, that the result arrives as a message after the turn ends, and
+  that the model must not wait or poll. It also explains the `model` and `agent` arguments, and how to list models
+  through `execute` after one was refused.
 - `skills/vibe-agent-host-tools/SKILL.md` is registered on OpenCode's skill domain while the plugin is active. No file
   is written to a skill folder. A host without that domain costs a `skill.disabled` line.
 
@@ -753,7 +741,7 @@ The note opens the system block (§3.2). It says that the model runs inside Open
 and slash commands belong to OpenCode, and that `/vibe-*` commands are the user's. With the bridge on it also explains
 how to call the tools.
 
-`"opencode"` mode's note has to correct the tool list the model sees, because Vibe 3.2.x still lists `read_file`,
+The note has to correct the tool list the model sees, because Vibe 3.2.x still lists `read_file`,
 `write_file`, `edit`, `bash` and `skill` and denies every call to them
 ([mistral-vibe#1552](https://github.com/mistralai/mistral-vibe/issues/1552)). It therefore:
 
@@ -772,10 +760,10 @@ how to call the tools.
 In the forwarded system block, OpenCode's wording about the `skill` tool is rewritten to the bridged call. The rewrite
 matches OpenCode 2.5.1's text, so a host that rewords it leaves a name the model cannot call.
 
-#### `"opencode"` mode's environment
+#### Vibe's environment
 
-The mode belongs to the child, because its environment is fixed at spawn. The spare and discovery use the same one.
-`"vibe"` mode adds nothing to the user's environment. `"opencode"` mode sets six variables (`OPENCODE_TOOL_ENV`):
+A child's environment is fixed at spawn. Every child, the spare and discovery included, gets six variables
+(`OPENCODE_TOOL_ENV`):
 
 | Variable | Value |
 | --- | --- |
@@ -793,12 +781,10 @@ The mode belongs to the child, because its environment is fixed at spawn. The sp
 
 #### When the bridge is missing
 
-- `"opencode"` mode has no tools without the bridge, so a turn is refused with the cause and the way back,
-  `"toolMode": "vibe"`. The causes are `hostTools` turned off, no JavaScript runtime, an endpoint that could not be
-  bound, and a bridge that does not connect.
+- The model has no tools without the bridge, so a turn is refused with the cause. The causes are `hostTools` turned
+  off, no JavaScript runtime, an endpoint that could not be bound, and a bridge that does not connect.
 - After `session/new`, a turn waits up to 10 s (`BRIDGE_HELLO_GRACE_MS`) for the bridge to say hello, once per session.
   Later turns are refused until a late hello arrives or the child is replaced.
-- In `"vibe"` mode a bridge that cannot start logs `hostTools.disabled`, and turns run without it.
 
 #### The connection
 
@@ -822,9 +808,8 @@ The mode belongs to the child, because its environment is fixed at spawn. The sp
    an earlier step announced.
 4. The plugin emits the call as an ordinary tool call. OpenCode starts it as soon as the event arrives, with the stream
    still open, and sends the next request once the stream has ended and every tool of the step has finished.
-5. `"vibe"` mode ends the stream at the call with `tool-calls`. `"opencode"` mode keeps it open, so that further calls
-   are emitted into it and run beside the first, and ends it as described below. In both, the Vibe turn keeps running,
-   detached, once the stream has ended.
+5. The stream stays open, so that further calls are emitted into it and run beside the first, and ends as described
+   below. The Vibe turn keeps running, detached, once the stream has ended.
 6. The plugin recognises the request that follows because its last `role: "tool"` message holds the id of a known call.
    It resolves that step's calls, and the request's stream carries the rest of the turn. No new prompt is sent.
 
@@ -834,14 +819,13 @@ Further rules:
   replays earlier results in every request.
 - A user message in the same request, such as a steer or loaded instructions, is sent to Vibe after the running turn
   settles. Only the continuation that still owns the stream sends it.
-- In `"vibe"` mode one park may be outstanding per turn, and a second bridged call is refused and nothing runs.
-  `"opencode"` mode refuses neither a second call nor one made while an earlier one is still running.
+- A second call, or one made while an earlier one is still running, is not refused.
 - Refusals and denials cross MCP as `isError: true` results. Vibe drops the text of a JSON-RPC error.
 - A result for a call that is no longer parked is discarded. A tool that may have run is never run again.
 - A closed connection, an aborted step, the turn's end or dispose fails the park. So does a cancel from Vibe, except as
-  set out for `"opencode"` mode below.
+  set out below.
 
-#### Several calls in `"opencode"` mode
+#### Several calls
 
 - Vibe 3.2.x sends the requests to one stdio MCP server one at a time. A program that awaits several bridged calls
   together therefore reaches the plugin one call after another, each starting when the one before it is answered, and a
@@ -865,7 +849,7 @@ Further rules:
 
 #### `parallel`
 
-- In `"opencode"` mode the plugin advertises one tool of its own, `parallel({ calls: [{ tool, input }] })`, beside any
+- The plugin advertises one tool of its own, `parallel({ calls: [{ tool, input }] })`, beside any
   non-empty set of host tools, a `hostTools` list included: it runs only tools of that set. A host tool named `parallel`
   takes its place and is an ordinary call.
 - The list needs at least one call, each naming an advertised tool other than `parallel`, with an object or no `input`.
@@ -906,14 +890,11 @@ the step.
 
 #### Approvals and slow calls in `"vibe"` mode
 
-- Vibe abandons an MCP call after 60 s ([mistral-vibe#1692](https://github.com/mistralai/mistral-vibe/issues/1692)). The
-  plugin adds no deadline of its own.
-- An OpenCode rule of `ask` cannot approve a bridged tool here, because nothing tells the user about the 60 s limit. The
-  plugin rejects the request, matched by the call id in `source.id`, and the call fails with a message to set the tool
-  to `allow`. Requests for any other call are left alone.
+Removed in 0.6.0.
 
-#### Approvals and slow calls in `"opencode"` mode
+#### Approvals and slow calls
 
+- Vibe abandons an MCP call after 60 s ([mistral-vibe#1692](https://github.com/mistralai/mistral-vibe/issues/1692)).
 - OpenCode's prompts are left to the user.
 - A call with no result after 45 s (`BACKGROUND_AFTER_MS`, one clock per call) is answered as still running in
   OpenCode, and the model is told to end its turn. The result arrives later as a wake (§3.9). The number leaves a 15 s margin before Vibe's own
@@ -940,7 +921,7 @@ the step.
 - A call the user stops is posted with `resume: false`, so its result waits for the next prompt.
 - A session that ends or a plugin that is disposed loses its background call. One warning names it (`park.lost`).
 
-#### Native Vibe calls in `"opencode"` mode
+#### Native Vibe calls
 
 `session/new` reports no tool list, so the plugin sees a native call only when Vibe announces it, and judges it at its
 last update:
@@ -965,12 +946,9 @@ own question form, so there is no second interface.
 - The child must be talking to its own host: the plugin finds the local OpenCode service and requires its pid to be this
   process. Otherwise the form would go to a database this session's interface never reads. A mismatch logs
   `elicitation.disabled`.
-- This is settled for each child. Without it, `question` is bridged for that session instead, and the next child checks
-  again.
+- This is settled for each child, and the next child checks again.
 - A runtime that refuses the handshake over the capability is retried once without it. If it closed the connection, the
   retry uses a new child after the old one is gone.
-- When the native question is available, automatic `hostTools` leaves the bridged `question` out. An explicit list that
-  names it keeps it.
 
 #### Mapping
 
@@ -1047,8 +1025,6 @@ own question form, so there is no second interface.
 
 ## 6. Documented limitations
 
-Both modes:
-
 - Before 3.2.5, Vibe stores the chosen model and level as the user's defaults, so an OpenCode session changes the `vibe`
   command line's defaults ([mistral-vibe#1704](https://github.com/mistralai/mistral-vibe/issues/1704)).
 - Vibe writes its logs and migrations to its own home, and reads the user's configuration and hooks from there.
@@ -1062,18 +1038,9 @@ Both modes:
 - A model Vibe's catalogue does not describe keeps OpenCode's 200,000-token default window (§3.7).
 - Project-level `session.compaction.buffer` had no effect in either of two live workspaces, so automatic compaction
   depends on the model's published limits.
-- Skills OpenCode describes and skills Vibe discovers can both be listed to the model in `"vibe"` mode.
 - Deliberate stops (`end_turn`, `cancelled`, `refusal`, `max_turn_requests`) finish with `stop`, and `max_tokens` with
   `length`. OpenCode would show `other` as a provider failure.
 - A runtime whose version cannot be parsed runs, but its compactions use the fallback summary (§3.3).
-
-`"vibe"` mode:
-
-- OpenCode does not see operations Vibe runs without asking (§4.3), and no role is read-only (§4.5).
-- An approval request is shown for the session, not next to its tool call.
-- The user's Vibe skills and MCP servers affect every session.
-
-`"opencode"` mode:
 
 - A native Vibe call cannot be stopped before it starts, because no tool list is reported
   ([mistral-vibe#2036](https://github.com/mistralai/mistral-vibe/issues/2036)). The denylist covers only the tools this
@@ -1082,6 +1049,7 @@ Both modes:
   ([mistral-vibe#2038](https://github.com/mistralai/mistral-vibe/issues/2038)).
 - Each step of bridged calls costs one OpenCode request. A call answered at 45 s delivers its result one turn later, and is lost
   if the session ends or the plugin reloads.
+- OpenCode does not see operations Vibe runs without asking (§4.3), and no role is read-only (§4.5).
 - OpenCode's `edit` and `write` have no undo per call. Its session snapshots and revert still apply.
 
 Not verified in a live run: the desktop app's notices (§3.10).

@@ -33,26 +33,20 @@ function context(...texts: string[]) {
   }))
 }
 
-/** The options that put a case in one tool mode, with the bridge "opencode" mode needs. */
-function modeOptions(toolMode: "vibe" | "opencode"): Parameters<typeof harness>[1] {
-  return toolMode === "vibe" ? {} : { hostTools: [], toolMode: "opencode" }
-}
-
-/** The latest prompt carried the block, and "opencode" mode's note that names its tools. */
-function expectBlock(h: Harness, system: string, toolMode: "vibe" | "opencode"): void {
+/** The latest prompt carried the block, and the note that names the session's tools. */
+function expectBlock(h: Harness, system: string): void {
   const sent = h.prompts().at(-1) ?? ""
   expect(sent).toContain("<opencode-system>")
   expect(sent).toContain(system)
-  if (toolMode === "opencode") expect(sent).toContain("Your tool list is Vibe's own")
+  expect(sent).toContain("Your tool list is Vibe's own")
 }
 
 /** The edited first message was delivered with its block, and no other reply was expected. */
 async function expectEditedReply(
   h: Harness,
   parts: Awaited<ReturnType<Harness["drive"]>>,
-  toolMode: "vibe" | "opencode",
 ): Promise<void> {
-  expectBlock(h, SYSTEM, toolMode)
+  expectBlock(h, SYSTEM)
   expect(h.prompts().at(-1)!.endsWith("<user>\none edited\n</user>")).toBe(true)
   expect(text(parts)).toBe("b")
   await h.dispose()
@@ -66,10 +60,9 @@ async function undoSecondAndEdit(h: Harness): Promise<void> {
 }
 
 /** Two delivered turns, the second under `secondSystem`, for the later-message undo cases. */
-async function twoSystemTurns(toolMode: "vibe" | "opencode", secondSystem = SYSTEM): Promise<Harness> {
+async function twoSystemTurns(secondSystem = SYSTEM): Promise<Harness> {
   const h = harness(
     { turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }], [{ text: "d" }]] },
-    modeOptions(toolMode),
   )
   await h.ready()
   h.sessions.observeContext("session-1", context("one"))
@@ -138,10 +131,9 @@ function expectToolNoteChange(h: Harness): void {
 }
 
 /** A four-turn session whose second response carries one completed compaction checkpoint. */
-function compacting(toolMode: "opencode" | "vibe" = "opencode"): Harness {
+function compacting(): Harness {
   return checkpointed(
     { status: "completed", rawOutput: { summaryLength: 40 } },
-    { hostTools: [], toolMode },
   )
 }
 
@@ -238,13 +230,10 @@ describe("the system block after a session's first prompt", () => {
     await h.dispose()
   })
 
-  test.each(["vibe", "opencode"] as const)(
-    "changed system content is sent again in %s mode and says it replaces the earlier one",
-    async (mode) => {
-      const h = harness(
-        { turns: [[{ text: "a" }], [{ text: "b" }]] },
-        mode === "vibe" ? {} : { hostTools: [], toolMode: mode },
-      )
+  test(
+    "changed system content is sent again and says it replaces the earlier one",
+    async () => {
+      const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] })
       await h.ready()
       await h.drive({ prompt: request(SYSTEM, "one") })
       await h.drive({ prompt: request("You are the research subagent.", "one", "two") })
@@ -309,7 +298,7 @@ describe("the system block after a session's first prompt", () => {
   })
 
   test("a re-sent block points the skill catalogue at the bridged loader too", async () => {
-    const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { hostTools: [], toolMode: "opencode" })
+    const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { hostTools: [] })
     await h.ready()
     const catalogue = [
       "Use the skill tool to load a skill when a task matches its description.",
@@ -333,7 +322,7 @@ describe("the system block after a session's first prompt", () => {
   })
 
   test("a reordered tool list is not a change", async () => {
-    const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { hostTools: [], toolMode: "opencode" })
+    const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { hostTools: [] })
     await h.ready()
     await h.drive({ prompt: request(SYSTEM, "one"), tools: [tool("read"), tool("shell")] })
     await h.drive({ prompt: request(SYSTEM, "one", "two"), tools: [tool("shell"), tool("read")] })
@@ -380,15 +369,14 @@ describe("the system block after a Vibe compaction", () => {
     await h.dispose()
   })
 
-  test.each(["vibe", "opencode"] as const)(
-    "a successful compaction checkpoint re-sends the block once in %s mode, and is no part",
-    async (mode) => {
+  test(
+    "a successful compaction checkpoint re-sends the block once, and is no part",
+    async () => {
       const h = checkpointed(
         {
           status: "completed",
           rawOutput: { summaryLength: 40, oldSessionId: "vibe-1", newSessionId: "vibe-2" },
         },
-        mode === "vibe" ? {} : { hostTools: [], toolMode: mode },
       )
       await h.ready()
       await driveTurns(h, 1)
@@ -501,24 +489,15 @@ describe("the system block after a Vibe compaction", () => {
   })
 })
 
-test("in vibe mode a first prompt with no system message still carries none", async () => {
-  const h = scripted()
-  await h.drive({ prompt: userPrompt("one") })
-  await h.drive({ prompt: conversation("one", "two") })
-  expect(h.prompts()[1]).toBe("<user>\ntwo\n</user>")
-  await h.dispose()
-})
-
 describe("a session whose requests carry no system message", () => {
   /** Four scripted turns for a session that never sends a system message. */
   function bare(): Harness {
     return harness(
       { turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }], [{ text: "d" }]] },
-      { hostTools: [], toolMode: "opencode" },
     )
   }
 
-  test("in opencode mode the seed carries the note, and an ordinary later turn repeats nothing", async () => {
+  test("the seed carries the note, and an ordinary later turn repeats nothing", async () => {
     const h = bare()
     await h.ready()
     await h.drive({ prompt: userPrompt("one") })
@@ -529,35 +508,6 @@ describe("a session whose requests carry no system message", () => {
     // The seed recorded that block, so the next ordinary turn carries only its user message.
     expect(sent[1]).toBe("<user>\ntwo\n</user>")
     expect(h.events.some((entry) => entry.event === "system.resent")).toBe(false)
-    await h.dispose()
-  })
-
-  test("in vibe mode the seed still carries no system block", async () => {
-    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [], toolMode: "vibe" })
-    await h.ready()
-    await h.drive({ prompt: userPrompt("one") })
-    const seed = h.prompts()[0]!
-    expect(seed).not.toContain("<opencode-system>")
-    expect(seed).not.toContain(VIBE_IDENTITY)
-    await h.dispose()
-  })
-
-  test("in vibe mode a note-only request after a bare seed sends the note", async () => {
-    const h = harness(
-      { turns: [[{ text: "a" }], [{ text: "b" }]] },
-      { hostTools: [], toolMode: "vibe" },
-    )
-    await h.ready()
-    await h.drive({ prompt: userPrompt("one") })
-    await h.drive({ prompt: request("", "one", "two") })
-    const sent = h.prompts()
-    expect(sent[0]).not.toContain("<opencode-system>")
-    // A bare seed tracked nothing, so the empty system message is sent plain, not as a replacing
-    // block.
-    expect(sent[1]!.startsWith("<opencode-system>\n")).toBe(true)
-    expect(sent[1]).not.toContain(SYSTEM_REPLACES)
-    expect(sent[1]).toContain(VIBE_IDENTITY)
-    expect(resent(h)).toEqual([{ reason: "changed", replaces: false }])
     await h.dispose()
   })
 
@@ -584,10 +534,10 @@ describe("a session whose requests carry no system message", () => {
 })
 
 describe("a system message that renders only the note", () => {
-  test.each(["vibe", "opencode"] as const)(
-    "an empty message seeds and tracks the note in %s mode",
-    async (mode) => {
-      const h = compacting(mode)
+  test(
+    "an empty message seeds and tracks the note",
+    async () => {
+      const h = compacting()
       await h.ready()
       await h.drive({ prompt: request("", "one") })
       await h.drive({ prompt: request("", "one", "two") })
@@ -602,7 +552,7 @@ describe("a system message that renders only the note", () => {
   test("a message stripped to nothing tracks the note when the tool list changes", async () => {
     const h = harness(
       { trust: "trusted", turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]] },
-      { hostTools: [], toolMode: "opencode" },
+      { hostTools: [] },
     )
     await h.ready()
     const agents = join(h.cwd, "AGENTS.md")
@@ -632,7 +582,7 @@ describe("a system message that renders only the note", () => {
   async function threeTurns(): Promise<Harness> {
     const h = harness(
       { turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]] },
-      { hostTools: [], toolMode: "opencode" },
+      { hostTools: [] },
     )
     await h.ready()
     return h
@@ -683,14 +633,14 @@ describe("a system message that renders only the note", () => {
   })
 
   test("a plugin restart sends a note-only block without claiming to replace the earlier one", async () => {
-    const first = harness({ turns: [[{ text: "a" }]] }, { hostTools: [], toolMode: "opencode" })
+    const first = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
     await first.ready()
     await first.drive({ prompt: request(SYSTEM, "one") })
     await first.dispose()
 
     const restarted = harness(
       { turns: [[{ text: "b" }]] },
-      { hostTools: [], toolMode: "opencode", storage: first.storage },
+      { hostTools: [], storage: first.storage },
     )
     await restarted.ready()
     await restarted.drive({ prompt: conversation("one", "two") })
@@ -706,15 +656,15 @@ describe("a system message that renders only the note", () => {
 })
 
 describe("the system block after an undo", () => {
-  test.each(["vibe", "opencode"] as const)(
-    "a cancelled first turn and undo while it settles re-send the block on the edit in %s mode",
-    async (toolMode) => {
+  test(
+    "a cancelled first turn and undo while it settles re-send the block on the edit",
+    async () => {
       const h = harness(
         {
           loadLeak: true,
           turns: [[{ text: "a" }, { afterMs: 60_000 }], [{ text: "b" }]],
         },
-        { cancelSettleMs: 200, ...modeOptions(toolMode) },
+        { cancelSettleMs: 200 },
       )
       await h.ready()
       h.sessions.observeContext("session-1", context("one"))
@@ -728,15 +678,15 @@ describe("the system block after an undo", () => {
       await committed
 
       const parts = await h.drive({ prompt: request(SYSTEM, "one edited"), sessionID: "session-1" })
-      await expectEditedReply(h, parts, toolMode)
+      await expectEditedReply(h, parts)
     },
     20_000,
   )
 
-  test.each(["vibe", "opencode"] as const)(
-    "undoing the first message of an idle session re-sends the block in %s mode",
-    async (toolMode) => {
-      const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, modeOptions(toolMode))
+  test(
+    "undoing the first message of an idle session re-sends the block",
+    async () => {
+      const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] })
       await h.ready()
       h.sessions.observeContext("session-1", context("one"))
       await h.drive({ prompt: request(SYSTEM, "one") })
@@ -744,15 +694,15 @@ describe("the system block after an undo", () => {
       h.sessions.revertStaged({ sessionID: "session-1", to: "m1" })
       await h.sessions.reverted({ sessionID: "session-1", to: "m1" })
       const parts = await h.drive({ prompt: request(SYSTEM, "one edited") })
-      await expectEditedReply(h, parts, toolMode)
+      await expectEditedReply(h, parts)
     },
   )
 
-  test.each(["vibe", "opencode"] as const)(
-    "undoing a later prompt that carried a changed block re-sends that block in %s mode",
-    async (toolMode) => {
+  test(
+    "undoing a later prompt that carried a changed block re-sends that block",
+    async () => {
       const changed = "You are the research subagent."
-      const h = await twoSystemTurns(toolMode, changed)
+      const h = await twoSystemTurns(changed)
       expect(h.prompts()[1]).toContain(changed)
 
       h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
@@ -760,16 +710,16 @@ describe("the system block after an undo", () => {
       await h.drive({ prompt: request(changed, "one", "two edited") })
 
       const sent = h.prompts().at(-1)!
-      expectBlock(h, changed, toolMode)
+      expectBlock(h, changed)
       expect(sent.endsWith("<user>\ntwo edited\n</user>")).toBe(true)
       await h.dispose()
     },
   )
 
-  test.each(["vibe", "opencode"] as const)(
-    "undoing a later prompt that carried no block re-sends the block once in %s mode",
-    async (toolMode) => {
-      const h = await twoSystemTurns(toolMode)
+  test(
+    "undoing a later prompt that carried no block re-sends the block once",
+    async () => {
+      const h = await twoSystemTurns()
       expect(h.prompts()[1]).toBe("<user>\ntwo\n</user>")
 
       await undoSecondAndEdit(h)
@@ -795,7 +745,7 @@ describe("the system block after an undo", () => {
   }
 
   test("a note changed after an undo does not claim to replace the block Vibe kept", async () => {
-    const h = await twoSystemTurns("opencode")
+    const h = await twoSystemTurns()
     h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
     await h.sessions.reverted({ sessionID: "session-1", to: "m2" })
 
@@ -809,13 +759,13 @@ describe("the system block after an undo", () => {
   })
 
   test("a note changed after a plugin restart does not claim to replace the block Vibe kept", async () => {
-    const first = harness({ turns: [[{ text: "a" }]] }, modeOptions("opencode"))
+    const first = harness({ turns: [[{ text: "a" }]] })
     await first.ready()
     await first.drive({ prompt: request(SYSTEM, "one") })
     await first.dispose()
     const restarted = harness(
       { turns: [[{ text: "b" }], [{ text: "c" }]] },
-      { ...modeOptions("opencode"), storage: first.storage },
+      { storage: first.storage },
     )
     await restarted.ready()
 
@@ -829,7 +779,7 @@ describe("the system block after an undo", () => {
   })
 
   test("the resend an undo owes is logged as one, with what the block claimed", async () => {
-    const h = await twoSystemTurns("vibe")
+    const h = await twoSystemTurns()
 
     await undoSecondAndEdit(h)
 
@@ -838,16 +788,17 @@ describe("the system block after an undo", () => {
     await h.dispose()
   })
 
-  test("in vibe mode a restart seed with no block leaves the next matching block to be sent", async () => {
+  test("a restart seed with the note alone leaves the next full block to be sent", async () => {
     const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }], [{ text: "d" }]] })
     await h.ready()
     await h.drive({ prompt: request(SYSTEM, "one") })
 
-    // Editing the first message restarts the lineage; its seed carries no block in this mode.
+    // Editing the first message restarts the lineage; its request carries no system message.
     await h.drive({ prompt: conversation("one edited") })
     const seeded = h.prompts()[1]!
     expect(seeded).toContain("<opencode-transcript>")
-    expect(seeded).not.toContain("<opencode-system>")
+    expect(seeded).toContain(VIBE_IDENTITY)
+    expect(seeded).not.toContain(SYSTEM)
     expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
 
     await h.drive({ prompt: request(SYSTEM, "one edited", "two") })

@@ -22,7 +22,6 @@ import {
   VIBE_COMMANDS,
   VIBE_NOT_INSTALLED,
   VIBE_OUTDATED,
-  DEFAULT_TOOL_MODE,
   WAKE_CHANNEL,
   commandText,
 } from "../src/config.ts"
@@ -1200,35 +1199,26 @@ describe("the host-tool wiring", () => {
     // 0.4.x habits wrote a list to add to Vibe's own tools; in the default mode that same
     // list takes every tool it does not name away, and the warning says so (§4.6).
     const allow = { mode: "allow", tools: ["subagent"] } as const
-    expect(hostToolsNarrowing(allow, "opencode", false)).toBe(
-      'hostTools.narrowed an explicit "hostTools" list is now the whole tool set of the default "opencode" mode, ' +
-        'so every tool it does not name cannot be called; set "toolMode": "vibe" to keep 0.4.x behaviour',
+    expect(hostToolsNarrowing(allow, false)).toBe(
+      'hostTools.narrowed an explicit "hostTools" list is the whole tool set, so every OpenCode tool it does not ' +
+        'name cannot be called; add the names you need or delete "hostTools" (set "toolMode": "opencode" to keep ' +
+        "the list without this warning)",
     )
-    // Nothing to say when the operator named the mode, or when the list is not an explicit one.
-    expect(hostToolsNarrowing(allow, "opencode", true)).toBeUndefined()
-    expect(hostToolsNarrowing(allow, "vibe", false)).toBeUndefined()
-    expect(hostToolsNarrowing({ mode: "default" }, "opencode", false)).toBeUndefined()
-    expect(hostToolsNarrowing({ mode: "off" }, "opencode", false)).toBeUndefined()
+    expect(hostToolsNarrowing(allow, true)).toBeUndefined()
+    expect(hostToolsNarrowing({ mode: "default" }, false)).toBeUndefined()
+    expect(hostToolsNarrowing({ mode: "off" }, false)).toBeUndefined()
   })
 
   test("`opencode` mode refuses on the cause, and a wired bridge has none", () => {
     // Every tool of that mode is a bridged one, so a bridge that is off is a session with no
     // tools at all: the refusal names whichever of the two configured it (ARCHITECTURE §4.6).
     expect(bridgeUnavailable({ mode: "off" }, wireBridge({ mode: "off" }, undefined, SCRIPT))).toBe(
-      'the "hostTools" option turns the bridge off',
+      'the "hostTools" option is null or [], which turns the bridge off; delete it, or list the tool names to bridge',
     )
     expect(bridgeUnavailable({ mode: "default" }, wireBridge({ mode: "default" }, undefined, SCRIPT))).toBe(
       "no JavaScript runtime was found to run it; set the plugin option `bridgeBinary`, or put `node` on PATH",
     )
     expect(bridgeUnavailable({ mode: "default" }, wireBridge({ mode: "default" }, "C:/node/node.exe", SCRIPT))).toBeUndefined()
-  })
-})
-
-describe("the tool mode reaches the child", () => {
-  test("activation's default is `opencode`, the mode this build serves when nothing names one", () => {
-    // The value, not the wiring: with no `toolMode` in the file or the options, every child this
-    // instance spawns runs with OpenCode's tools.
-    expect(DEFAULT_TOOL_MODE).toBe("opencode")
   })
 })
 

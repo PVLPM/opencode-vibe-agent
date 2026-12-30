@@ -66,9 +66,12 @@ describe("the fence", () => {
       {
         turns: [
           [
-            { call: { id: "c1", tool: "read_file", input: { filePath: "a.txt", offset: null, limit: 2000 } } },
-            { call: { id: "c2", tool: "read_file", input: { filePath: "b.txt", offset: null, limit: 2000 } } },
-            { permissions: [{ id: "c1" }, { id: "c2" }] },
+            {
+              permissions: [
+                { id: "c1", tool: "read_file", input: { filePath: "a.txt", offset: null, limit: 2000 } },
+                { id: "c2", tool: "read_file", input: { filePath: "b.txt", offset: null, limit: 2000 } },
+              ],
+            },
           ],
         ],
       },
@@ -109,8 +112,7 @@ describe("the fence", () => {
       {
         turns: [
           [
-            { call: { id: "c1", tool: "read_file", input: { filePath: "a.txt", offset: null, limit: 2000 } } },
-            { permission: { id: "c1" } },
+            { permission: { id: "c1", tool: "read_file", input: { filePath: "a.txt", offset: null, limit: 2000 } } },
           ],
         ],
       },

@@ -38,6 +38,8 @@ import {
   userPrompt,
   waitFor,
   type Harness,
+  notices,
+  withoutNote,
 } from "./lib/harness.ts"
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/provider"
 
@@ -998,8 +1000,8 @@ describe("A6 persistence", () => {
     expect(result.error).toBeUndefined()
     expect(h.prompts()).toHaveLength(1)
     for (const message of ["one", "two"]) expect(h.prompts()[0]).toContain(message)
-    expect(h.notified).toHaveLength(1)
-    expect(h.notified[0]?.message).toContain("because another process has it open")
+    expect(notices(h)).toHaveLength(1)
+    expect(notices(h)[0]?.message).toContain("because another process has it open")
     await h.dispose()
   })
 
@@ -2248,7 +2250,7 @@ describe("A7 foreign provider history", () => {
     expect(text(result)).toContain(NOTICE)
     expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
     // The seed is what the request holds, rendered as the session §3.4 already describes.
-    expect(h.prompts()[1]).toBe(
+    expect(withoutNote(h.prompts()[1])).toBe(
       "<opencode-transcript>\n<user>\none\n</user>\n<assistant>\nThe number is 4729.\n</assistant>\n<user>\ntwo\n</user>\n</opencode-transcript>",
     )
     // The answer that follows the seed's last user message was not in it, so it is not
@@ -2524,7 +2526,7 @@ describe("A9 streaming and usage", () => {
         [
           { thought: "thinking" },
           { text: "answer" },
-          { call: { id: "c1", tool: "read_file", input: { filePath: "a.txt" } } },
+          { call: { id: "c1", tool: "search_tool_functions", input: { filePath: "a.txt" } } },
           { update: { id: "c1", status: "completed", text: "contents" } },
           // A duplicate terminal update must not settle the call twice.
           { update: { id: "c1", status: "completed", text: "contents" } },
@@ -2549,23 +2551,23 @@ describe("A9 streaming and usage", () => {
           {
             call: {
               id: "c1",
-              tool: "read_file",
+              tool: "search_tool_functions",
               input: { filePath: "a.txt" },
               status: "completed",
               text: "the contents",
             },
           },
-          // A shell's terminal content is empty; its transcript is only in rawOutput.
+          // A program's terminal content is empty; its transcript is only in rawOutput.
           {
             call: {
               id: "c2",
-              tool: "bash",
+              tool: "run_typescript",
               input: { command: "ls" },
               status: "completed",
               rawOutput: { stdout: "", stderr: "", output: "a.txt\nb.txt", truncated: false },
             },
           },
-          { call: { id: "c3", tool: "bash", input: { command: "false" }, status: "failed" } },
+          { call: { id: "c3", tool: "run_typescript", input: { command: "false" }, status: "failed" } },
         ],
       ],
     })
@@ -3371,10 +3373,10 @@ describe("session control", () => {
     await h.dispose()
   })
 
-  test("an `opencode` mode child carries the six levers, and a `vibe` mode child carries none", async () => {
-    // The harness runs the environment activation builds for the mode (ARCHITECTURE §4.6), so
+  test("the child carries the six levers", async () => {
+    // The harness runs the environment activation builds (ARCHITECTURE §4.6), so
     // this is what `vibe-acp` actually starts with: the levers are the child's, not the plugin's.
-    const open = harness({ turns: [[{ text: "a" }]] }, { hostTools: [], toolMode: "opencode" })
+    const open = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
     await open.ready()
     await driveTurn(open.sessions, { prompt: userPrompt("one") })
     const env = open.childEnv()
@@ -3391,11 +3393,6 @@ describe("session control", () => {
     // The one lever that would remove the bridge too is never set.
     expect(env.VIBE_ENABLE_MCP).toBeUndefined()
     await open.dispose()
-
-    const vibe = harness({ turns: [[{ text: "a" }]] })
-    await driveTurn(vibe.sessions, { prompt: userPrompt("one") })
-    expect(vibe.childEnv().VIBE_ENABLED_TOOLS).toBeNull()
-    await vibe.dispose()
   })
 
   test("a directory that is not local and existing is refused before the spawn", async () => {
@@ -3582,7 +3579,7 @@ describe("session control", () => {
     expect(selections(h)).toContain("model:test-model")
     expect(h.prompts()).toHaveLength(1)
     expect(h.events.filter((entry) => entry.event === "config.retry")).toHaveLength(1)
-    expect(h.notified).toEqual([])
+    expect(notices(h)).toEqual([])
     await h.dispose()
   })
 
@@ -3864,8 +3861,14 @@ describe("early acknowledgement", () => {
         turns: [
           [{ text: "a" }],
           [
-            { call: { id: "c1", tool: "read_file", input: { filePath: "/elsewhere/target.txt" } } },
-            { backgroundPermission: { id: "c1", scope: ["outside_directory"] } },
+            {
+              backgroundPermission: {
+                id: "c1",
+                scope: ["outside_directory"],
+                tool: "read_file",
+                input: { filePath: "/elsewhere/target.txt" },
+              },
+            },
             { afterMs: 60_000 },
           ],
         ],
@@ -3968,7 +3971,7 @@ describe("reconciling a stranded marker", () => {
       expect(next.error).toBeUndefined()
       expect(h.prompts()).toHaveLength(1)
       expect(h.prompts()[0]).toContain("two")
-      expect(h.prompts()[0]).not.toContain("one")
+      expect(withoutNote(h.prompts()[0])).not.toContain("one")
       // The recovery's own write settles the marker, so neither form survives (§3.1).
       const row = storage.values.get(STORAGE_SESSION + "session-1") as { inflight?: unknown } | undefined
       expect(row?.inflight).toBeUndefined()

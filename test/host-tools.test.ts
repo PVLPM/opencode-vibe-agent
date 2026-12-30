@@ -32,16 +32,15 @@ import {
   AGENT_HEADER,
   BRIDGE_PREFIX,
   BRIDGE_SERVER,
-  DEFAULT_TOOL_MODE,
   decideHostTools,
   KIND_HEADER,
   PROVIDER_ID,
   ROUTE_HEADER,
   SESSION_HEADER,
   STORAGE_SESSION,
-  toolSteer,
+  SUBAGENT_STEER,
+  bridgeRefusal,
   WAKE_CHANNEL,
-  type ToolMode,
 } from "../src/config.ts"
 import { bridgeEndpoint } from "../src/acp/bridge.ts"
 import { bridgeBinaryOption, contextHook, type ContextEvent } from "../src/plugin.ts"
@@ -62,7 +61,6 @@ import {
   conversation,
   finish,
   harness,
-  MemoryPermissionWatch,
   MemoryStorage,
   MemorySynthetic,
   parts,
@@ -184,15 +182,15 @@ function injected(turn: { parts: readonly { type: string; toolCallId?: string }[
 const STRAY_CAUSE_FIX =
   "The denylist still holds for every name it lists, so this is a tool name it does not know (a newer Vibe's own) " +
   "or one a layer above it put back: an agent profile's enabled_tools, or an enforced organisation/admin config. " +
-  `Remove that override, or set "toolMode": "vibe" in vibe-agent.json to use Vibe's own tools.`
+  "Remove that override; for a tool only a newer Vibe has, update this plugin."
 
 /** The sentence a native call that ran earns, on the session error and on the toast. */
 const ran = (tool: string) =>
-  `vibe-agent: Vibe ran its own \`${tool}\` although toolMode is "opencode". ${STRAY_CAUSE_FIX}`
+  `vibe-agent: Vibe ran its own \`${tool}\` although this plugin switches Vibe's own tools off. ${STRAY_CAUSE_FIX}`
 
 /** The sentence an ask for one earns: refused, nothing ran, then the same cause and fix. */
 const asked = (tool: string) =>
-  `vibe-agent: Vibe asked to run its own \`${tool}\` although toolMode is "opencode"; it was refused and ` +
+  `vibe-agent: Vibe asked to run its own \`${tool}\` although this plugin switches Vibe's own tools off; it was refused and ` +
   `nothing ran. ${STRAY_CAUSE_FIX}`
 
 /** The fences one turn made. A turn with none ran to its own end. */
@@ -247,9 +245,8 @@ function parkInjected(h: Harness): number {
 async function advertised(
   hostTools: readonly string[],
   tools: LanguageModelV3CallOptions["tools"] = PASSED,
-  toolMode?: ToolMode,
 ): Promise<{ h: Harness; names: string[] }> {
-  const h = harness({ turns: [[{ text: "a" }]] }, toolMode === undefined ? { hostTools } : { hostTools, toolMode })
+  const h = harness({ turns: [[{ text: "a" }]] }, { hostTools })
   await h.ready()
   await h.drive({ prompt: userPrompt("one"), tools })
   // SAFETY: the fake logs `tools` as the names it was offered, so this is that array.
@@ -261,11 +258,8 @@ async function advertised(
  * The descriptions the bridge offered Vibe for one request, as the fake logged them for
  * `tools/list`: the harness driven once with `tools`, name → description.
  */
-async function descriptions(
-  tools: LanguageModelV3CallOptions["tools"],
-  toolMode?: ToolMode,
-): Promise<Record<string, string>> {
-  const h = harness({ turns: [[{ text: "a" }]] }, toolMode === undefined ? { hostTools: [] } : { hostTools: [], toolMode })
+async function descriptions(tools: LanguageModelV3CallOptions["tools"]): Promise<Record<string, string>> {
+  const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
   await h.ready()
   await h.drive({ prompt: userPrompt("one"), tools })
   // SAFETY: the fake logs the descriptions it was handed, name → description.
@@ -407,38 +401,27 @@ async function pendingAcrossReload(storage: MemoryStorage): Promise<void> {
 
 describe("the hostTools option", () => {
   test("absent is the default, null and an empty array are off", () => {
-    expect(decideHostTools(undefined, "vibe")).toEqual({ mode: "default" })
-    expect(decideHostTools(null, "vibe")).toEqual({ mode: "off" })
-    expect(decideHostTools([], "vibe")).toEqual({ mode: "off" })
+    expect(decideHostTools(undefined)).toEqual({ mode: "default" })
+    expect(decideHostTools(null)).toEqual({ mode: "off" })
+    expect(decideHostTools([])).toEqual({ mode: "off" })
   })
 
   test("an explicit array is a deduped allowlist", () => {
-    expect(decideHostTools(["subagent"], "vibe")).toEqual({ mode: "allow", tools: ["subagent"] })
-    expect(decideHostTools(["subagent", "subagent"], "vibe")).toEqual({ mode: "allow", tools: ["subagent"] })
-    expect(decideHostTools(["todowrite"], "vibe")).toEqual({ mode: "allow", tools: ["todowrite"] })
+    expect(decideHostTools(["subagent"])).toEqual({ mode: "allow", tools: ["subagent"] })
+    expect(decideHostTools(["subagent", "subagent"])).toEqual({ mode: "allow", tools: ["subagent"] })
+    expect(decideHostTools(["todowrite"])).toEqual({ mode: "allow", tools: ["todowrite"] })
   })
 
-  test("a native duplicate can never be bridged in vibe mode, so naming one is refused", () => {
-    expect(() => decideHostTools(["bash"], "vibe")).toThrow(/never bridged/)
-    expect(() => decideHostTools(["subagent", "task"], "vibe")).toThrow(/never bridged/)
-  })
-
-  test("glob and list are bridged in either mode: Vibe has no equivalent", () => {
-    // Vibe's `grep` matches inside files and its shell can list a directory, but neither is a
-    // glob tool, so the host's own are the only ones a model can call.
-    expect(decideHostTools(["glob", "list"], "vibe")).toEqual({ mode: "allow", tools: ["glob", "list"] })
-  })
-
-  test("opencode mode bridges a name Vibe has natively, so only the host's version is left", () => {
+  test("a name Vibe has natively is a legal entry, because only the host's version is left", () => {
     // The child environment empties Vibe's own catalogue, so `bash` is not a duplicate there:
     // it is the only shell the session can call.
-    expect(decideHostTools(["bash", "read"], "opencode")).toEqual({ mode: "allow", tools: ["bash", "read"] })
+    expect(decideHostTools(["bash", "read"])).toEqual({ mode: "allow", tools: ["bash", "read"] })
   })
 
   test("a value that is not an array is refused", () => {
-    expect(() => decideHostTools("subagent", "vibe")).toThrow(/must be an array/)
-    expect(() => decideHostTools([""], "vibe")).toThrow(/non-empty string/)
-    expect(() => decideHostTools([7], "vibe")).toThrow(/non-empty string/)
+    expect(() => decideHostTools("subagent")).toThrow(/must be an array/)
+    expect(() => decideHostTools([""])).toThrow(/non-empty string/)
+    expect(() => decideHostTools([7])).toThrow(/non-empty string/)
   })
 })
 
@@ -453,35 +436,6 @@ describe("the bridgeBinary option", () => {
     expect(() => bridgeBinaryOption(join(tmpdir(), "vibe-agent-no-such-runtime"), env)).toThrow(/not an absolute path/)
     // A real absolute file is accepted, canonicalised exactly like `binary`.
     expect(bridgeBinaryOption(process.execPath, env)).toBe(realpathSync(process.execPath))
-  })
-})
-
-describe("no bridge attached (hostTools absent): an mcp_ call keeps the generic relay", () => {
-  test("no bridge is attached, the ask keeps the generic relay, and wakes are ignored", async () => {
-    const h = harness({
-      turns: [
-        [
-          { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
-          { permission: { id: "c1" } },
-          { text: "done" },
-        ],
-      ],
-    })
-    const parts = await h.drive({ prompt: userPrompt("go"), wakes: ["msg_1"] })
-    // The session was opened with the same empty mcpServers as always.
-    const created = h.entries("recv").find((entry) => entry.method === "session/new")
-    expect(created?.mcpServers).toEqual([])
-    expect(h.entries("mcp-spawn")).toHaveLength(0)
-    // An mcp_-named tool is not bridged: it keeps the generic `vibe` action.
-    expect(h.assertions.map((entry) => entry.input.action)).toEqual(["vibe"])
-    expect(h.assertions[0]!.input.resources).toEqual([BRIDGED])
-    expect(answered(h, "c1")).toBe("allow_once")
-    // The stream is unchanged: providerExecuted on the call, stop on the finish.
-    expect(toolCalls(parts)[0]?.providerExecuted).toBe(true)
-    expect(finish(parts)?.finishReason.unified).toBe("stop")
-    // input.wakes changed nothing: the prompt was sent once, as usual.
-    expect(h.prompts()).toHaveLength(1)
-    await h.dispose()
   })
 })
 
@@ -512,30 +466,6 @@ const IDENTITY =
   "You are Mistral Vibe, running inside OpenCode: the user reads your replies and answers your approval requests " +
   "there, not in Vibe's terminal. OpenCode handles session titles, compaction and its own slash commands; Vibe's " +
   "terminal shortcuts do not apply, and Vibe's commands are the user's `/vibe-*` commands."
-const BRIDGE_TOOLS =
-  "This block's tools and skills are OpenCode's: reach them through your mcp_opencode_host tools, and read a bridged " +
-  "tool's description before its first call."
-const BRIDGE_SKILL =
-  "Load a listed skill by awaiting `tools.mcp_opencode_host.skill({ id: 'vibe-agent-host-tools' })` in " +
-  "`run_typescript`; read vibe-agent-host-tools before delegating, asking, or tracking todos."
-
-/** One seed case: what it is, the host tools it passes, the skill it registered, its note. */
-type SeedCase = [string, readonly string[] | undefined, string | undefined, string]
-
-const SEED_CASES: SeedCase[] = [
-  ["the bridge on, with the skill registered", [], "vibe-agent-host-tools", `${IDENTITY}\n${BRIDGE_TOOLS} ${BRIDGE_SKILL}`],
-  // A host whose skill domain has no `transform` still bridges the tools, so the note
-  // stays; naming a skill that would not load is the one thing it must not do.
-  ["the bridge on, with no skill registered", [], undefined, `${IDENTITY}\n${BRIDGE_TOOLS}`],
-  ["no bridge", undefined, undefined, IDENTITY],
-]
-
-/** The same split for a seed whose OpenCode system message is empty. */
-const EMPTY_SYSTEM_CASES: Array<[string, readonly string[] | undefined, string]> = [
-  ["the bridge on", [], `${IDENTITY}\n${BRIDGE_TOOLS} ${BRIDGE_SKILL}`],
-  ["no bridge", undefined, IDENTITY],
-]
-
 describe("the seed's host note", () => {
   // Live: the first view of the skill was this block's `<available_skills>`, nothing said
   // the ids there load through the bridge, so the parent decided the skill did not exist
@@ -543,28 +473,6 @@ describe("the seed's host note", () => {
   // is what the model reads first (§4.6). Live too, a session that never said OpenCode was
   // the host answered "/usage isn't a command this session supports", so the identity
   // paragraph is there with or without a bridge.
-  test.each(SEED_CASES)("%s: the block opens with the note its plan carries", async (_what, hostTools, skill, note) => {
-    const h = harness({ turns: [[{ text: "a" }]] }, hostTools === undefined ? {} : { hostTools })
-    await h.ready()
-    if (skill !== undefined) h.sessions.skillRegistered(skill)
-    await h.drive({ prompt: systemPrompt(SYSTEM, "hello") })
-    expect(h.prompts()).toEqual([seed(`${note}\n${SYSTEM}`)])
-    await h.dispose()
-  })
-
-  test.each(EMPTY_SYSTEM_CASES)("%s: an empty OpenCode system message still seeds the note", async (_what, hostTools, note) => {
-    // OpenCode forwards an empty system message as one, and 0.1.1 rendered its block with
-    // an empty body. The note is the plugin's own paragraph, so the body is never empty
-    // now — and a seed whose block says nothing would be the one that says where it runs
-    // least.
-    const h = harness({ turns: [[{ text: "a" }]] }, hostTools === undefined ? {} : { hostTools })
-    await h.ready()
-    h.sessions.skillRegistered("vibe-agent-host-tools")
-    await h.drive({ prompt: systemPrompt("", "hello") })
-    expect(h.prompts()).toEqual([seed(note)])
-    await h.dispose()
-  })
-
   test("the note stays out of the lineage: a later turn that extends the conversation is not re-seeded", async () => {
     const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { hostTools: [] })
     await h.ready()
@@ -610,10 +518,10 @@ describe("the bridge attach", () => {
     // Vibe spawned it and was offered exactly the allowlisted tool, real name.
     await waitFor(() => (h.entries("mcp-tools").length > 0 ? true : undefined))
     expect(h.entries("mcp-spawn")).toHaveLength(1)
-    expect(h.entries("mcp-tools")[0]!.tools).toEqual(["subagent"])
+    expect(h.entries("mcp-tools")[0]!.tools).toEqual(["subagent", "parallel"])
     // One info line on the session's open says what was bridged: no toast, and the set
     // itself is what a report needs when a subagent sees a narrower one than its parent.
-    expect(h.notified).toContainEqual({ level: "info", message: "tools.bridged session-1 subagent" })
+    expect(h.notified).toContainEqual({ level: "info", message: "tools.bridged session-1 subagent, parallel" })
     await h.dispose()
 
     // A reload declares the same server on session/load — with a token of that
@@ -638,7 +546,7 @@ describe("the bridge attach", () => {
         mcpDescriptorCache: true,
         turns: [[{ text: "one" }], [{ text: "two" }]],
       },
-      { hostTools: [], toolMode: "opencode", idleTimeoutMs: 100 },
+      { hostTools: [], idleTimeoutMs: 100 },
     )
     await h.ready()
     const first = await h.settle({ prompt: userPrompt("one") })
@@ -676,11 +584,10 @@ describe("the bridge attach", () => {
     await h.dispose()
   })
 
-  test("a listener that cannot bind is a logged disable, and the turn still runs", async () => {
+  test("a listener that cannot bind is reported, and the turn is refused", async () => {
     // The endpoint is occupied by another listener, which is what a second OpenCode or a
-    // stale host would do. The bridge is a capability, not a precondition (§2.4): the
-    // reason is reported for the plugin to log, no session declares the server, and the
-    // provider keeps serving ordinary requests.
+    // stale host would do. The reason is reported for the plugin to log, and the turn is
+    // refused instead of running a session with no tools.
     const name = "taken"
     const path = bridgeEndpoint(process.platform, tmpdir(), name).path
     const occupying = createServer(() => {})
@@ -697,96 +604,24 @@ describe("the bridge attach", () => {
       expect(reason).toBeDefined()
       expect(reason).toContain("could not listen")
       expect(reason).toContain(path)
-      const parts = await h.drive({ prompt: userPrompt("one") })
-      // Not one descriptor reached a session, so Vibe cannot call anything and no park can
-      // arrive: the declared servers across every `session/new` and `session/load` are empty.
-      const declared = h.entries("recv").flatMap((entry) => entry.mcpServers ?? [])
-      expect(declared).toEqual([])
-      expect(h.entries("mcp-spawn")).toHaveLength(0)
-      expect(h.entries("mcp-tools")).toHaveLength(0)
-      // The request itself is unaffected: the model answered and the stream ended normally.
-      expect(text(parts)).toContain("a")
-      expect(finish(parts)?.finishReason.unified).toBe("stop")
-      expect(h.prompts()).toHaveLength(1)
+      // Every tool is a bridged one, so the turn is refused before a child is started.
+      const result = await h.settle({ prompt: userPrompt("one") })
+      expect(String((result.error as Error).message)).toBe(bridgeRefusal("the bridge is not running"))
+      expect(h.entries("start")).toEqual([])
       await h.dispose()
     } finally {
       await new Promise<void>((resolve) => occupying.close(() => resolve()))
     }
   })
 
-  test("the bridge advertises what the request carried, minus Vibe's native equivalents", async () => {
-    const { h, names } = await advertised([])
-    // In the order the host passed them; `bash`, `read`, `task` and the provider tool never appear.
-    expect(names).toEqual(["subagent", "todowrite"])
-    expect(h.events.some((event) => event.event === "tools.received")).toBe(true)
-    await h.dispose()
-  })
-
-  test("OpenCode 2.4.3's real tool list is advertised as exactly what Vibe has no native tool for", async () => {
-    // The names a live 2.4.3 host passed the provider, in its order. `shell` is its
-    // renamed shell tool and Vibe has its own; `glob` is bridged because Vibe has no glob tool
-    // at all (its `grep` and its shell cover neither); `execute` is Code Mode, which runs
-    // JavaScript against a tool catalog, and Vibe has no counterpart for it.
-    const received: LanguageModelV3CallOptions["tools"] = [
-      "edit",
-      "glob",
-      "grep",
-      "question",
-      "read",
-      "shell",
-      "skill",
-      "subagent",
-      "webfetch",
-      "websearch",
-      "write",
-      "execute",
-    ].map((name) => ({
-      type: "function" as const,
-      name,
-      description: `the ${name} tool`,
-      inputSchema: { type: "object" },
-    }))
-    const { h, names } = await advertised([], received)
-    expect(names).toEqual(["glob", "question", "skill", "subagent", "execute"])
-    await h.dispose()
-  })
-
   test("an explicit allowlist narrows that set, and names the host does not pass never appear", async () => {
     const { h, names } = await advertised(["todowrite", "codesearch"])
-    expect(names).toEqual(["todowrite"])
+    expect(names).toEqual(["todowrite", "parallel"])
     await h.dispose()
-  })
-
-  test("a tool whose capability Vibe also has natively is steered by its advertised description", async () => {
-    const described = await descriptions([
-      ...PASSED_TOOLS,
-      TODO_TOOL,
-      { type: "function" as const, name: "question", description: "Ask the user", inputSchema: { type: "object" } },
-      { type: "function" as const, name: "skill", description: "Run a skill", inputSchema: { type: "object" } },
-      { type: "function" as const, name: "codesearch", description: "search the codebase", inputSchema: { type: "object" } },
-    ])
-    // The closed mapping: exactly the four steered tools, nothing else.
-    expect(["question", "skill", "subagent", "todowrite"].every((name) => toolSteer(name, "vibe") !== undefined)).toBe(true)
-    expect(toolSteer("codesearch", "vibe")).toBeUndefined()
-    expect(described.todowrite!.startsWith(toolSteer("todowrite", "vibe")!)).toBe(true)
-    expect(described.question!.startsWith(toolSteer("question", "vibe")!)).toBe(true)
-    expect(described.skill!.startsWith(toolSteer("skill", "vibe")!)).toBe(true)
-    // The host's own words survive behind the steer, and an unrelated tool is untouched.
-    expect(described.todowrite).toContain("Replace the todo list")
-    expect(described.codesearch).toBe("search the codebase")
-  })
-
-  test("the subagent tool's advertised description is exactly its steer followed by the host's words", async () => {
-    const described = await descriptions(PASSED)
-    // Live: the background child answered at once, yet Vibe parked on its own wait tool
-    // for up to 5 minutes because nothing told it the result only arrives after its
-    // turn ends. The exact composition is asserted: steer, one space, then the host's
-    // own description.
-    expect(described.subagent).toBe(`${toolSteer("subagent", "vibe")!} ${PASSED_TOOLS[0]!.description!}`)
   })
 
   test("the subagent steer takes one decision path: call at once, look the id up only after the error", () => {
-    const steer = toolSteer("subagent", "vibe")!
+    const steer = SUBAGENT_STEER
     // The background rule survives: it is the reason this steer exists at all.
     expect(steer).toContain("runs in the background")
     expect(steer).toContain("Do not wait or poll for it")
@@ -812,13 +647,6 @@ describe("the bridge attach", () => {
     // The skill pointer moved to the seed's note, where the model reads it before it has
     // searched for anything.
     expect(steer).not.toContain("vibe-agent-host-tools")
-  })
-
-  test("the skill steer says the skills listed in the instructions load through it", () => {
-    // Live: a parent believed a skill listed in OpenCode's instructions was not available
-    // to it, because its own registry had no such id. The steer is where it reads otherwise.
-    expect(toolSteer("skill", "vibe")).toContain("listed in these instructions")
-    expect(toolSteer("skill", "vibe")).toContain("your own list does not carry")
   })
 
   test("a request whose tools carry no `subagent` says so once per session", async () => {
@@ -851,7 +679,7 @@ describe("the bridge attach", () => {
     })
     // SAFETY: the entry the fake logged for `tools/list` is this shape.
     const listed = await waitFor(() => h.entries("mcp-tools")[0] as ToolsEntry | undefined)
-    expect(listed.tools).toEqual(["codesearch", "question"])
+    expect(listed.tools).toEqual(["codesearch", "question", "parallel"])
     expect(listed.schemas?.codesearch).toEqual(schema)
     expect(listed.schemas?.question).toEqual({ type: "object", properties: {} })
     expect(listed.descriptions?.codesearch).toBe("search")
@@ -897,7 +725,7 @@ describe("the bridge attach", () => {
     await h.drive({ prompt: conversation("one", "two"), tools })
     const listed = await waitFor(() => h.entries("mcp-tools")[0]?.tools as string[] | undefined)
     // One bad descriptor must not empty the list, and must not be advertised either.
-    expect(listed).toEqual(["playwright_browser_screenshot"])
+    expect(listed).toEqual(["playwright_browser_screenshot", "parallel"])
     const skipped = h.events.filter((event) => event.event === "tools.skipped")
     expect(skipped.map((event) => event.data?.name)).toEqual(["dot.name", "bad_schema"])
     expect(skipped.every((event) => typeof event.data?.reason === "string" && event.data.reason.length > 0)).toBe(true)
@@ -1176,85 +1004,6 @@ describe("a parked bridged call", () => {
     ])
   })
 
-  test("an ask that carries a different action than the tool still fails the park at once", async () => {
-    const h = harness(
-      {
-        turns: [
-          [
-            { call: { id: "c1", tool: BRIDGED_TODO, input: TODO_INPUT } },
-            { permission: { id: "c1" } },
-            { mcpCallAsync: { tool: "todowrite", input: TODO_INPUT } },
-            // The turn stays open until the ask has been raised: a fixed wait here
-            // would end it first on a loaded machine, and the bridged call would
-            // reach a turn that is already over.
-            { gate: "after-the-ask" },
-            { text: "done" },
-          ],
-        ],
-      },
-      { hostTools: [], cancelSettleMs: 300 },
-    )
-    await h.ready()
-    try {
-      const turn1 = h.driveLive({ prompt: userPrompt("plan it"), tools: PASSED })
-      const toolCallId = await parked(turn1)
-      // The park is matched by the call the ask names, never by action: a tool whose native
-      // action differs from its name would otherwise wait out Vibe's MCP cap.
-      await h.sessions.permissionAsked({
-        sessionID: "session-1",
-        action: "edit",
-        requestID: "per_1",
-        toolCallId,
-      })
-      const diagnostic = await abandonedWith(h, "unattended permission ask")
-      expect(diagnostic).toContain("todowrite")
-      // The ask's own action is what the diagnostic reports and suggests a policy for.
-      expect(diagnostic).toContain('action:"edit"')
-      expect(h.sessions.parkCount).toBe(0)
-      h.open("after-the-ask")
-      await turn1.done
-    } finally {
-      await h.dispose()
-    }
-  })
-
-  test("a subagent call that names no agent is reported under `general`", async () => {
-    const input = { description: "probe", prompt: "do the thing" }
-    const h = harness(
-      {
-        turns: [
-          [
-            { call: { id: "c1", tool: BRIDGED, input } },
-            { permission: { id: "c1" } },
-            { mcpCallAsync: { tool: "subagent", input } },
-            // As above: the turn must outlive the ask, not the machine's load.
-            { gate: "after-the-ask" },
-            { text: "done" },
-          ],
-        ],
-      },
-      { hostTools: ["subagent"], cancelSettleMs: 300 },
-    )
-    await h.ready()
-    try {
-      const turn1 = h.driveLive({ prompt: userPrompt("delegate this") })
-      const toolCallId = await parked(turn1)
-      await h.sessions.permissionAsked({
-        sessionID: "session-1",
-        action: "subagent",
-        requestID: "per_1",
-        toolCallId,
-      })
-      // No agent named: the resource falls back to the one OpenCode uses for a plain child.
-      expect(await abandonedWith(h, "unattended permission ask")).toContain('resource:"general"')
-      expect(h.sessions.parkCount).toBe(0)
-      h.open("after-the-ask")
-      await turn1.done
-    } finally {
-      await h.dispose()
-    }
-  })
-
   test("a stale call under the bridge prefix is refused, never streamed as a native call", async () => {
     const stale = `mcp_${BRIDGE_SERVER.replaceAll(/[^A-Za-z0-9_]/g, "_")}.stale`
     const h = harness(
@@ -1373,88 +1122,6 @@ describe("a parked bridged call", () => {
     expect(h.prompts()).toHaveLength(1)
     expect(h.entries("mcp-result")).toHaveLength(0)
     await h.dispose()
-  })
-
-  test("the ask its own call raised is rejected as published and fails the park with the diagnostic", async () => {
-    const watch = new MemoryPermissionWatch()
-    const h = harness({ turns: [DELEGATE_TURN] }, {
-      hostTools: ["subagent"],
-      // `"vibe"` mode is the branch the hybrid is measured against: nothing about an ask
-      // changes here, whatever `"opencode"` mode does with the same event (§4.6).
-      toolMode: "vibe",
-      permissionWatch: watch,
-      cancelSettleMs: 300,
-    })
-    await h.ready()
-    const turn1 = h.driveLive({ prompt: userPrompt("go") })
-    const toolCallId = await parked(turn1)
-    // The native tool's assert published a pending ask for the call the park injected; a
-    // Vibe-hosted session has nobody to answer it.
-    await h.sessions.permissionAsked({
-      sessionID: "session-1",
-      action: "subagent",
-      resources: ["general"],
-      requestID: "per_1",
-      toolCallId,
-    })
-    const diagnostic = await abandonedWith(h, "unattended permission ask")
-    expect(diagnostic).toContain("subagent")
-    expect(diagnostic).toContain('action:"subagent"')
-    expect(diagnostic).toContain('resource:"general"')
-    expect(diagnostic).toContain('effect:"allow"')
-    expect(diagnostic).toContain("run the subagent call from OpenCode directly")
-    // The reason is the closed step and Vibe's fixed MCP bound, not a missing UI:
-    // §4.1 relays Vibe's own asks to OpenCode's prompt in this same session.
-    expect(diagnostic).toContain("60 s")
-    expect(diagnostic).not.toContain("no OpenCode UI")
-    // Exactly that request was rejected, and the park failed closed.
-    expect(watch.replies).toHaveLength(1)
-    expect(watch.replies[0]).toMatchObject({ sessionID: "session-1", requestID: "per_1", decision: "reject" })
-    expect(h.sessions.parkCount).toBe(0)
-    await turn1.done
-    // An ask for another session, or for another tool of the same one, is never touched.
-    await h.sessions.permissionAsked({
-      sessionID: "session-1",
-      action: "edit",
-      resources: ["a.txt"],
-      requestID: "per_2",
-      toolCallId: "call-somebody-else",
-    })
-    await h.sessions.permissionAsked({
-      sessionID: "session-other",
-      action: "subagent",
-      resources: ["general"],
-      requestID: "per_3",
-      toolCallId,
-    })
-    expect(watch.replies).toHaveLength(1)
-    await h.dispose()
-  })
-
-  test("an ask that names another call, or none, leaves the park alone", async () => {
-    const { h, turn1, toolCallId } = await parkedTurn()
-    try {
-      // Another tool of the same session asks for the same action while the park waits: the
-      // request is the user's to answer, and rejecting it by action alone would swallow it
-      // and abandon a park nobody asked about.
-      await h.sessions.permissionAsked({
-        sessionID: "session-1",
-        action: "subagent",
-        requestID: "per_other",
-        toolCallId: "call-of-another-tool",
-      })
-      expect(h.sessions.parkCount).toBe(1)
-      // A payload naming no call at all is not evidence about this one either.
-      await h.sessions.permissionAsked({ sessionID: "session-1", action: "subagent", requestID: "per_bare" })
-      expect(h.sessions.parkCount).toBe(1)
-      expect(h.events.some((entry) => entry.event === "park.abandoned")).toBe(false)
-      // The park is still live: its own continuation resolves it normally.
-      await h.settle({ prompt: continuation("delegate this", toolCallId, { type: "text", value: "done" }) })
-      await turn1.done
-      expect(h.events.some((entry) => entry.event === "park.abandoned")).toBe(false)
-    } finally {
-      await h.dispose()
-    }
   })
 
   test("parks are bound to their own session", async () => {
@@ -1764,10 +1431,10 @@ describe("a parked bridged call", () => {
     expect(second.content[0]!.text).toContain("correct second round result")
     expect(second.content[0]!.text).not.toContain("STALE")
     expect(h.sessions.parkCount).toBe(0)
-    // The stale-shaped request was not swallowed either: it queued and reached Vibe.
+    // The stale-shaped request attached to the running turn, and sent no prompt of its own.
     const staleSettled = await stale.done
     expect(staleSettled.error).toBeUndefined()
-    expect(h.prompts().some((prompt) => prompt.includes("while it runs"))).toBe(true)
+    expect(h.prompts()).toHaveLength(2)
     await h.dispose()
   })
 
@@ -1785,49 +1452,6 @@ describe("a parked bridged call", () => {
     await h.dispose()
   })
 
-  test("a second bridged call in the same live turn is refused with an isError result, not injected", async () => {
-    const h = harness(
-      {
-        turns: [
-          [
-            ...BRIDGED_CALL,
-            { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
-            // The turn ends when the test says so, after the refusal was read and the
-            // continuation resolved the first park: a fixed hold races both.
-            { gate: "end-the-turn" },
-            { text: "done" },
-          ],
-        ],
-      },
-      { hostTools: ["subagent"] },
-    )
-    await h.ready()
-    const turn1 = h.driveLive({ prompt: userPrompt("go") })
-    const toolCallId = await parked(turn1)
-    // Green: the second call is refused as an MCP result. Red: it is parked as well.
-    await waitFor(() => (h.entries("mcp-result").length > 0 || parkInjected(h) > 1 ? true : undefined))
-    expect(parkInjected(h)).toBe(1)
-    expect(hostCallCount(turn1)).toBe(1)
-    expect(parts(turn1.parts, "finish")).toHaveLength(1)
-    const refused = mcpResult(h)
-    expect(refused.isError).toBe(true)
-    expect(refused.content[0]!.text).toContain("already parked")
-    expect(h.sessions.parkCount).toBe(1)
-    // The first park still resolves normally on its continuation.
-    const settling = h.settle({
-      prompt: continuation("go", toolCallId, { type: "text", value: "child ses_9 is working" }),
-    })
-    await waitFor(() => (h.sessions.parkCount === 0 ? true : undefined))
-    h.open("end-the-turn")
-    await settling
-    await turn1.done
-    // The continuation's result has to cross the bridge and the child's log after the turn
-    // ends, so it is waited for, not assumed: one result is the refusal, two the delivery.
-    await waitFor(() => (h.entries("mcp-result").length > 1 ? true : undefined))
-    expect(mcpResult(h, 1).content[0]!.text).toContain("ses_9")
-    expect(h.sessions.parkCount).toBe(0)
-    await h.dispose()
-  })
 })
 
 describe("a later undo after a revert fallback", () => {
@@ -1920,24 +1544,6 @@ describe("a later undo after a revert fallback", () => {
  * one, and a bridge that cannot serve them refuses the turn instead of running a session with no tools.
  */
 describe("the opencode tool mode", () => {
-  test("with no toolMode anywhere, a turn's child gets the \"opencode\" levers", async () => {
-    // Activation's own resolution, not the harness's: no option and no file leaves the key
-    // absent, and the plugin reads that as DEFAULT_TOOL_MODE. The assertion on the child is
-    // what pins the shipped default; the constant on its own would not.
-    const resolved = resolveOptions({ pluginOptions: {}, file: parseSettings("{}"), path: "vibe-agent.json" })
-    expect(resolved.settings.toolMode).toBeUndefined()
-    const h = harness(
-      { turns: [[{ text: "a" }]] },
-      { hostTools: [], toolMode: resolved.settings.toolMode ?? DEFAULT_TOOL_MODE },
-    )
-    await h.ready()
-    await h.drive({ prompt: userPrompt("one") })
-    // The fake records whether a lever was set, not its value — `toolModeEnv`'s own test pins
-    // the value — and under `"vibe"` this name stays unset, as the user's environment has it.
-    expect(h.childEnv().VIBE_ENABLED_TOOLS).toBe("set")
-    await h.dispose()
-  })
-
   /** An OpenCode tool as a request carries it. */
   const tool = (name: string): LanguageModelV3FunctionTool => ({
     type: "function" as const,
@@ -1962,15 +1568,14 @@ describe("the opencode tool mode", () => {
   ] as const
 
   test("every host tool is advertised, because none of Vibe's own is left in that child", async () => {
-    const { h, names } = await advertised([], LIVE.map(tool), "opencode")
-    // The same request `"vibe"` mode filters down to five names: here nothing duplicates
-    // anything, so the model gets the host's whole list.
+    const { h, names } = await advertised([], LIVE.map(tool))
+    // Nothing duplicates anything, so the model gets the host's whole list.
     expect(names).toEqual([...LIVE, "parallel"])
     await h.dispose()
   })
 
   test("the only steer left is the one a background child needs", async () => {
-    const described = await descriptions([...LIVE.map(tool), tool("todowrite")], "opencode")
+    const described = await descriptions([...LIVE.map(tool), tool("todowrite")])
     // No second tool to choose between: Vibe's `todo`, `ask_user_question` and `skill` are off,
     // so a sentence pointing at one would name a tool the model cannot call.
     expect(described.todowrite).toBe("the todowrite tool")
@@ -2066,7 +1671,7 @@ describe("the opencode tool mode", () => {
       ),
     ],
   ])("the seed's note names what is advertised: %s", async (_what, names, skill, note) => {
-    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [], toolMode: "opencode" })
+    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
     await h.ready()
     // Absent, the activation registered no skill and the note names none.
     if (skill !== undefined) h.sessions.skillRegistered(skill)
@@ -2089,7 +1694,7 @@ ${SYSTEM}`)])
     ["a host whose rules deny it", ["execute"], FETCH_DENIED, ""],
     ["a host that still has `webfetch`", ["execute", "webfetch"], FETCHES, ""],
   ])("the seed's note says how to read a URL only where that is `execute`: %s", async (_what, names, description, line) => {
-    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [], toolMode: "opencode" })
+    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
     await h.ready()
     await h.drive({
       prompt: systemPrompt(SYSTEM, "hello"),
@@ -2123,7 +1728,7 @@ ${SYSTEM}`)])
   ].join("\n")
 
   test("a seed points OpenCode's own skill wording at the bridged loader", async () => {
-    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [], toolMode: "opencode" })
+    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
     await h.ready()
     await h.drive({ prompt: systemPrompt(CATALOGUE, "hello"), tools: [tool("skill")] })
     const note = NOTE("`tools.mcp_opencode_host.skill` for `skill`", "", GENERIC)
@@ -2148,7 +1753,7 @@ ${SYSTEM}`)])
 
   test("a phrase that only starts with `skill tool` is not a tool name", async () => {
     const prose = "Separate skill tooling notes live elsewhere."
-    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [], toolMode: "opencode" })
+    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
     await h.ready()
     await h.drive({ prompt: systemPrompt(prose, "hello"), tools: [tool("skill")] })
     const note = NOTE("`tools.mcp_opencode_host.skill` for `skill`", "", GENERIC)
@@ -2222,19 +1827,11 @@ ${SYSTEM}`)])
       ],
     ],
   ])("the seed points the catalogue at the bridged loader by its structure: %s", async (_what, block, rewritten) => {
-    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [], toolMode: "opencode" })
+    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
     await h.ready()
     await h.drive({ prompt: systemPrompt(block.join("\n"), "hello"), tools: [tool("skill")] })
     const note = NOTE("`tools.mcp_opencode_host.skill` for `skill`", "", GENERIC)
     expect(h.prompts()).toEqual([seed(`${IDENTITY}\n${note}\n${rewritten.join("\n")}`)])
-    await h.dispose()
-  })
-
-  test("vibe mode forwards OpenCode's skill wording untouched, because Vibe's own skill tool loads them", async () => {
-    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
-    await h.ready()
-    await h.drive({ prompt: systemPrompt(CATALOGUE, "hello"), tools: [tool("skill")] })
-    expect(h.prompts()).toEqual([seed(`${IDENTITY}\n${BRIDGE_TOOLS}\n${CATALOGUE}`)])
     await h.dispose()
   })
 
@@ -2244,12 +1841,12 @@ ${SYSTEM}`)])
   ])("a turn with no bridge is refused and the refusal names %s", async (_, cause) => {
     // Activation's cause wins over the generic one: it is the sentence that says which setting
     // turned the bridge off, and the session has nothing to add to it.
-    const h = harness({ turns: [] }, { toolMode: "opencode", bridgeUnavailable: cause })
+    const h = harness({ turns: [] }, { hostTools: null, bridgeUnavailable: cause })
     const result = await h.settle({ prompt: userPrompt("one") })
     const message =
-      'vibe-agent: toolMode "opencode" needs the OpenCode tool bridge, which could not start ' +
-      `(${cause ?? "the bridge is not running"}). Set "toolMode": "vibe" (plugin option or vibe-agent.json) to ` +
-      "use Vibe's own tools."
+      "vibe-agent: the OpenCode tool bridge could not start " +
+      `(${cause ?? "the bridge is not running"}), so Vibe has no tools and nothing was sent. ` +
+      "Fix that cause and restart OpenCode."
     // SAFETY: the harness hands back the error the turn threw, so its own message is this one.
     expect((result.error as Error).message).toBe(message)
     // One sentence, twice: the stream error a user reads and the toast beside it, whose log line
@@ -2269,7 +1866,6 @@ ${SYSTEM}`)])
       { turns: [] },
       {
         hostTools: [],
-        toolMode: "opencode",
         bridgeScript: join(tmpdir(), "vibe-agent-no-bridge.mjs"),
         bridgeHelloGraceMs: 100,
       },
@@ -2291,7 +1887,7 @@ ${SYSTEM}`)])
     copyFileSync(BRIDGE_SCRIPT, script)
     const h = harness(
       { turns: [[{ text: "one" }]] },
-      { hostTools: [], toolMode: "opencode", bridgeScript: script, idleTimeoutMs: 100, bridgeHelloGraceMs: 1_000 },
+      { hostTools: [], bridgeScript: script, idleTimeoutMs: 100, bridgeHelloGraceMs: 1_000 },
     )
     await h.ready()
     const tools = [tool("read")]
@@ -2310,7 +1906,7 @@ ${SYSTEM}`)])
   test("a hello after the old two-second bound, inside the grace, runs the first turn", async () => {
     // Vibe can answer `session/new` before its background discovery spawns the bridge. A 2.2 s
     // spawn is past the old 2 s bound; the production ten-second grace admits it with room to spare.
-    const h = harness({ mcpSpawnDelayMs: 2_200, turns: [[{ text: "slow" }]] }, { hostTools: [], toolMode: "opencode" })
+    const h = harness({ mcpSpawnDelayMs: 2_200, turns: [[{ text: "slow" }]] }, { hostTools: [] })
     await h.ready()
     const result = await h.settle({ prompt: userPrompt("one") })
     expect(result.error).toBeUndefined()
@@ -2325,7 +1921,7 @@ ${SYSTEM}`)])
     // The 6 s idle keeps the child alive past the delayed spawn so the late hello can land.
     const h = harness(
       { mcpSpawnDelayMs: { load: 3_000 }, turns: [[{ text: "one" }], [{ text: "two" }]] },
-      { hostTools: [], toolMode: "opencode", bridgeHelloGraceMs: 500, idleTimeoutMs: 6_000 },
+      { hostTools: [], bridgeHelloGraceMs: 500, idleTimeoutMs: 6_000 },
     )
     await h.ready()
     const tools = [tool("read")]
@@ -2359,7 +1955,6 @@ ${SYSTEM}`)])
       { turns: [] },
       {
         hostTools: [],
-        toolMode: "opencode",
         bridgeScript: join(tmpdir(), "vibe-agent-no-bridge.mjs"),
         bridgeHelloGraceMs: LONG_GRACE_MS,
       },
@@ -2390,7 +1985,7 @@ ${SYSTEM}`)])
     // child it retired must not leave a miss that refuses the replacement.
     const h = harness(
       { mcpSpawnDelayMs: 2_500, turns: [[{ text: "recovered" }]] },
-      { hostTools: [], toolMode: "opencode", bridgeHelloGraceMs: LONG_GRACE_MS },
+      { hostTools: [], bridgeHelloGraceMs: LONG_GRACE_MS },
     )
     await h.ready()
     const abort = new AbortController()
@@ -2411,7 +2006,7 @@ ${SYSTEM}`)])
     // turn's fresh child hears its bridge on time and runs.
     const h = harness(
       { exitAfterOpenMs: { new: 100 }, mcpSpawnDelayMs: 2_000, turns: [[{ text: "recovered" }]] },
-      { hostTools: [], toolMode: "opencode", bridgeHelloGraceMs: LONG_GRACE_MS },
+      { hostTools: [], bridgeHelloGraceMs: LONG_GRACE_MS },
     )
     await h.ready()
     const started = Date.now()
@@ -2494,7 +2089,7 @@ describe("a native Vibe call in the opencode tool mode", () => {
 
   /** The part a refused call leaves: what the model asked for, and what it was told instead. */
   const refused = (tool: string) =>
-    `Vibe tried its own \`${tool}\`. In OpenCode mode Vibe's tools are off; the model was told to use OpenCode's tools.`
+    `Vibe tried its own \`${tool}\`. Vibe's own tools are off here; the model was told to use OpenCode's tools.`
 
   /** The terminal update a case scripts: the fields a `tool_call_update` carries. */
   type Terminal = {
@@ -2531,7 +2126,7 @@ describe("a native Vibe call in the opencode tool mode", () => {
           ],
         ],
       },
-      { hostTools: [], toolMode: "opencode" },
+      { hostTools: [] },
     )
     await h.ready()
     const settled = await h.settle({ prompt: userPrompt("read probe.txt") })
@@ -2557,7 +2152,7 @@ describe("a native Vibe call in the opencode tool mode", () => {
       { status: "failed", text: "the write broke", rawOutput: { error: { code: "system_error" } } },
     ],
   ])("a native call that ran stops the turn: %s", async (_what, terminal) => {
-    const h = harness({ turns: [ranTurn(terminal)] }, { hostTools: [], toolMode: "opencode" })
+    const h = harness({ turns: [ranTurn(terminal)] }, { hostTools: [] })
     await h.ready()
     const settled = await h.settle({ prompt: userPrompt("write it") })
     surfaces(settled, h, ran("write_file"))
@@ -2591,7 +2186,7 @@ describe("a native Vibe call in the opencode tool mode", () => {
           ],
         ],
       },
-      { hostTools: [], toolMode: "opencode" },
+      { hostTools: [] },
     )
     await h.ready()
     const settled = await h.settle({ prompt: userPrompt("read it") })
@@ -2603,7 +2198,7 @@ describe("a native Vibe call in the opencode tool mode", () => {
   test("a stray still open when the turn answers fails before any clean finish", async () => {
     const h = harness(
       { turns: [[{ call: { id: "n1", tool: "bash", input: { command: "ls" } } }, { text: "done" }]] },
-      { hostTools: [], toolMode: "opencode" },
+      { hostTools: [] },
     )
     await h.ready()
     const settled = await h.settle({ prompt: userPrompt("list it") })
@@ -2633,7 +2228,7 @@ describe("a native Vibe call in the opencode tool mode", () => {
           ],
         ],
       },
-      { hostTools: [], toolMode: "opencode" },
+      { hostTools: [] },
     )
     await h.ready()
     const settled = await h.settle({ prompt: userPrompt("read probe.txt") })
@@ -2656,7 +2251,7 @@ describe("a native Vibe call in the opencode tool mode", () => {
           ],
         ],
       },
-      { hostTools: [], toolMode: "opencode" },
+      { hostTools: [] },
     )
     await h.ready()
     const settled = await h.settle({ prompt: userPrompt("find a tool") })
@@ -2676,27 +2271,6 @@ describe("a native Vibe call in the opencode tool mode", () => {
     await h.dispose()
   })
 
-  test('the same native call in "vibe" mode is Vibe\'s own business', async () => {
-    const soft = harness(
-      {
-        turns: [
-          [
-            { call: { id: "n1", tool: "write_file", input: { filePath: "probe.txt", content: "x" } } },
-            { update: { id: "n1", status: "completed", text: "wrote probe.txt" } },
-            { text: "done" },
-          ],
-        ],
-      },
-      { hostTools: [], toolMode: "vibe" },
-    )
-    await soft.ready()
-    const settled = await soft.settle({ prompt: userPrompt("write it") })
-    expect(toolResults(settled.parts)).toEqual([
-      { type: "tool-result", toolCallId: "n1", toolName: "write_file", result: "wrote probe.txt", isError: false },
-    ])
-    endedClean(settled, soft, "done")
-    await soft.dispose()
-  })
 })
 
 describe("the wake ledger", () => {
@@ -3361,11 +2935,10 @@ describe("the provider stream hand-off", () => {
         })
       ).stream
       const lateParts = await collect(late)
-      expect(finish(lateParts)?.finishReason.raw).toBe("abandoned")
+      expect(String((parts(lateParts, "error")[0]?.error as Error).message)).toContain("adds no user message")
       // Discarded, and no prompt for it: a replayed result would have sent one. Whether
       // Vibe got the first answer at all is not observable — §3.5 killed it — and a second
       // one is impossible from the bridge's side, which drops a park on its first answer.
-      expect(h.events.some((entry) => entry.event === "park.late_result")).toBe(true)
       expect(h.prompts()).toHaveLength(1)
     } finally {
       await h.dispose()
@@ -3381,7 +2954,7 @@ describe("a native call beside a parked bridged call", () => {
    * turn, so both are live in the same step.
    */
   const PARALLEL_TURN = [
-    { call: { id: "bash-1", tool: "bash", input: { command: "ls" } } },
+    { call: { id: "bash-1", tool: "search_tool_functions", input: { query: "ls" } } },
     { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
     { permission: { id: "c1" } },
     { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
@@ -3448,7 +3021,7 @@ describe("a native call beside a parked bridged call", () => {
       {
         turns: [
           [
-            { call: { id: "bash-1", tool: "bash", input: { command: "ls" } } },
+            { call: { id: "bash-1", tool: "search_tool_functions", input: { query: "ls" } } },
             { update: { id: "bash-1", status: "completed", text: "listing" } },
             { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
             { permission: { id: "c1" } },
@@ -3482,8 +3055,8 @@ describe("a native call beside a parked bridged call", () => {
       {
         turns: [
           [
-            { call: { id: "bash-1", tool: "bash", input: { command: "one" } } },
-            { call: { id: "bash-2", tool: "bash", input: { command: "two" } } },
+            { call: { id: "bash-1", tool: "search_tool_functions", input: { query: "one" } } },
+            { call: { id: "bash-2", tool: "search_tool_functions", input: { query: "two" } } },
             { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
             { permission: { id: "c1" } },
             { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
@@ -3509,43 +3082,6 @@ describe("a native call beside a parked bridged call", () => {
       h.open("bash-two")
       const toolCallId = await parked(turn1)
       settledBeforeHost(turn1, toolCallId, ["bash-1", "bash-2"])
-      await h.settle({
-        prompt: continuation("both", toolCallId, { type: "text", value: "child working" }),
-      })
-      await turn1.done
-    } finally {
-      await h.dispose()
-    }
-  }, 30_000)
-
-  test("a second bridged call while the first waits is refused, not injected", async () => {
-    const h = harness(
-      {
-        turns: [
-          [
-            // The same announcement and wait as the cases above, plus a second bridged call.
-            ...PARALLEL_TURN.slice(0, 4),
-            { call: { id: "c2", tool: BRIDGED, input: SUBAGENT_INPUT } },
-            { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
-            { gate: "bash-finishes" },
-            { update: { id: "bash-1", status: "completed", text: "listing" } },
-          ],
-        ],
-      },
-      { hostTools: ["subagent"] },
-    )
-    await h.ready()
-    try {
-      const turn1 = await parkedAgainst(h)
-      // The second call is answered while the first park is still waiting, so it never
-      // gains a host call of its own.
-      const refused = await mcpAnswer(h, 0)
-      expect(refused.isError).toBe(true)
-      expect(refused.content[0]?.text).toContain("already parked")
-      h.open("bash-finishes")
-      const toolCallId = await parked(turn1)
-      expect(hostCallCount(turn1)).toBe(1)
-      settledBeforeHost(turn1, toolCallId, ["bash-1"])
       await h.settle({
         prompt: continuation("both", toolCallId, { type: "text", value: "child working" }),
       })
@@ -3681,8 +3217,6 @@ describe("the hybrid park", () => {
     readonly fail?: string
     /** Leaves the session without a synthetic surface, as a host that offers none does. */
     readonly bare?: boolean
-    /** The host's pending-permission surface, for a case that reads what the dock answered. */
-    readonly watch?: MemoryPermissionWatch
     /**
      * How long an emitted call waits for the host's first tool event. 0, the default here, is a
      * host that publishes none: the stream ends at the call. The parallel cases below publish
@@ -3702,11 +3236,9 @@ describe("the hybrid park", () => {
     if (rig.fail !== undefined) synthetic.fail = rig.fail
     const h = harness(rig.script, {
       hostTools: rig.tools ?? ["subagent"],
-      toolMode: "opencode",
       ...(rig.bare === true ? undefined : { synthetic: synthetic.synthetic }),
       backgroundAfterMs: rig.bound ?? 5_000,
       toolEventWaitMs: rig.eventWait ?? 0,
-      ...(rig.watch === undefined ? undefined : { permissionWatch: rig.watch }),
       // Only the case that measures a fence names a settle bound; the rest take the default.
       ...(rig.cancelSettleMs === undefined ? undefined : { cancelSettleMs: rig.cancelSettleMs }),
     })
@@ -3718,7 +3250,7 @@ describe("the hybrid park", () => {
 
   /** The answer the host publishes when the dock declined the call `toolCallId` names. */
   async function declined(h: Harness, toolCallId: string, tool = "subagent"): Promise<void> {
-    await h.sessions.permissionAsked({ sessionID: SESSION, action: tool, requestID: `per_${toolCallId}`, toolCallId })
+    await h.sessions.permissionAsked({ sessionID: SESSION, requestID: `per_${toolCallId}`, toolCallId })
     h.sessions.permissionReplied({ sessionID: SESSION, requestID: `per_${toolCallId}`, reply: "reject" })
     h.sessions.toolSettled({
       sessionID: SESSION,
@@ -3769,13 +3301,10 @@ describe("the hybrid park", () => {
     return `vibe-agent: the user declined ${tool} (${id}); Vibe continues its turn.`
   }
 
-  test("an ask answered inside the bound runs, and nothing is rejected for it", async () => {
-    const watch = new MemoryPermissionWatch()
-    const { h, turn1, toolCallId } = await hybrid({ script: { turns: [DELEGATE_TURN] }, watch })
+  test("an ask answered inside the bound runs", async () => {
+    const { h, turn1, toolCallId } = await hybrid({ script: { turns: [DELEGATE_TURN] } })
     try {
-      await h.sessions.permissionAsked({ sessionID: SESSION, action: "subagent", requestID: "per_1", toolCallId })
-      // The dock's answer is the user's: the plugin adds no policy and rejects nothing.
-      expect(watch.replies).toEqual([])
+      await h.sessions.permissionAsked({ sessionID: SESSION, requestID: "per_1", toolCallId })
       const turn2 = await h.settle({
         prompt: continuation("delegate this", toolCallId, { type: "text", value: "ok" }),
       })
@@ -4260,7 +3789,6 @@ describe("the hybrid park", () => {
     const synthetic = new MemorySynthetic()
     const h = harness(rig.script, {
       hostTools: ["subagent", ...(rig.tools ?? [])],
-      toolMode: "opencode",
       synthetic: synthetic.synthetic,
       backgroundAfterMs: rig.bound ?? 30_000,
       toolEventWaitMs: rig.eventWait ?? 30_000,
@@ -4469,7 +3997,7 @@ describe("the hybrid park", () => {
       "C",
     )
     try {
-      await h.sessions.permissionAsked({ sessionID: SESSION, action: "subagent", requestID: "per_B", toolCallId: id.B! })
+      await h.sessions.permissionAsked({ sessionID: SESSION, requestID: "per_B", toolCallId: id.B! })
       h.sessions.permissionReplied({ sessionID: SESSION, requestID: "per_B", reply: "reject" })
       // OpenCode publishes the failures only after the stream ends, so the reply closes it.
       await closed(turn1)
@@ -4595,7 +4123,7 @@ describe("the hybrid park", () => {
   test("a host that publishes no tool events gets the stream closed, and the continuation resolves every call", async () => {
     const h = harness(
       { turns: [[...sent("A", "B"), { gate: "go" }, { text: "sum" }]] },
-      { hostTools: ["subagent"], toolMode: "opencode", toolEventWaitMs: 500 },
+      { hostTools: ["subagent"], toolEventWaitMs: 500 },
     )
     await h.ready()
     try {
@@ -4628,7 +4156,7 @@ describe("the hybrid park", () => {
           ],
         ],
       },
-      { hostTools: ["subagent"], toolMode: "opencode", toolEventWaitMs: 30_000, cancelSettleMs: 300 },
+      { hostTools: ["subagent"], toolEventWaitMs: 30_000, cancelSettleMs: 300 },
     )
     await h.ready()
     try {
@@ -4687,7 +4215,7 @@ describe("the hybrid park", () => {
           ],
         ],
       },
-      { hostTools: [], toolMode: "opencode", toolEventWaitMs: 30_000, cancelSettleMs: 300 },
+      { hostTools: [], toolEventWaitMs: 30_000, cancelSettleMs: 300 },
     )
     await h.ready()
     try {
@@ -4721,7 +4249,6 @@ describe("the hybrid park", () => {
       { turns: [[...listOf(names.map(sub)), ...(rig.after ?? [{ gate: "never" }])]] },
       {
         hostTools: ["subagent"],
-        toolMode: "opencode",
         synthetic: synthetic.synthetic,
         backgroundAfterMs: rig.bound ?? 30_000,
         toolEventWaitMs: rig.eventWait ?? 30_000,
@@ -4733,7 +4260,7 @@ describe("the hybrid park", () => {
 
   /** One scripted turn in a session that has `subagent` alone. */
   const subagentOnly = (steps: readonly object[]) =>
-    harness({ turns: [steps] }, { hostTools: ["subagent"], toolMode: "opencode", cancelSettleMs: 300 })
+    harness({ turns: [steps] }, { hostTools: ["subagent"], cancelSettleMs: 300 })
 
   type McpReply = Awaited<ReturnType<typeof resultFor>>
 
@@ -4772,7 +4299,7 @@ describe("the hybrid park", () => {
     try {
       succeeded(h, id.A!, "out-A")
       h.sessions.toolSettled({ sessionID: SESSION, toolCallId: id.B!, error: { type: "tool.execution", message: "no" } })
-      await h.sessions.permissionAsked({ sessionID: SESSION, action: "subagent", requestID: "per_C", toolCallId: id.C! })
+      await h.sessions.permissionAsked({ sessionID: SESSION, requestID: "per_C", toolCallId: id.C! })
       h.sessions.permissionReplied({ sessionID: SESSION, requestID: "per_C", reply: "reject" })
       h.sessions.toolSettled({ sessionID: SESSION, toolCallId: id.C!, error: { type: "tool.execution", message: "denied" } })
       await closed(turn1)
@@ -4913,11 +4440,11 @@ describe("the hybrid park", () => {
     const stop = new AbortController()
     const h = harness(
       { turns: [[...listOf([sub("A"), sub("B")]), { gate: "never" }]] },
-      { hostTools: ["subagent"], toolMode: "opencode", toolEventWaitMs: 30_000, cancelSettleMs: 300 },
+      { hostTools: ["subagent"], toolEventWaitMs: 30_000, cancelSettleMs: 300 },
     )
     const dropped = harness(
       { turns: [[...listOf([sub("A"), sub("B")]), { gate: "drop" }, { mcpKill: true }, { gate: "never" }]] },
-      { hostTools: ["subagent"], toolMode: "opencode", toolEventWaitMs: 30_000, cancelSettleMs: 300 },
+      { hostTools: ["subagent"], toolEventWaitMs: 30_000, cancelSettleMs: 300 },
     )
     try {
       await h.ready()
@@ -5038,12 +4565,11 @@ describe("the hybrid park", () => {
     }
   })
 
-  test("parallel is offered in opencode mode only, beside an allowlist, and never over the host's own", async () => {
+  test("parallel is offered beside an allowlist, and never over the host's own", async () => {
     const own = { type: "function" as const, name: "parallel", description: "the host's", inputSchema: { type: "object" as const } }
     const rows: ReadonlyArray<readonly [HarnessOptions, LanguageModelV3CallOptions["tools"], ReadonlyArray<string>]> = [
-      [{ hostTools: ["subagent"], toolMode: "opencode" }, PASSED, ["subagent", "parallel"]],
-      [{ hostTools: ["subagent"], toolMode: "vibe" }, PASSED, ["subagent"]],
-      [{ hostTools: ["subagent"], toolMode: "opencode" }, [...PASSED!, own], ["subagent"]],
+      [{ hostTools: ["subagent"] }, PASSED, ["subagent", "parallel"]],
+      [{ hostTools: ["subagent"] }, [...PASSED!, own], ["subagent"]],
     ]
     for (const [options, tools, names] of rows) {
       const h = harness({ turns: [[{ text: "ok" }]] }, options)
@@ -5093,7 +4619,6 @@ describe("the hybrid park", () => {
       { turns: [[...listOf(calls), ...(rig.after ?? [{ gate: "never" }])]] },
       {
         hostTools: [],
-        toolMode: "opencode",
         synthetic: synthetic.synthetic,
         backgroundAfterMs: rig.bound ?? 30_000,
         parallelGraceMs: rig.grace ?? 30_000,
@@ -5183,7 +4708,7 @@ describe("the hybrid park", () => {
       { mcpCallAsync: { tool: "shell", input: { command: "slow", timeout: 600_000 } } },
       { gate: "never" },
     ]
-    const h = harness({ turns: [steps] }, { hostTools: [], toolMode: "opencode", toolEventWaitMs: 30_000, cancelSettleMs: 300 })
+    const h = harness({ turns: [steps] }, { hostTools: [], toolEventWaitMs: 30_000, cancelSettleMs: 300 })
     await h.ready()
     try {
       const turn = h.driveLive({ prompt: userPrompt("run"), tools: [shellTool(...FIELDS)] })
@@ -5306,7 +4831,7 @@ describe("the hybrid park", () => {
     await h.settle({ prompt: boundary([id.A!, id.B!]) })
     await h.dispose()
 
-    const revived = harness({ turns: [[{ text: "resumed" }]] }, { hostTools: [], toolMode: "opencode", storage })
+    const revived = harness({ turns: [[{ text: "resumed" }]] }, { hostTools: [], storage })
     await revived.ready()
     try {
       // A request that brings only what Vibe already has starts no turn.
@@ -5456,7 +4981,7 @@ describe("the hybrid park", () => {
   test("a command awaiting approval is listed as waiting, and only its real result reaches Vibe", async () => {
     const { h, synthetic, id } = await shells({ grace: 50 }, sh("A"), sh("B"))
     try {
-      await h.sessions.permissionAsked({ sessionID: SESSION, action: "shell", requestID: "per_B", toolCallId: id.B! })
+      await h.sessions.permissionAsked({ sessionID: SESSION, requestID: "per_B", toolCallId: id.B! })
       started(h, id.A!, "sh_A")
       completed(h, "sh_A", "out-A")
       expect((await listResult(h)).content).toEqual(
@@ -5515,7 +5040,7 @@ describe("the hybrid park", () => {
     const { h, turn1, id } = await shells({}, sh("A"), sh("B"))
     try {
       started(h, id.A!, "sh_A")
-      await h.sessions.permissionAsked({ sessionID: SESSION, action: "shell", requestID: "per_B", toolCallId: id.B! })
+      await h.sessions.permissionAsked({ sessionID: SESSION, requestID: "per_B", toolCallId: id.B! })
       h.sessions.permissionReplied({ sessionID: SESSION, requestID: "per_B", reply: "reject" })
       h.sessions.toolSettled({ sessionID: SESSION, toolCallId: id.B!, error: { type: "aborted", message: "denied" } })
       await closed(turn1)
@@ -5555,7 +5080,7 @@ describe("the hybrid park", () => {
     ["has `background`", ["command", "timeout", "background"], true],
     ["has no `background`", ["command", "timeout"], false],
   ] as const)("the opening note offers `background: true` only where `shell` %s", async (_, fields, offered) => {
-    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [], toolMode: "opencode" })
+    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [] })
     await h.ready()
     try {
       await h.drive({ prompt: userPrompt("hi"), tools: [shellTool(...fields)] })
@@ -5576,7 +5101,7 @@ describe("the hybrid park", () => {
           ],
         ],
       },
-      { hostTools: [], toolMode: "opencode", toolEventWaitMs: 0, cancelSettleMs: 300 },
+      { hostTools: [], toolEventWaitMs: 0, cancelSettleMs: 300 },
     )
     await h.ready()
     try {

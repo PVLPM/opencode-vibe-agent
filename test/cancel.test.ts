@@ -35,8 +35,7 @@ const WINDOWS = process.platform === "win32"
  * cases that hold an ask open script it, one to abort it and one to steer over it.
  */
 const ASKING_TURN = [
-  { call: { id: "c1", tool: "bash", input: { command: "rm -rf build" } } },
-  { permission: { id: "c1" } },
+  { permission: { id: "c1", tool: "bash", input: { command: "rm -rf build" } } },
   { text: "done" },
 ]
 

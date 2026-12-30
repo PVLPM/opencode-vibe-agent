@@ -18,7 +18,6 @@ import {
   Sessions,
   type DirectorySource,
   type HistorySource,
-  type PermissionWatch,
   type RunInput,
   type SessionOptions,
   type SessionStore,
@@ -29,7 +28,7 @@ import type { Assert, AssertRequest } from "../../src/acp/permission.ts"
 import type { FormBridge, FormSource } from "../../src/acp/forms.ts"
 import { toolSpecs } from "../../src/model/language-model.ts"
 import { make as converter, type TurnEvent } from "../../src/model/convert.ts"
-import { toolModeEnv, type SessionKind, type ToolMode } from "../../src/config.ts"
+import { toolEnv, type SessionKind } from "../../src/config.ts"
 import type { SpawnSeam } from "../../src/runtime/process.ts"
 import type { NoticeLevel } from "../../src/notices.ts"
 import type { NoticeOptions } from "../../src/notify.ts"
@@ -196,20 +195,13 @@ export interface HarnessOptions {
   /** Whether the runtime can serve `/compact` with a summary; false is an unparsed version. */
   readonly compaction?: SessionOptions["compaction"]
   /**
-   * The host tools to bridge: absent leaves the bridge unattached, `[]` attaches it
-   * automatic (whatever the request carried, minus Vibe's native equivalents), and a
-   * non-empty array is an allowlist.
+   * The host tools to bridge: absent or `[]` attaches the bridge automatic (whatever the request
+   * carried), a non-empty array is an allowlist, and `null` is the option that turns it off.
    */
-  readonly hostTools?: readonly string[]
-  /**
-   * The tool set this case's sessions run with (ARCHITECTURE §4.6). Absent is `"vibe"`: every
-   * case before 0.5.0 described Vibe's own tools, and a case that describes the 0.5.0 default
-   * says `"opencode"` itself, so no case changes meaning by accident.
-   */
-  readonly toolMode?: ToolMode
+  readonly hostTools?: readonly string[] | null
   /**
    * The cause activation would report for a bridge it cannot use, handed through as `Sessions`
-   * receives it — the shape a `"opencode"` mode whose listener failed to bind has.
+   * receives it — the shape a session whose listener failed to bind has.
    */
   readonly bridgeUnavailable?: string
   /** The runtime that runs the bridge script; defaults to this process's own. */
@@ -222,13 +214,11 @@ export interface HarnessOptions {
   /** A fixed endpoint name, so a test can occupy the path first. Absent means random. */
   readonly bridgeName?: string
   /**
-   * How long `"opencode"` mode waits for the bridge hello (ARCHITECTURE §4.6): a short value
+   * How long a turn waits for the bridge hello (ARCHITECTURE §4.6): a short value
    * keeps the cases that never hear one fast instead of paying the default ten seconds.
    */
   readonly bridgeHelloGraceMs?: number
-  /** The host's pending-permission surface, for the unattended-ask path. */
-  readonly permissionWatch?: PermissionWatch
-  /** The host's synthetic inbox surface, for the hybrid park's late results (§4.6). */
+  /** The host's synthetic inbox surface, for a park's late results (§4.6). */
   readonly synthetic?: SyntheticSurface
   /** How long a bridged call waits for its result before it is backgrounded (§4.6). */
   readonly backgroundAfterMs?: number
@@ -333,14 +323,6 @@ export interface LiveTurn {
   readonly done: Promise<Settled>
 }
 
-/** A permission surface a test controls, as `ctx.permission` would be. */
-export class MemoryPermissionWatch implements PermissionWatch {
-  readonly replies: Array<{ sessionID: string; requestID: string; decision: string; message?: string }> = []
-  async reply(sessionID: string, requestID: string, decision: "reject", message?: string): Promise<void> {
-    this.replies.push({ sessionID, requestID, decision, ...(message === undefined ? undefined : { message }) })
-  }
-}
-
 /**
  * A synthetic inbox surface a test controls, as `ctx.session.synthetic` would be: every
  * admitted item is recorded, so a case asserts the exact text and metadata that were posted.
@@ -370,19 +352,12 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
   // Every refusal this part reports, in the shape the plugin's notifier is handed: the level,
   // the sentence a surface shows, and the line override when there is one.
   const notified: Notified[] = []
-  // The user's own environment, plus a `MISTRAL_API_KEY` Vibe is handed as is — and, in
-  // `"opencode"` mode, the levers activation would add, so a case can read what the child got
-  // (ARCHITECTURE §4.6). A case that passes `env` is read as written.
+  // The user's own environment, plus a `MISTRAL_API_KEY` Vibe is handed as is, and the levers
+  // activation adds, so a case can read what the child got (ARCHITECTURE §4.6). A case that passes `env` is read as written.
   const env: NodeJS.ProcessEnv =
-    options.env ??
-    toolModeEnv(options.toolMode ?? "vibe", {
-      ...process.env,
-      MISTRAL_API_KEY: "synthetic-not-a-real-key",
-    })
-  // `[]` means automatic: a bridge is attached and advertises what the request carried.
-  const hostTools = options.hostTools === undefined ? undefined : options.hostTools
+    options.env ?? toolEnv({ ...process.env, MISTRAL_API_KEY: "synthetic-not-a-real-key" })
+  const hostTools = options.hostTools === null ? undefined : (options.hostTools ?? [])
   const sessions = new Sessions({
-    toolMode: options.toolMode ?? "vibe",
     bridgeUnavailable: options.bridgeUnavailable,
     launcher: {
       binary: process.execPath,
@@ -409,10 +384,11 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
             ...(options.bridgeName === undefined ? undefined : { name: options.bridgeName }),
           },
         }),
-    ...(options.permissionWatch === undefined ? undefined : { permissionWatch: options.permissionWatch }),
     ...(options.synthetic === undefined ? undefined : { synthetic: options.synthetic }),
     ...(options.backgroundAfterMs === undefined ? undefined : { backgroundAfterMs: options.backgroundAfterMs }),
-    ...(options.toolEventWaitMs === undefined ? undefined : { toolEventWaitMs: options.toolEventWaitMs }),
+    // A turn driven here publishes no tool events unless its case does, so a step ends at its call
+    // unless the case names a wait.
+    toolEventWaitMs: options.toolEventWaitMs ?? 0,
     ...(options.parallelGraceMs === undefined ? undefined : { parallelGraceMs: options.parallelGraceMs }),
     ...(options.bridgeHelloGraceMs === undefined ? undefined : { bridgeHelloGraceMs: options.bridgeHelloGraceMs }),
     ...(options.forms === undefined ? undefined : { forms: formSourceOf(options.forms) }),
@@ -432,6 +408,10 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
       options.onNote?.(event)
     },
   })
+
+  // Activation binds the listener before any turn, so the harness does too. Kept, because a
+  // failed bind is reported once.
+  const listening = sessions.ready()
 
   const log = (): LogEntry[] =>
     readFileSync(logPath, "utf8")
@@ -468,7 +448,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
       const path = join(state, "child-env.json")
       return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Record<string, string | null>) : {}
     },
-    ready: () => sessions.ready(),
+    ready: () => listening,
     open: (gate) => writeFileSync(join(state, gate), "open", "utf8"),
     drive: async (drive) => driveTurn(sessions, { ...drive, directory: drive.directory ?? cwd }),
     settle: (drive) => settleTurn(sessions, { ...drive, directory: drive.directory ?? cwd }),
@@ -529,6 +509,22 @@ export async function settleTurn(
     error = cause
   }
   return { parts, error }
+}
+
+/**
+ * A prompt without the block that carries nothing but the session note (§3.2, §4.6), for cases
+ * about which user messages were sent. A block with any forwarded instructions stays.
+ */
+export function withoutNote(prompt: string | undefined): string | undefined {
+  return prompt?.replace(
+    /<opencode-system>\n(?:This block replaces the earlier one sent in this session\.\n)?You are Mistral Vibe[^\n]*\n[^\n]*\n<\/opencode-system>\n\n?/g,
+    "",
+  )
+}
+
+/** Every notice but the line each bridged session logs about its tools (§4.6). */
+export function notices(h: Harness): Harness["notified"] {
+  return h.notified.filter((entry) => !entry.message.startsWith("tools.bridged "))
 }
 
 function promptText(prompt: unknown): string {

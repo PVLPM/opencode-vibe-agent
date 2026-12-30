@@ -98,27 +98,23 @@ await h.settle({ prompt: continuation, tools: [...PASSED_TOOLS] })
 await turn.done
 ```
 
-`hostTools: []` means automatic: the bridge is attached and advertises whatever the request passed, minus Vibe's own
-tools in `"vibe"` mode — `"opencode"` mode advertises all of them. A non-empty array is an allowlist; `undefined` leaves
-the bridge off. The exact parking, refusal and wake assertions are in `test/host-tools.test.ts`, which is the working
-reference for this path.
+An absent `hostTools` (or `[]`) means automatic, as the plugin's default does: the bridge is attached and advertises
+whatever the request passed. A non-empty array is an allowlist, and `null` leaves the bridge off. The child's
+environment is `toolEnv(…)`, so `h.childEnv()["VIBE_ENABLED_TOOLS"]` reads what Vibe would have received. `h.ready()`
+waits for the bridge endpoint. `notices(h)` returns the notices without the `tools.bridged` lines, and
+`withoutNote(prompt)` strips the note-only `<opencode-system>` block from a prompt.
 
-### Tool modes and the hybrid park
+### The park
 
-`toolMode` is a harness option, and it defaults to `"vibe"`, not to the plugin's `"opencode"` default: every case
-written before 0.5.0 describes Vibe's own tools, so a case that means the shipped default says `toolMode: "opencode"`
-itself. In that mode the child's environment is `toolModeEnv("opencode", …)`, so `h.childEnv()["VIBE_ENABLED_TOOLS"]`
-reads what Vibe would have received, and a case with no bridge can assert the refusal and its sentence.
-
-The hybrid's 45 s answer is `backgroundAfterMs`, so no case waits it out. A case builds one from three things: a script
-step that calls a bridged tool and gets no result (`mcpCall` blocks, as Vibe's own MCP client does), a
-`backgroundAfterMs` well under the test timeout, and a `synthetic` surface built from `MemorySynthetic`
-(`const recorder = new MemorySynthetic()`, then `synthetic: recorder.synthetic`). `recorder.calls` holds every item
-posted — its `text`, `description`, `metadata` and `resume` — so a case asserts the exact
-`<background-result kind="tool" id="NONCE-host-N" …>` envelope, and `recorder.fail` makes the host refuse one. An ask is not
-answered by the plugin in this mode: a case drives a decline with `permissionAsked` and then `permissionReplied`
+The 45 s answer is `backgroundAfterMs`, so no case waits it out. A case builds one from three things: a script step that
+calls a bridged tool and gets no result (`mcpCall` blocks, as Vibe's own MCP client does), a `backgroundAfterMs` well
+under the test timeout, and a `synthetic` surface built from `MemorySynthetic` (`const recorder = new MemorySynthetic()`,
+then `synthetic: recorder.synthetic`). `recorder.calls` holds every item posted — its `text`, `description`, `metadata`
+and `resume` — so a case asserts the exact `<background-result kind="tool" id="NONCE-host-N" …>` envelope, and
+`recorder.fail` makes the host refuse one. `toolEventWaitMs` is 0 unless a case sets it, so a step ends at its call. The
+plugin does not answer an ask: a case drives a decline with `permissionAsked` and then `permissionReplied`
 (`reply: "reject"`), followed by the `aborted` failure the host publishes. `test/host-tools.test.ts`
-(`describe("the hybrid park")`) is the working reference.
+(`describe("the hybrid park")`) is the working reference for this path.
 
 ### Temporary directories
 
@@ -160,11 +156,10 @@ node tools/acceptance/live-session.mjs \
 
 It copies the plugin into `<run-dir>/live-<timestamp>/`, isolates `HOME`, the XDG roots and the temp directory, and
 writes `transcript.jsonl`, `plugin-stderr.log`, `opencode.log` and `summary.json`. It never writes into `--plugin-root`.
-Optional flags include `--child-model`, `--work`, `--port`, `--host-tools off|auto|a,b`, `--tool-mode opencode|vibe`,
-`--permission default|allow|ask`, `--answer once|always|reject`, `--answer-delay-ms <ms>`, `--linger-ms <ms>`,
+Optional flags include `--child-model`, `--work`, `--port`, `--host-tools off|auto|a,b`, `--permission default|allow|ask`, `--answer once|always|reject`, `--answer-delay-ms <ms>`, `--linger-ms <ms>`,
 `--deadline-ms` and `--reuse-plugin <dir>`.
 
-`--tool-mode` writes the plugin option `toolMode`; left unset, the plugin's own default applies. `--permission ask` has
+`--permission ask` has
 OpenCode ask for `shell` and `edit`, and every ask a listed session publishes is recorded in `summary.json`
 (`permissions`); `--answer` replies to them in the order the rig first observes them, each after `--answer-delay-ms`,
 so a parked call's ask is answered inside its 45 s bound or past it. `--linger-ms` keeps streaming after the

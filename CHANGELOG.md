@@ -6,9 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Removed
+
+- **`toolMode: "vibe"`.** The model always works with OpenCode's tools, under OpenCode's permission rules. A
+  configuration that still says `"vibe"` loads and raises one warning. What to do:
+  - delete the `toolMode` setting from `vibe-agent.json` and from the plugin options;
+  - set up the skills and MCP servers you used in Vibe in OpenCode;
+  - check your OpenCode permission rules, which now decide every file, shell and web call;
+  - if you set `hostTools`, note that the list is the model's whole tool set, so add every tool it needs or delete it.
+
 ### Added
 
-- **The model can run several OpenCode tools at the same time (#107).** In `"opencode"` mode the plugin offers a
+- **The model can run several OpenCode tools at the same time (#107).** The plugin offers a
   `parallel` tool that takes a list of calls. OpenCode runs them together, each with its own card and permission rules,
   and the list is answered in the order given. Where the host's `shell` takes `background`, a shell command in the
   list runs in OpenCode's background: the reply comes with the first result, and each command still running reports

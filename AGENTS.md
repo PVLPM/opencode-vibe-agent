@@ -1,8 +1,8 @@
 # opencode-vibe-agent
 
 An OpenCode V2 provider plugin (`vibe-agent`) that runs Mistral's official Vibe runtime, `vibe-acp`, over ACP. Vibe
-keeps its own agent loop and `AGENTS.md` handling; in `toolMode: "vibe"` it also keeps its own tools, skills and MCP
-servers, while the default `"opencode"` mode switches those off and bridges every OpenCode tool into its loop. The
+keeps its own agent loop and `AGENTS.md` handling; the plugin switches Vibe's own tools, skills and connectors off and
+bridges every OpenCode tool into its loop. The
 plugin provides only the integration OpenCode cannot do itself: provider registration, model and reasoning-effort
 discovery, permission relay, stream conversion, the host-tool bridge, and process containment.
 
@@ -107,12 +107,11 @@ test describes, change the test in the same commit and say why in the message.
   account, plan or key is refused (§5). Everywhere else a soft failure with an explanation is the intended behaviour
   (§2.4).
 - Refusals cross the MCP boundary as `isError` results, never as JSON-RPC errors (§4.6).
-- In `"vibe"` mode no deadline in this plugin bounds a parked host-tool call: Vibe's fixed 60 s MCP bound is the only
-  clock, and abandonment fails the park closed. In `"opencode"` mode a call with no result at 45 s is answered as still
-  running in OpenCode and its real result arrives as a wake — that answer ends Vibe's turn, never the call (§4.6).
+- A bridged call with no result at 45 s is answered as still running in OpenCode and its real result arrives as a wake:
+  that answer ends Vibe's turn, never the call (§4.6).
 - The plugin never downloads anything, including Vibe itself (§3, README).
-- Nothing is presented as enforced that is not enforced. In `"vibe"` mode, operations Vibe performs without asking never
-  reach OpenCode's permission rules, and the README says so at setup (§4.3, §4.6).
+- Nothing is presented as enforced that is not enforced. A Vibe tool that something above the plugin puts back can run
+  operations that never reach OpenCode's permission rules, and the docs say so (§4.3, §4.6).
 
 ## Commits
 

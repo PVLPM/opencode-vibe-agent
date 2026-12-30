@@ -138,6 +138,9 @@ interface Ask {
   readonly options?: ReadonlyArray<{ readonly optionId: string; readonly kind?: string; readonly name?: string }>
   /** Scopes put on the grant options' `_meta.required_permissions`, as Vibe does. */
   readonly scope?: ReadonlyArray<string>
+  /** A call no update announced: the request carries its name and input itself, as a sub-agent's does. */
+  readonly tool?: string
+  readonly input?: unknown
 }
 
 /** One `tools/call` the script sends to an MCP server spawned from `mcpServers`. */
@@ -1387,7 +1390,10 @@ async function ask(permission: Ask, sessionId: string): Promise<void> {
   const meta = required.length === 0 ? undefined : { required_permissions: required }
   const params = {
     sessionId,
-    toolCall: { toolCallId: permission.id ?? "call-1" },
+    toolCall: {
+      toolCallId: permission.id ?? "call-1",
+      ...(permission.tool === undefined ? undefined : { _meta: { tool_name: permission.tool }, rawInput: permission.input }),
+    },
     options: permission.options ?? [
       { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
       {
