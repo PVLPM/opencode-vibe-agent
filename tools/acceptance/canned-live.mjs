@@ -8,6 +8,8 @@
 // answered here, because a throwaway profile has no account for ARCHITECTURE §5 to read. Sign-in, allowance, real answers and background results
 // are outside what a run shows. `parallel` has the canned model write one program that awaits three of OpenCode's
 // shell calls together; it reports whether they overlapped, which Vibe's stdio MCP client decides, and does not assert it.
+// The `parallel-*` scenarios send several commands through the plugin's `parallel` tool and report when each result
+// reached the model.
 //
 //   node tools/acceptance/canned-live.mjs --vibe-acp <vibe-acp> --opencode <opencode> \
 //     [--plugin-root <worktree>] [--only undo,parallel] [--out <dir>] [--port 4810] [--keep]
@@ -97,7 +99,7 @@ const modelServer = http.createServer((request, response) => {
       return
     }
     const body = JSON.parse(received)
-    const index = requests.push({ authorization: request.headers.authorization, body }) - 1
+    const index = requests.push({ authorization: request.headers.authorization, body, at: Date.now() }) - 1
     fs.appendFileSync(path.join(run, "model-requests.jsonl"), received + "\n")
     const asked = JSON.stringify(body.messages.at(-1))
     for (const [text, released] of held) if (asked.includes(text)) await released
@@ -346,6 +348,68 @@ function checkContext(name, latest, expected) {
 
 // ------------------------------------------------------------------ the scenarios
 
+/**
+ * One program that sends every command in one `parallel` request. Reports when the reply and each
+ * command's output reached the model, and checks that no output reached it twice.
+ */
+async function listed(a, prompt, commands) {
+  const marks = path.join(run, `${prompt}-marks.log`)
+  // Not named after the prompt: a completion names the command, and the canned model reruns a
+  // program for any user message that holds its prompt.
+  const script = path.join(run, `${commands[0][0]}-sleeper.cjs`)
+  fs.writeFileSync(
+    script,
+    `const fs = require("node:fs")
+const [name, ms] = process.argv.slice(2)
+const mark = (what) => fs.appendFileSync(${JSON.stringify(marks)}, what + " " + name + " " + Date.now() + "\\n")
+mark("start")
+setTimeout(() => { mark("end"); console.log("slept-" + name) }, Number(ms))
+`,
+  )
+  const calls = commands.map(([name, ms]) => ({ tool: "shell", input: { command: `node ${slash(script)} ${name} ${ms}` } }))
+  programs.set(prompt, `return await tools.mcp_opencode_host.parallel({ calls: ${JSON.stringify(calls)} })`)
+  const session = await create(a, prompt)
+  const asked = Date.now()
+  const earlier = requests.length
+  await turn(a, session, prompt)
+  // What Vibe told the model, as opposed to what the model itself wrote.
+  const told = (entry) =>
+    JSON.stringify(entry.body.messages.filter((message) => message.role !== "system" && message.role !== "assistant"))
+  const ours = () => requests.slice(earlier)
+  const first = (needle) => ours().find((entry) => told(entry).includes(needle))
+  // A command still running at the reply reports in a later turn of its own.
+  await until(() => commands.every(([name]) => first(`slept-${name}`)), `every result of ${prompt}`, 150_000)
+  await sleep(5_000)
+  const times = {}
+  for (const line of fs.readFileSync(marks, "utf8").trim().split("\n")) {
+    const [what, name, time] = line.split(" ")
+    ;(times[name] ??= {})[what] = Number(time)
+  }
+  const since = (time) => `${((time - asked) / 1000).toFixed(1)} s`
+  const reply = first(`[1/${commands.length}] shell:`)
+  check(`${prompt}: the list was answered`, reply !== undefined, told(requests.at(-1)))
+  const statuses = told(reply).match(/\[\d+\/\d+\] shell: [a-z ]+/g)
+  console.log(`NOTE ${prompt} reply reached the model ${since(reply.at)}: ${statuses.join(", ")}`)
+  // The longest conversation: OpenCode's title request quotes a part of it.
+  const last = ours().reduce((longest, entry) => (entry.body.messages.length > longest.body.messages.length ? entry : longest))
+  for (const [name] of commands) {
+    console.log(
+      `NOTE ${prompt} ${name}: started ${since(times[name].start)}, ended ${since(times[name].end)}, reached the model ${since(first(`slept-${name}`).at)}`,
+    )
+    const copies = told(last).split(`slept-${name}`).length - 1
+    check(`${prompt}: ${name} reached the model once`, copies === 1, `${copies} copies in ${told(last)}`)
+  }
+  const starts = fs.readFileSync(marks, "utf8").match(/^start /gm)?.length
+  check(`${prompt}: each command ran exactly once`, starts === commands.length, fs.readFileSync(marks, "utf8"))
+  // An instant command is over before the next one starts.
+  if (commands.every(([, ms]) => ms > 0)) {
+    const overlap =
+      Math.max(...Object.values(times).map((call) => call.start)) < Math.min(...Object.values(times).map((call) => call.end))
+    check(`${prompt}: the commands overlapped`, overlap, JSON.stringify(times))
+  }
+  return { statuses }
+}
+
 /** `a` and `b` are two OpenCode processes on one database and one Vibe home. */
 const SCENARIOS = {
   async undo(a) {
@@ -485,6 +549,16 @@ return results`,
     const order = calls.map(([name]) => answered.indexOf(`slept-${name}`))
     check("Vibe got each call's own result, in the program's order", order[0] >= 0 && order[0] < order[1] && order[1] < order[2], answered)
     check("OpenCode shows the turn ending with the model's reply", /canned-reply-\d+/.test(shown), shown)
+  },
+  async "parallel-tool"(a) {
+    await listed(a, "Q-1", [["delta", 20_000], ["echo", 20_000]])
+  },
+  async "parallel-staggered"(a) {
+    await listed(a, "Q-2", [["ten", 10_000], ["twentyfive", 25_000], ["forty", 40_000]])
+  },
+  async "parallel-instant"(a) {
+    const { statuses } = await listed(a, "Q-3", [["one", 0], ["two", 0], ["three", 0]])
+    check("one reply with all three instant results", statuses.filter((row) => row.endsWith("completed")).length === 3, statuses)
   },
   async "two-compact"(a, b) {
     const session = await create(a, "two-compact")
