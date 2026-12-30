@@ -26,7 +26,7 @@ import type {
   LanguageModelV3ToolResultOutput,
 } from "@ai-sdk/provider"
 
-import { Effect } from "effect"
+import { Effect, Option, Schema } from "effect"
 
 import {
   AGENT_HEADER,
@@ -5340,10 +5340,9 @@ describe("the hybrid park", () => {
       h.open("end")
       await closed(turn1)
       await h.settle({ prompt: boundary(commands.map((command) => id[command]!)) })
-      const rows = [...storage.values.values()].flatMap((value) =>
-        typeof value === "object" && value !== null && "heard" in value && Array.isArray(value.heard) ? [value.heard] : [],
-      )
-      expect(rows.map((heard) => heard.length)).toEqual([256])
+      const row = Schema.decodeUnknownOption(Schema.Struct({ heard: Schema.Array(Schema.String) }))
+      const rows = [...storage.values.values()].flatMap((value) => Option.toArray(row(value)))
+      expect(rows.map((stored) => stored.heard.length)).toEqual([256])
     } finally {
       await h.dispose()
     }
