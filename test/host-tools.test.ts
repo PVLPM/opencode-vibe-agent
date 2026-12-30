@@ -1986,7 +1986,8 @@ describe("the opencode tool mode", () => {
         "`model` exactly as written (`provider/model` or `provider/model#variant`) and call at once; leave `model` " +
         'out when the user names none. A wrong id fails with `Model "<provider>/<id>" is not available.` and starts ' +
         "nothing; only then run `await tools.opencode.models({ provider, query })` inside " +
-        "`tools.mcp_opencode_host.execute(...)` from `run_typescript`. `agent` takes a subagent, such as OpenCode's built-in " +
+        "`tools.mcp_opencode_host.execute(...)` from `run_typescript`; if that says `Unknown tool`, the user's permissions " +
+        "hide it, so ask the user for the exact id. `agent` takes a subagent, such as OpenCode's built-in " +
         `\`general\` or \`explore\`; a primary agent fails. ${tool("subagent").description!}`,
     )
   })

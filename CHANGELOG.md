@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **The model now knows what to do when OpenCode's model lookup is hidden (#109).** A permission rule that denies
+  `opencode_models` makes OpenCode answer `Unknown tool`. The `subagent` instructions now say so and tell the model to ask
+  you for the exact model ID.
+
+### Changed
+
+- `docs/TROUBLESHOOTING.md` explains that error, and why a subagent can have more or fewer tools than you expect (#108).
+
 ## [0.5.5] — 2026-12-28
 
 ### Fixed
