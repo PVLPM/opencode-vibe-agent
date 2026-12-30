@@ -21,7 +21,7 @@ import type { ChildProcess } from "node:child_process"
 import type { CreateElicitationRequest, CreateElicitationResponse } from "@agentclientprotocol/sdk"
 import { client as acpClient, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk"
 import { CLIENT_INFO } from "../config.ts"
-import { Tail, sanitize } from "../redact.ts"
+import { Tail, sanitize, sanitizePreservingPaths } from "../redact.ts"
 import { spawn, stop, type SpawnSeam, type Teardown } from "../runtime/process.ts"
 import type { McpServerEntry } from "./bridge.ts"
 import { sleep } from "./forms.ts"
@@ -749,8 +749,7 @@ export function levelId(options: ReadonlyArray<ConfigOption>): string {
 
 /**
  * Vibe's raw RPC error message, kept beside the translated Error so `loadFailure` can
- * classify the rejection before sanitising and truncation and the discovery boundary can
- * re-read it with the Windows-path-preserving rule (§3.1). Never logged or shown.
+ * classify the rejection before sanitising and truncation (§3.1). Never logged or shown.
  */
 const RAW_MESSAGES = new WeakMap<Error, string>()
 
@@ -767,7 +766,7 @@ export function rawFailureMessage(error: unknown): string | undefined {
 function translate(method: string, error: unknown, stderr = ""): Error {
   const value = error as { code?: number; message?: string; data?: unknown }
   const raw = typeof value?.message === "string" ? value.message : typeof error === "string" ? error : undefined
-  const text = sanitize(value?.message ?? error, 600)
+  const text = sanitizePreservingPaths(value?.message ?? error, 600)
   // The child's stderr is a log tail and takes no part: a sign-in word in it says nothing
   // about why this request failed.
   if (value?.code === UNAUTHENTICATED || /missing api key|not signed in|unauthorized|credential/i.test(text)) {
@@ -775,15 +774,11 @@ function translate(method: string, error: unknown, stderr = ""): Error {
       `Mistral Vibe is not signed in (${text}). Run the official setup once, then retry: ` +
         "`vibe --setup` (or `vibe` and /login). This provider never reads or copies credentials.",
     )
-    const refused = value?.code === undefined ? refusal : Object.assign(refusal, { code: value.code })
-    // The discovery boundary re-reads the raw diagnostic so a refused discovery keeps an
-    // actionable Windows path that the strict Error message redacts and truncates.
-    if (raw !== undefined) RAW_MESSAGES.set(refused, raw)
-    return refused
+    return value?.code === undefined ? refusal : Object.assign(refusal, { code: value.code })
   }
   const suffix = text.length === 0 ? "" : `: ${text}`
   const detail = stderr.length === 0 ? "" : ` [stderr: ${stderr}]`
-  const wrapped = new Error(sanitize(`vibe-acp ${method} failed${suffix}${detail}`, 1_200))
+  const wrapped = new Error(sanitizePreservingPaths(`vibe-acp ${method} failed${suffix}${detail}`, 1_200))
   // The code is what `PRE_ADMISSION` and `refusedBeforeAdmission` read to decide whether a
   // turn ran. `error.data` is read by nothing, and the ACP SDK notes it can carry MCP
   // environment and header values, so it is never copied into an Error the host keeps.

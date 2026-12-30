@@ -60,21 +60,46 @@ describe("sanitize", () => {
   })
 
   test("URL userinfo passwords are redacted", () => {
-    expect(sanitize("https://user:SuperSecretPassw0rd@host/x")).toBe("https://user:[redacted]@host/x")
+    expect(sanitize("https://user:SuperSecretPassw0rd@host/x")).toBe("https://[redacted]@host/x")
   })
 
   test("an empty URL user still redacts its password", () => {
-    expect(sanitize("https://:hunter2@host/x")).toBe("https://:[redacted]@host/x")
+    expect(sanitize("https://:hunter2@host/x")).toBe("https://[redacted]@host/x")
   })
 
   test("a URL password containing @ is redacted through the last @ before the authority ends", () => {
-    expect(sanitize("https://user:p@ssw0rd@host/x")).toBe("https://user:[redacted]@host/x")
-    expect(sanitize("https://user:p@ssw0rd@host?next=a@b")).toBe("https://user:[redacted]@host?next=a@b")
+    expect(sanitize("https://user:p@ssw0rd@host/x")).toBe("https://[redacted]@host/x")
+    expect(sanitize("https://user:p@ssw0rd@host?next=a@b")).toBe("https://[redacted]@host?next=a@b")
   })
 
-  test("URL userinfo without a password is left alone", () => {
-    expect(sanitize("https://user@host/x")).toBe("https://user@host/x")
-    expect(sanitize("mailto:user@host")).toBe("mailto:user@host")
+  test.each([
+    ["https://sekrit@host/x", "https://[redacted]@host/x"],
+    ["https://sekrit:x-oauth-basic@host/x", "https://[redacted]@host/x"],
+    ["https://user:pa/ss@host/x", "https://[redacted]@host/x"],
+    ["https://user:pa?s#s@host/x", "https://[redacted]@host/x"],
+    ['{"url":"https://user:pw@host"}', '{"url":"https://[redacted]@host"}'],
+  ])("anything before the host of a URL is redacted: %s", (input, expected) => {
+    expect(sanitize(input)).toBe(expected)
+  })
+
+  test.each([
+    "mailto:user@host",
+    "http://localhost:4873/@scope/pkg",
+    "http://host:8080?mail=a@b.c",
+    "https://host/x?mail=a@b.c",
+    "https://host?mail=a@b.c",
+    "http://[::1]:8080/x@y",
+    '{"url":"https://host","mail":"a@b.c"}',
+  ])("an @ that is not a URL login is left alone: %s", (input) => {
+    expect(sanitize(input)).toBe(input)
+  })
+
+  test("a long text without spaces is redacted in linear time", () => {
+    for (const unit of ["a.", "a@", "a://a:", "a://a:b@"]) {
+      const started = performance.now()
+      sanitize(unit.repeat(50_000))
+      expect(performance.now() - started).toBeLessThan(1_500)
+    }
   })
 
   test("control sequences are stripped", () => {
@@ -104,6 +129,13 @@ describe("sanitizePreservingPaths", () => {
     expect(cleaned).toContain("token [redacted]")
   })
 
+  test("a bare key used as a name inside a path is redacted", () => {
+    const key = "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z"
+    expect(sanitizePreservingPaths(`denied C:\\cfg\\${key}\\a/${key}.txt`)).toBe(
+      "denied C:\\cfg\\[redacted]\\a/[redacted].txt",
+    )
+  })
+
   test("keeps a Windows path only up to whitespace and redacts a token after it", () => {
     const token = `blob-${"a".repeat(40)}`
     const cleaned = sanitizePreservingPaths(`denied C:\\Users\\name with space\\${token}`)
@@ -117,7 +149,7 @@ describe("sanitizePreservingPaths", () => {
     expect(api).toContain("api_key=[redacted]")
     expect(api).not.toContain("sk-abc123def456")
     const userinfo = sanitizePreservingPaths("connect https://user:SuperSecretPassw0rd@host/x failed")
-    expect(userinfo).toBe("connect https://user:[redacted]@host/x failed")
+    expect(userinfo).toBe("connect https://[redacted]@host/x failed")
   })
 
   test.each([
@@ -143,15 +175,15 @@ describe("sanitizePreservingPaths", () => {
 
   test("URL credentials in a scheme abutting a preserved drive path are redacted", () => {
     expect(sanitizePreservingPaths("see C:\\log\\https://user:pass@host end")).toBe(
-      "see C:\\log\\https://user:[redacted]@host end",
+      "see C:\\log\\https://[redacted]@host end",
     )
   })
 
   test("empty-user and multi-@ URL userinfo are redacted before a drive path is masked", () => {
     expect(sanitizePreservingPaths("see C:\\log\\https://:hunter2@host end")).toBe(
-      "see C:\\log\\https://:[redacted]@host end",
+      "see C:\\log\\https://[redacted]@host end",
     )
-    expect(sanitizePreservingPaths("https://user:p@ssw0rd@host/x")).toBe("https://user:[redacted]@host/x")
+    expect(sanitizePreservingPaths("https://user:p@ssw0rd@host/x")).toBe("https://[redacted]@host/x")
   })
 
   test("credentials attached to a preserved path are still redacted", () => {

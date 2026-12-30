@@ -48,12 +48,15 @@ export const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g
  */
 const PATH_CANDIDATE = /(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s"'<>|,;:?*=]+/g
 /**
- * A password embedded in a URL authority (`scheme://user:password@host`) is a credential.
- * The user part may be empty and the password may contain `@`; the final `@` is anchored
- * to the last one before the authority ends at `/`, `?`, `#`, whitespace or end of input.
+ * What precedes the host in a URL (`scheme://user:password@host`, `scheme://secret@host`) is
+ * redacted whole, because a key can stand in either place. A password may hold `@`, so the
+ * last one before the host ends counts, and it may hold `/`, so digits and a slash after the
+ * colon are read as a port instead. The lengths are bounded to keep a long text linear.
  */
 const URL_USERINFO =
-  /(\b[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s:@]*:)([^/\s]+?)(?=@[^/\s?#@]*(?:[/?#]|\s|$))/gi
+  /(\b[A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/)(?:[^/\s:@"<>[]{0,1024}:(?!\d{1,5}(?:[/?#\s"]|$))[^\s"<>]{1,1024}?|[^/\s?#"<>]{1,1024}?)(?=@[^/\s?#@]*(?:[/?#]|\s|$))/g
+/** Inside a preserved path, a run without a separator is still the shape of a key. */
+const BARE_KEY = /[A-Za-z0-9]{32,}/g
 
 /**
  * Caps and redacts `value`. A limit of zero or less means "the default": an
@@ -73,11 +76,11 @@ export function sanitize(value: unknown, limit = DEFAULT_LIMIT): string {
 }
 
 /**
- * Caps and redacts `value` like `sanitize`, but keeps Windows drive-path spans verbatim so
+ * Caps and redacts `value` like `sanitize`, but keeps Windows drive-path spans readable so
  * a denied file path (for example a long token-shaped Vibe temp blob name) remains
  * actionable in the notice. URL and named-credential rules run before path masking so a
- * path cannot hide a credential; the opaque-token rule runs after masking so a token-shaped
- * file name inside a preserved path stays readable.
+ * path cannot hide a credential; the opaque-token rule runs after masking, and a path keeps
+ * only names with a separator in them (`blob-<hex>-<hex>`), never a bare key.
  */
 export function sanitizePreservingPaths(value: unknown, limit = DEFAULT_LIMIT): string {
   const size = limit > 0 ? limit : DEFAULT_LIMIT
@@ -89,7 +92,7 @@ export function sanitizePreservingPaths(value: unknown, limit = DEFAULT_LIMIT): 
     .replace(KEYED, "[redacted]")
     .replace(PATH_CANDIDATE, (match) => {
       const index = paths.length
-      paths.push(match)
+      paths.push(match.replace(BARE_KEY, "[redacted]"))
       return `\u0000PATH${index}\u0000`
     })
   const cleaned = masked

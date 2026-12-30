@@ -59,7 +59,6 @@ import {
   type SyntheticMessage,
 } from "./acp/sessions.ts"
 import type { BridgeOptions } from "./acp/bridge.ts"
-import { rawFailureMessage } from "./acp/client.ts"
 import { compactSummary } from "./acp/compaction.ts"
 import type { RequestContent } from "./model/prompt.ts"
 import { formSource } from "./acp/forms.ts"
@@ -908,13 +907,7 @@ export function discoveryInput(input: {
  */
 export function discoveryFailureLine(error: unknown, stopped: boolean): string | undefined {
   if (stopped) return undefined
-  const rawDiagnostic = rawFailureMessage(error)
-  const reason =
-    rawDiagnostic !== undefined && rawDiagnostic.trim().length > 0
-      ? rawDiagnostic
-      : error instanceof Error
-        ? error.message
-        : String(error)
+  const reason = error instanceof Error ? error.message : String(error)
   const cause = (error as { cause?: { message?: string } }).cause?.message
   return `${FAILED}${sanitizePreservingPaths(cause ? `${reason} <- ${cause}` : reason)}`
 }

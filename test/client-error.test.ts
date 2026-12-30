@@ -8,7 +8,6 @@
 // should not be copied into an Error the host keeps.
 
 import { describe, expect, test } from "bun:test"
-import { rawFailureMessage } from "../src/acp/client.ts"
 import { harness, userPrompt } from "./lib/harness.ts"
 
 describe("an error a child raised", () => {
@@ -52,38 +51,12 @@ describe("an error a child raised", () => {
       const result = await h.settle({ prompt: userPrompt("go") })
       const message = String((result.error as Error).message)
       expect(message).toContain("api_key=[redacted]")
-      expect(message).toContain("https://user:[redacted]@host/x")
+      expect(message).toContain("https://[redacted]@host/x")
       expect(message).toContain("x [redacted] y")
       expect(message).not.toContain("sk-abc123def456")
       expect(message).not.toContain("SuperSecretPassw0rd")
       expect(message).not.toContain(bare)
-      // translate() uses the strict sanitize boundary; only the discovery notice
-      // re-reads the raw diagnostic through the narrowed Windows-path rule.
-      expect(message).not.toContain("blob-7e11bbf5825c117f-4e43075fc79576dc")
-    } finally {
-      await h.dispose()
-    }
-  }, 30_000)
-
-  test.each([
-    {
-      label: "a wrapped failure",
-      prompt: "upstream failed https://user:SuperSecretPassw0rd@host/x",
-      code: -32603,
-      refusal: false,
-    },
-    {
-      label: "a sign-in refusal",
-      prompt: "Sign in to Mistral to continue. https://user:SuperSecretPassw0rd@host/x",
-      code: -32000,
-      refusal: true,
-    },
-  ])("rawFailureMessage keeps the raw diagnostic behind $label", async ({ prompt, code, refusal }) => {
-    const h = harness({ turns: [[{ failPrompt: prompt, failCode: code }]] })
-    try {
-      const result = await h.settle({ prompt: userPrompt("go") })
-      expect(String((result.error as Error).message).includes("Mistral Vibe is not signed in")).toBe(refusal)
-      expect(rawFailureMessage(result.error)).toBe(prompt)
+      expect(message).toContain(blob)
     } finally {
       await h.dispose()
     }
