@@ -35,6 +35,8 @@ All notable changes to this project are documented here. The format follows
   checkpoint, which a continuing Vibe session was not sent, so it could forget a command or start it again.
 - **A background result folded into a compaction is now recorded as delivered.** Its notification stayed pending, and
   after a plugin reload the session's idle process was never ended.
+- **OpenCode 2.7.0 no longer tells the model that its response "had no visible output" after background work.** The
+  plugin ended some steps empty, and the model took OpenCode's reminder for a complaint and could run everything again.
 - **A message sent while a slow tool is running is answered.** A steer or a background result that arrived with one
   call's result could be sent to Vibe after that stream had closed, when a later call ran past 45 s: the answer was
   lost. It now goes with the request that carries the slow call's result.

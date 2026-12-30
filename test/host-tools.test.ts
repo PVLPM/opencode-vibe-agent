@@ -4848,6 +4848,11 @@ describe("a slow bridged call", () => {
     }
   })
 
+  /** What Vibe is told when a command it was told to wait for has started. */
+  const nowRunning = (shellID: string): string =>
+    `Update: \`shell\` has started and now runs in the background (shell ${shellID}). This is not its result. Its result ` +
+    `arrives later as a message with id="${shellID}".`
+
   test("a move after the plugin's own answer is not delivered as the result", async () => {
     const { h, synthetic, toolCallId } = await single({ command: "a" }, { bound: 300 })
     try {
@@ -4860,7 +4865,7 @@ describe("a slow bridged call", () => {
       started(h, toolCallId, "sh_1")
       completed(h, "sh_1", "slept")
       expect(h.entries("mcp-result")).toHaveLength(1)
-      expect(synthetic.calls).toEqual([])
+      expect(synthetic.calls.map((call) => call.text)).toEqual([nowRunning("sh_1")])
     } finally {
       await h.dispose()
     }
@@ -5225,7 +5230,7 @@ describe("a slow bridged call", () => {
     }
   })
 
-  test("a command awaiting approval is listed as waiting, and only its real result reaches Vibe", async () => {
+  test("a command awaiting approval is listed as waiting, and Vibe is told when it starts", async () => {
     const { h, synthetic, id } = await shells({ grace: 50 }, sh("A"), sh("B"))
     try {
       await h.sessions.permissionAsked({ sessionID: SESSION, requestID: "per_B", toolCallId: id.B! })
@@ -5239,9 +5244,12 @@ describe("a slow bridged call", () => {
       )
       h.sessions.permissionReplied({ sessionID: SESSION, requestID: "per_B", reply: "once" })
       started(h, id.B!, "sh_B")
+      // Posted before the step can end, so the request that follows has something for Vibe: an
+      // empty step there makes OpenCode 2.7.0 prompt the model again.
+      expect(synthetic.calls.map((call) => call.text)).toEqual([nowRunning("sh_B")])
       completed(h, "sh_B", "out-B")
       expect(pending(h, "sh_B")).toEqual(["msg_sh_B"])
-      expect(synthetic.calls).toEqual([])
+      expect(synthetic.calls).toHaveLength(1)
       expect(h.entries("mcp-result")).toHaveLength(1)
     } finally {
       await h.dispose()

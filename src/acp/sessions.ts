@@ -6242,9 +6242,19 @@ export class Sessions {
   /** The command of a call is now OpenCode's background job: only its completion is its result. */
   private detached(park: Park, shellID: string): void {
     park.asking = false
-    // The list was answered without it, so OpenCode's own message will report it.
+    // Vibe was answered without it, so OpenCode's own message will report the result. The start is
+    // news to Vibe, and it keeps the step that follows from being an empty one (§4.6).
     if (park.state !== "injected") {
       this.conclude(park)
+      const text =
+        `Update: \`${park.tool}\` has started and now runs in the background (shell ${shellID}). This is not its result. ` +
+        `Its result arrives later as a message with id="${shellID}".`
+      void this.publish(park, {
+        text,
+        description: `${park.tool} started`,
+        metadata: { source: "vibe-agent", callID: park.toolCallId, state: "running" },
+        resume: true,
+      })
       this.maybeClose(park.sessionID)
       return
     }
