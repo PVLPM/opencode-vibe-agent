@@ -314,9 +314,9 @@ describe("what outranks what", () => {
   })
 
   const REMOVED =
-    'vibe-agent: toolMode "vibe" was removed in 0.6.0. Vibe now runs with OpenCode\'s tools, and OpenCode\'s permission ' +
-    "rules apply to them. Vibe's own skills and MCP servers are not used: set up the ones you need in OpenCode. " +
-    'You can delete the "toolMode" setting.'
+    'vibe-agent: toolMode "vibe" was removed in 0.6.0. Vibe now runs with OpenCode\'s tools. Limits set in Vibe\'s own ' +
+    "config no longer apply, so check your OpenCode permission rules. Vibe's own skills and MCP servers are not used: " +
+    'set up the ones you need in OpenCode. You can delete the "toolMode" setting.'
 
   test.each([
     ["the file", '{ "toolMode": "vibe" }', {}],

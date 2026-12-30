@@ -62,7 +62,11 @@ async function main() {
 }
 ```
 
-A subagent reports only after its background commands end. Stop the ones nobody needs before your last message.
+Stop the commands nobody needs before your last message.
+
+A subagent with background commands reports:
+- OpenCode 2.6.0 or later: once, after the commands end.
+- Older OpenCode: an early report first, then the real one later. Wait for the real one.
 
 ## Stop a background command
 
