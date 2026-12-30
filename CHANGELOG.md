@@ -45,7 +45,8 @@ All notable changes to this project are documented here. The format follows
   publishes it.
 - **The text the model reads is shorter and written for small models.** The session's opening note, the `parallel` and
   `subagent` descriptions, the bundled skill and the plugin's replies give one instruction per line or sentence, with
-  programs that run as written. The skill adds when to use `persistent: true`.
+  programs that run as written. The skill adds how to stop a background command (OpenCode 2.7.0) and when to use
+  `persistent: true`.
 - **`parallel` accepts a tool name written with its `mcp_opencode_host.` prefix.** An entry with arguments beside
   `input` is now refused instead of running without them.
 - **Built and tested against the OpenCode 2.7.0 packages.** OpenCode 2.4.2 is still the oldest supported version.

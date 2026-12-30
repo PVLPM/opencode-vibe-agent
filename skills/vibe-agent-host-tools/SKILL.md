@@ -62,6 +62,26 @@ async function main() {
 
 A subagent reports only after its background commands end. Stop the ones nobody needs before your last message.
 
+## Stop a background command
+
+Do this when the user asks. It needs OpenCode 2.7.0 or later. List the running commands:
+
+```ts
+async function main() {
+  return await tools.mcp_opencode_host.execute({ code: "return await (await fetch('opencode:///api/experimental/job?kind=shell&status=running&sessionID=' + sessionID)).json()" })
+}
+```
+
+Then cancel one. Put its `id` in place of `JOB_ID`:
+
+```ts
+async function main() {
+  return await tools.mcp_opencode_host.execute({ code: "return (await fetch('opencode:///api/experimental/job/JOB_ID/cancel', { method: 'POST' })).status" })
+}
+```
+
+`204` means it was cancelled. If the call is refused, tell the user that their permissions do not allow it.
+
 ## Delegate with `subagent`
 
 ```ts

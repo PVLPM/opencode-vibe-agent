@@ -95,7 +95,7 @@ describe("the programs the model is shown", () => {
   test.each([
     ["the opening note", () => bridgeNote(FULL, "vibe-agent-host-tools"), 2],
     ["the `subagent` description", () => subagentSteer(true), 1],
-    ["SKILL.md", skill, 6],
+    ["SKILL.md", skill, 8],
   ] as const)("every program of %s runs and fits the advertised schemas", async (_, text, count) => {
     const programs = fences(text())
     expect(programs).toHaveLength(count)
