@@ -2189,8 +2189,8 @@ export class Sessions {
     if (this.bridge === undefined) return VIBE_IDENTITY
     // Sorted, so a host that reorders the tools it offers renders the same note, and the
     // block that note belongs to is not read as changed (§3.2).
-    const names = this.advertised(sessionID).map((tool) => tool.name).sort()
-    return `${VIBE_IDENTITY}\n${bridgeNote(this.mode, names, this.skill)}`
+    const tools = [...this.advertised(sessionID)].sort((a, b) => (a.name < b.name ? -1 : 1))
+    return `${VIBE_IDENTITY}\n${bridgeNote(this.mode, tools, this.skill)}`
   }
 
   /**

@@ -2072,6 +2072,31 @@ ${SYSTEM}`)])
     await h.dispose()
   })
 
+  /** `execute`'s sentence on HTTP in OpenCode 2.7.0, which has no `webfetch` tool, and under a `webfetch` deny. */
+  const FETCHES = "Use `fetch` for HTTP requests. Imports, direct filesystem access, and timers aren't available."
+  const FETCH_DENIED = "HTTP `fetch` is denied by permission policy. Imports and timers aren't available."
+  const FETCH_LINE =
+    " No bridged tool replaces `web_fetch`: to read a URL, await " +
+    "`tools.mcp_opencode_host.execute({ code: \"return await (await fetch('<url>')).text()\" })` in `run_typescript`."
+
+  test.each([
+    ["a host without `webfetch` whose `execute` fetches", ["execute"], FETCHES, FETCH_LINE],
+    ["a host whose rules deny it", ["execute"], FETCH_DENIED, ""],
+    ["a host that still has `webfetch`", ["execute", "webfetch"], FETCHES, ""],
+  ])("the seed's note says how to read a URL only where that is `execute`: %s", async (_what, names, description, line) => {
+    const h = harness({ turns: [[{ text: "a" }]] }, { hostTools: [], toolMode: "opencode" })
+    await h.ready()
+    await h.drive({
+      prompt: systemPrompt(SYSTEM, "hello"),
+      tools: names.map((name) => (name === "execute" ? { ...tool(name), description } : tool(name))),
+    })
+    const bridged = names.includes("webfetch")
+      ? "`tools.mcp_opencode_host.execute`, `tools.mcp_opencode_host.webfetch` for `web_fetch`"
+      : "`tools.mcp_opencode_host.execute`"
+    expect(h.prompts()).toEqual([seed(`${IDENTITY}\n${NOTE(bridged, line, GENERIC)}\n${SYSTEM}`)])
+    await h.dispose()
+  })
+
   /**
    * OpenCode v2.5.1's skills block, exactly as `packages/core/src/skill/instructions.ts`
    * renders it: its sentences, then `<available_skills>` and its entries. The fixture pins the
