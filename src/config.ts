@@ -162,7 +162,8 @@ export const STORAGE_SESSION = "session/"
 
 /**
  * The Vibe tools the model can still call: its own discovery and programmatic
- * routes, which have no OpenCode equivalent, so denying them would guard nothing
+ * routes and its two pauses, which have no OpenCode equivalent and touch no file,
+ * command or network, so denying them would guard nothing
  * (ARCHITECTURE §4.6). A bridged tool is reached from inside a `run_typescript` program, by its
  * `mcp_opencode_host.<tool>` name on `tools`, and never as a top-level call, which Vibe refuses
  * (mistral-vibe#2037). ACP announces the nested call under the inner tool's name alone, so on
@@ -170,10 +171,15 @@ export const STORAGE_SESSION = "session/"
  *
  * The names are the exact `_meta.tool_name` values of a `tool_call`, a denial or a success alike,
  * so anything else under that key is a tool this plugin switched off. `self.sleep` and `self.wait`
- * are absent on purpose: they only exist inside a `run_typescript` program, and Vibe never
- * announces one as a call of its own.
+ * are the whole of Vibe 3.2.9's `self` group (`mistralai_vibe_local_harness/protocol.py`);
+ * it announces one a program calls, so they are listed by name.
  */
-export const OPENCODE_META_TOOLS: ReadonlySet<string> = new Set(["search_tool_functions", "run_typescript"])
+export const OPENCODE_META_TOOLS: ReadonlySet<string> = new Set([
+  "search_tool_functions",
+  "run_typescript",
+  "self.sleep",
+  "self.wait",
+])
 
 /**
  * The name of the private stdio MCP server that exposes the allowlisted host

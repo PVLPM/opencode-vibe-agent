@@ -956,7 +956,8 @@ last update:
 
 A native call can run only when something above the environment allows it, such as an agent profile or an organisation's
 configuration. `search_tool_functions` and `run_typescript` are exempt (`OPENCODE_META_TOOLS`), because bridged tools
-are called through them.
+are called through them. So are `self.sleep` and `self.wait`, Vibe's only two `self` tools: each only pauses, and Vibe
+announces one a program calls as a call of its own.
 
 ### 4.7 User questions (elicitation)
 

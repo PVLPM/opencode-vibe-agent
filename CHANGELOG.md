@@ -37,6 +37,8 @@ All notable changes to this project are documented here. The format follows
 - **A tool result is no longer lost when Vibe gives up on the call (#107).** A call that waited behind another could
   pass Vibe's 60 s limit: the turn stopped, and the command's result never reached the model. The
   turn now goes on and the result arrives as a new message.
+- **A turn no longer fails when the model pauses.** Vibe announces `self.sleep` and `self.wait` as calls of its own,
+  and the plugin ended the turn as if a switched-off tool had run.
 - **On OpenCode 2.7.0 the model knows how to read a web page again.** That release replaced the `webfetch` tool with
   `fetch` inside `execute`, and Vibe's own `web_fetch` is off. The session's opening note now gives
   the call, unless your rules deny `webfetch`.

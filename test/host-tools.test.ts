@@ -2239,7 +2239,7 @@ describe("a native Vibe call in the opencode tool mode", () => {
     await h.dispose()
   })
 
-  test.each(["search_tool_functions", "run_typescript"])("the meta tool %s is untouched", async (tool) => {
+  test.each(["search_tool_functions", "run_typescript", "self.sleep", "self.wait"])("the meta tool %s is untouched", async (tool) => {
     const h = harness(
       {
         turns: [
