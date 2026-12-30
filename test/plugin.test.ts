@@ -631,6 +631,37 @@ describe("a failed discovery reports itself", () => {
     // that names no reason is as invisible as no line at all.
     expect(discoveryFailureLog(new Error(message), false)).toBe("discovery.failed no reason reported")
   })
+
+  test("path preservation keeps a denied Windows path but redacts URL credentials and slash tokens", () => {
+    const bare = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH"
+    const blob = "C:\\Users\\dagobert-ai\\.vibe\\logs\\session\\plugins\\tmp\\blob-7e11bbf5825c117f-4e43075fc79576dc"
+    const line = discoveryFailureLog(
+      new Error(
+        `denied ${blob}; upstream https://api.mistral.ai/v1/models?api_key=sk-abc123def456 ` +
+          `https://user:SuperSecretPassw0rd@host/x x /${bare} y`,
+      ),
+      false,
+    )
+    expect(line).toContain(blob)
+    expect(line).toContain("api_key=[redacted]")
+    expect(line).toContain("https://user:[redacted]@host/x")
+    expect(line).toContain("x [redacted] y")
+    expect(line).not.toContain("sk-abc123def456")
+    expect(line).not.toContain("SuperSecretPassw0rd")
+    expect(line).not.toContain(bare)
+  })
+
+  test("the discovery line re-reads the raw child diagnostic kept beside a wrapped error", async () => {
+    const blob = "C:\\Users\\dagobert-ai\\.vibe\\logs\\session\\plugins\\tmp\\blob-7e11bbf5825c117f-4e43075fc79576dc"
+    const h = harness({ turns: [[{ failPrompt: `denied ${blob}`, failCode: -32603 }]] })
+    try {
+      const result = await h.settle({ prompt: userPrompt("go") })
+      const line = discoveryFailureLine(result.error, false)
+      expect(line).toContain(blob)
+    } finally {
+      await h.dispose()
+    }
+  }, 30_000)
 })
 
 describe("a refresh reports what it published", () => {

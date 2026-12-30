@@ -763,7 +763,8 @@ export function levelId(options: ReadonlyArray<ConfigOption>): string {
 
 /**
  * Vibe's raw RPC error message, kept beside the translated Error so `loadFailure` can
- * classify the rejection before sanitising and truncation (§3.1). Never logged or shown.
+ * classify the rejection before sanitising and truncation and the discovery boundary can
+ * re-read it with the Windows-path-preserving rule (§3.1). Never logged or shown.
  */
 const RAW_MESSAGES = new WeakMap<Error, string>()
 
@@ -788,7 +789,11 @@ function translate(method: string, error: unknown, stderr = ""): Error {
       `Mistral Vibe is not signed in (${text}). Run the official setup once, then retry: ` +
         "`vibe --setup` (or `vibe` and /login). This provider never reads or copies credentials.",
     )
-    return value?.code === undefined ? refusal : Object.assign(refusal, { code: value.code })
+    const refused = value?.code === undefined ? refusal : Object.assign(refusal, { code: value.code })
+    // The discovery boundary re-reads the raw diagnostic so a refused discovery keeps an
+    // actionable Windows path that the strict Error message redacts and truncates.
+    if (raw !== undefined) RAW_MESSAGES.set(refused, raw)
+    return refused
   }
   const suffix = text.length === 0 ? "" : `: ${text}`
   const detail = stderr.length === 0 ? "" : ` [stderr: ${stderr}]`

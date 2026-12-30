@@ -7,6 +7,14 @@
 
 const DEFAULT_LIMIT = 2_000
 
+function textOf(value: unknown): string {
+  try {
+    return typeof value === "string" ? value : value instanceof Error ? value.message : String(value)
+  } catch {
+    return "unprintable value"
+  }
+}
+
 /** Long opaque tokens are the shape of a key; short words are not. */
 const TOKEN = /[A-Za-z0-9_\-+/=]{32,}/g
 /**
@@ -30,25 +38,64 @@ const KEYED = /\b(?:sk|pk|api[_-]?key)[-_][A-Za-z0-9_-]{8,}/gi
 export const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g
 
 /**
+ * A Windows drive path that a diagnostic must keep verbatim even when a file name inside
+ * it looks like an opaque token. Only drive-letter paths are preserved; POSIX paths stay
+ * under the ordinary credential/token rules. A candidate starts at a drive letter not
+ * preceded by an alphanumeric or underscore and runs until whitespace or one of the
+ * characters `"'<>|,;:?*=`. URL and named-credential
+ * redaction run before the candidate is masked, so whatever a candidate absorbs has already
+ * been checked by those rules; only the opaque-token rule runs after masking.
+ */
+const PATH_CANDIDATE = /(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s"'<>|,;:?*=]+/g
+/**
+ * A password embedded in a URL authority (`scheme://user:password@host`) is a credential.
+ * The user part may be empty and the password may contain `@`; the final `@` is anchored
+ * to the last one before the authority ends at `/`, `?`, `#`, whitespace or end of input.
+ */
+const URL_USERINFO =
+  /(\b[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s:@]*:)([^/\s]+?)(?=@[^/\s?#@]*(?:[/?#]|\s|$))/gi
+
+/**
  * Caps and redacts `value`. A limit of zero or less means "the default": an
  * unbounded message is not an option at this boundary.
  */
 export function sanitize(value: unknown, limit = DEFAULT_LIMIT): string {
   const size = limit > 0 ? limit : DEFAULT_LIMIT
-  let text: string
-  try {
-    text = typeof value === "string" ? value : value instanceof Error ? value.message : String(value)
-  } catch {
-    text = "unprintable value"
-  }
-  text = text
+  const text = textOf(value)
     .replace(CONTROL, "")
+    .replace(URL_USERINFO, "$1[redacted]")
     .replace(BEARER, "$1$2[redacted]")
     // After the named rule, so a name beside the value keeps its own rendering, and before
     // the length rule, which then only sees what this one did not already take.
     .replace(KEYED, "[redacted]")
     .replace(TOKEN, "[redacted]")
   return text.length > size ? `${text.slice(0, size)}…` : text
+}
+
+/**
+ * Caps and redacts `value` like `sanitize`, but keeps Windows drive-path spans verbatim so
+ * a denied file path (for example a long token-shaped Vibe temp blob name) remains
+ * actionable in the notice. URL and named-credential rules run before path masking so a
+ * path cannot hide a credential; the opaque-token rule runs after masking so a token-shaped
+ * file name inside a preserved path stays readable.
+ */
+export function sanitizePreservingPaths(value: unknown, limit = DEFAULT_LIMIT): string {
+  const size = limit > 0 ? limit : DEFAULT_LIMIT
+  const paths: string[] = []
+  const masked = textOf(value)
+    .replace(CONTROL, "")
+    .replace(URL_USERINFO, "$1[redacted]")
+    .replace(BEARER, "$1$2[redacted]")
+    .replace(KEYED, "[redacted]")
+    .replace(PATH_CANDIDATE, (match) => {
+      const index = paths.length
+      paths.push(match)
+      return `\u0000PATH${index}\u0000`
+    })
+  const cleaned = masked
+    .replace(TOKEN, "[redacted]")
+    .replace(/\u0000PATH(\d+)\u0000/g, (_whole, index: string) => paths[Number(index)] ?? "")
+  return cleaned.length > size ? `${cleaned.slice(0, size)}…` : cleaned
 }
 
 /** Keeps the tail of a stream so a long-running child cannot grow it. */
