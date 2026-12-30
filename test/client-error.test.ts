@@ -39,6 +39,29 @@ describe("an error a child raised", () => {
     }
   }, 30_000)
 
+  test("URL credentials, userinfo passwords and bare slash tokens are redacted", async () => {
+    const bare = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH"
+    const blob = "C:\\Users\\dagobert-ai\\.vibe\\logs\\session\\plugins\\tmp\\blob-7e11bbf5825c117f-4e43075fc79576dc"
+    const prompt =
+      "upstream failed: https://api.mistral.ai/v1/models?api_key=sk-abc123def456 " +
+      "https://user:SuperSecretPassw0rd@host/x " +
+      `x /${bare} y denied ${blob}`
+    const h = harness({ turns: [[{ failPrompt: prompt, failCode: -32000 }]] })
+    try {
+      const result = await h.settle({ prompt: userPrompt("go") })
+      const message = String((result.error as Error).message)
+      expect(message).toContain("api_key=[redacted]")
+      expect(message).toContain("https://[redacted]@host/x")
+      expect(message).toContain("x [redacted] y")
+      expect(message).not.toContain("sk-abc123def456")
+      expect(message).not.toContain("SuperSecretPassw0rd")
+      expect(message).not.toContain(bare)
+      expect(message).toContain(blob)
+    } finally {
+      await h.dispose()
+    }
+  }, 30_000)
+
   test("a credential printed into the message is redacted, at any length", async () => {
     // A live 401 printed the key itself. The message is what reaches the user, so the shape
     // rule has to catch it even though nothing named it and it is short (§5).
