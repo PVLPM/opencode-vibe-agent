@@ -28,7 +28,7 @@ import type { Assert, AssertRequest } from "../../src/acp/permission.ts"
 import type { FormBridge, FormSource } from "../../src/acp/forms.ts"
 import { toolSpecs } from "../../src/model/language-model.ts"
 import { make as converter, type TurnEvent } from "../../src/model/convert.ts"
-import { toolEnv, type SessionKind } from "../../src/config.ts"
+import { toolEnv, withoutStandbyKeys, type SessionKind } from "../../src/config.ts"
 import type { SpawnSeam } from "../../src/runtime/process.ts"
 import type { NoticeLevel } from "../../src/notices.ts"
 import type { NoticeOptions } from "../../src/notify.ts"
@@ -371,7 +371,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     launcher: {
       binary: process.execPath,
       args: [AGENT, scriptPath, logPath, state],
-      env,
+      env: withoutStandbyKeys(env),
       ...(options.contain === undefined ? {} : { seam: { contain: options.contain } }),
     },
     store: storage,

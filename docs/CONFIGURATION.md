@@ -211,8 +211,9 @@ Supply the real Vibe keys as environment variables to the OpenCode service. Use 
 preference order. Missing variables are skipped. The normal Vibe sign-in is the primary account; configured keys are
 handed to a fresh worker as `MISTRAL_API_KEY` only when that worker is trying a standby.
 
-With failover enabled, the connector checks the budget before sending a model prompt. If Vibe confirms the included
-allowance is exhausted, it reopens the same saved conversation on the first standby with readable included allowance
-remaining and pay-as-you-go off. It keeps that account for the conversation until the plugin reloads or another switch
-is needed. Other conversations select independently. If no standby is eligible, the normal allowance refusal applies.
-An error received after submitting a prompt never triggers an automatic replay.
+With failover enabled, the connector checks the monthly and any reported weekly allowance before sending a model prompt.
+If Vibe confirms exhaustion, it reopens the same saved conversation on the first standby with readable included
+allowance remaining and pay-as-you-go off. The standby must still meet those requirements on later turns. It stays
+selected for the conversation until the plugin reloads or another switch is needed. Other conversations select
+independently. If no standby is eligible, the normal allowance refusal applies. An error received after submitting
+a prompt never triggers an automatic replay.

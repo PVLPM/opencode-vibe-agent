@@ -32,6 +32,7 @@ import {
   bridgeNote,
   bridgeRefusal,
   hasField,
+  layerEnv,
   parseMode,
   subagentSteer,
   type ApprovalMode,
@@ -1740,9 +1741,20 @@ const BUDGET_VIEW = Schema.Struct({
   usagePercentage: Schema.optional(Schema.Json),
   resetAt: Schema.optional(Schema.Json),
   paygEnabled: Schema.optional(Schema.Json),
+  windows: Schema.optional(Schema.Json),
 })
 
 type BudgetView = typeof BUDGET_VIEW.Type
+
+const BUDGET_WINDOWS = Schema.Array(Schema.Struct({
+  name: Schema.String,
+  usagePercentage: Schema.Number,
+  resetsAt: Schema.optional(Schema.NullOr(Schema.String)),
+}))
+
+function resetDay(reset: string | null | undefined): string | undefined {
+  return reset != null && /^\d{4}-\d{2}-\d{2}/.test(reset) ? reset.slice(0, 10) : undefined
+}
 
 /** The reading one budget view states: a number, an ISO timestamp and a literal boolean (§5). */
 function readingOf(view: BudgetView): Balance {
@@ -1750,11 +1762,19 @@ function readingOf(view: BudgetView): Balance {
   const usage = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.Number)(view.usagePercentage))
   if (usage !== undefined && Number.isFinite(usage)) balance.usage = usage
   const reset = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.String)(view.resetAt))
-  // An ISO 8601 timestamp's calendar day is the part a user is told; anything else is no date.
-  if (reset !== undefined && /^\d{4}-\d{2}-\d{2}/.test(reset)) balance.reset = reset.slice(0, 10)
+  const day = resetDay(reset)
+  if (day !== undefined) balance.reset = day
   const payg = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.Boolean)(view.paygEnabled))
   if (payg !== undefined) balance.payg = payg
-  return balance
+  if (view.windows === undefined) return balance
+  const windows = Option.getOrUndefined(Schema.decodeUnknownOption(BUDGET_WINDOWS)(view.windows))
+  if (windows === undefined) return { payg: balance.payg }
+  const week = windows.find((window) => window.name === "week")
+  if (week === undefined || week.usagePercentage < 100) return balance
+  const weekReset = resetDay(week.resetsAt)
+  if ((balance.usage ?? 0) < 100) return { ...balance, usage: week.usagePercentage, reset: weekReset }
+  if (balance.reset === undefined || weekReset === undefined) return { ...balance, reset: undefined }
+  return { ...balance, reset: weekReset > balance.reset ? weekReset : balance.reset }
 }
 
 /**
@@ -4591,7 +4611,7 @@ export class Sessions {
     if (entry.accountEnv === undefined) return env
     const key = this.options.failover?.get(entry.accountEnv)
     if (!key) throw this.refuse("vibe-agent: the selected standby Vibe credential is unavailable.")
-    return { ...env, MISTRAL_API_KEY: key }
+    return layerEnv(env, { MISTRAL_API_KEY: key }, true)
   }
 
   /**
@@ -5316,15 +5336,13 @@ export class Sessions {
         entry.accountEnv = candidate
         entry.vibeSessionId = sessionId
         const client = await this.connection(entry, live)
-        const opened = await this.open(client, entry, live)
-        const options = await this.control(client, entry, live, input)
-        const balance = await this.standbyBalance(client, opened.sessionId)
-        if (live.fenced.value) throw cancelled()
-        if (balance.usage === undefined || balance.usage < 0 || balance.usage >= 100 || balance.payg !== false) continue
-        if (resetPassed(balance)) continue
-        entry.checkedModel = input.model
-        await this.requireBridge(entry, client, live)
-        if (live.fenced.value) throw cancelled()
+        const standby = await this.prepareStandby(client, entry, live, input).catch(() => {
+          if (live.fenced.value) throw cancelled()
+          this.note("allowance.standby_unavailable", { sessionID: entry.sessionID, variable: candidate })
+          return undefined
+        })
+        if (standby === undefined) continue
+        const { opened, options, balance } = standby
         this.record(entry, balance)
         selected = true
         this.options.notify?.("warning", `Vibe switched to the standby account configured by ${candidate}.`, { again: true })
@@ -5341,12 +5359,18 @@ export class Sessions {
     return undefined
   }
 
-  private async standbyBalance(client: AcpClient, sessionId: string): Promise<Balance> {
-    try {
-      return balanceOf(await this.readAccount(client, sessionId))
-    } catch {
-      return {}
-    }
+  private async prepareStandby(client: AcpClient, entry: Entry, live: Live, input: RunInput) {
+    const opened = await this.open(client, entry, live)
+    const options = await this.control(client, entry, live, input)
+    const balance = balanceOf(await this.readAccount(client, opened.sessionId))
+    if (live.fenced.value) throw cancelled()
+    if (balance.usage === undefined || balance.usage < 0 || balance.usage >= 100 || balance.payg !== false) return undefined
+    if (resetPassed(balance)) return undefined
+    entry.checkedModel = input.model
+    await this.requireBridge(entry, client, live)
+    if (live.fenced.value) throw cancelled()
+    this.attested(entry, options, input)
+    return { opened, options, balance }
   }
 
   /** One `account/read`, bounded by `ACCOUNT_READ_MS`. */
@@ -5390,6 +5414,7 @@ export class Sessions {
    * `explained` is what translates.
    */
   private spentNotice(balance: Balance): void {
+    if (this.options.allowPayg === false) return
     if (balance.payg !== true || balance.usage === undefined || balance.usage < 100) return
     const period = balance.reset ?? "unnamed"
     if (this.spentPeriods.has(period)) return
@@ -5410,8 +5435,10 @@ export class Sessions {
     const balance = entry.balance
     if (balance?.otherPlan === API_PLAN) throw this.refuse(PAYG_OFF_API)
     if (balance?.usage === undefined) throw this.refuse(PAYG_OFF_UNREADABLE)
-    if (balance.usage < 100) return
-    throw this.refuse(paygOff(balance.reset))
+    if (balance.usage >= 100) throw this.refuse(paygOff(balance.reset))
+    if (entry.accountEnv !== undefined && balance.payg !== false) {
+      throw this.refuse("vibe-agent: the standby account no longer confirms that pay-as-you-go is off.")
+    }
   }
 
   /**

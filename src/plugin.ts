@@ -47,6 +47,7 @@ import {
   isPrestart,
   layerEnv,
   toolEnv,
+  withoutStandbyKeys,
   type HostToolsDecision,
 } from "./config.ts"
 import {
@@ -251,18 +252,19 @@ export default Plugin.define({
       // environment every child of this activation is spawned with: a session, the spare and a
       // discovery child all carry it. The settings file's `env` goes under those levers, so it
       // cannot undo them (§3.12).
-      const env = toolEnv(layerEnv(baseEnv, merged.settings.env ?? {}))
+      const inheritedEnv = toolEnv(layerEnv(baseEnv, merged.settings.env ?? {}))
+      const env = withoutStandbyKeys(inheritedEnv)
       const failover = new Map<string, string>()
       const standby = file.settings.failoverKeys ?? []
+      const byName = new Map(Object.entries(inheritedEnv).map(([name, value]) => [name.toUpperCase(), value]))
       const trustedLauncher =
         file.settings.allowPayg === false && file.settings.binary !== undefined && file.settings.args !== undefined
       if (standby.length > 0 && !trustedLauncher) {
         notifier.notify("warning", "failoverKeys requires allowPayg: false, binary and args in the global vibe-agent.json.")
       }
       for (const name of standby) {
-        const key = env[name]
+        const key = byName.get(name)
         if (trustedLauncher && key) failover.set(name, key)
-        delete env[name]
       }
 
       // The host's storage domain is Effect-based; the session registry is plain

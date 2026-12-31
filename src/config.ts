@@ -242,6 +242,11 @@ export function toolEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return layerEnv(env, OPENCODE_TOOL_ENV, true)
 }
 
+/** Standby keys are reserved for the one worker that is evaluating that account (§5). */
+export function withoutStandbyKeys(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !name.toUpperCase().startsWith("VIBE_FAILOVER_")))
+}
+
 /**
  * `vars` over `base`. With `fold`, names are compared without case and written in capitals, so
  * one variable spelled two ways is one entry and the later spelling's value wins. Windows

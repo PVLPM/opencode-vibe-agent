@@ -1040,14 +1040,16 @@ own question form, so there is no second interface.
 #### Standby accounts
 
 - Failover is enabled only with `failoverKeys`, `allowPayg: false`, `binary` and `args` in the global settings file.
-  Configured standby variables are removed from the common child environment; an alternate worker receives only
-  the credential selected for it as `MISTRAL_API_KEY`. A primary worker or spare uses the ordinary Vibe sign-in.
+  Standby variables are removed from runtime probes and the common child environment; an alternate worker receives
+  only the credential selected for it as `MISTRAL_API_KEY`. A primary worker or spare uses the ordinary Vibe sign-in.
 - Before dispatch, a confirmed exhausted subscription can switch to a contained, fresh worker. The switch is under the
   conversation's own queue, before writing the in-flight marker. The worker loads the saved journal; a new conversation
   has no journal to load, so it starts a session on the standby. Each candidate is checked at most once.
-- A standby must report a usable included budget and pay-as-you-go off. If none qualifies, the original allowance
-  refusal applies. A prompt already dispatched is never replayed to try a different account. The selected variable
-  name stays in the conversation's in-memory entry for the current plugin activation.
+- The monthly and any reported weekly budget must both allow the prompt. A standby must also confirm pay-as-you-go
+  is off, including on subsequent turns. Selection is recorded and announced after the replacement model and budget
+  are attested. If no standby qualifies, the original allowance refusal applies. A prompt already dispatched is never
+  replayed to try a different account. The selected variable name stays in the conversation's in-memory entry for
+  the current plugin activation.
 
 ## 6. Documented limitations
 

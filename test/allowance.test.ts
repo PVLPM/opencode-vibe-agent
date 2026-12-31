@@ -23,6 +23,7 @@ describe("opt-in account failover", () => {
   const env = {
     ...process.env,
     MISTRAL_API_KEY: "test-primary",
+    Mistral_Api_Key: "test-primary",
     VIBE_FAILOVER_FIRST: "test-unreadable",
     VIBE_FAILOVER_BACKUP: "test-backup",
   }
@@ -33,11 +34,20 @@ describe("opt-in account failover", () => {
       { env, allowPayg: false, failoverKeys: ["VIBE_FAILOVER_BACKUP"] },
     )
     try {
+      h.sessions.warm(h.cwd)
       const turn = await h.settle({ prompt: userPrompt("one") })
       expect(turn.error).toBeUndefined()
       expect(turn.parts).toContainEqual(expect.objectContaining({ type: "text-delta", delta: "backup answered" }))
       expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
-      expect(h.prompts()).toHaveLength(1)
+      const wire = h.entries("recv")
+      const packets = wire.filter((entry) => entry.method === "session/prompt")
+      expect(packets).toHaveLength(1)
+      const [primary, standby] = wire.filter((entry) => entry.method === "_account/read")
+      expect(packets[0]?.pid).toBe(standby?.pid)
+      expect(packets[0]?.pid).not.toBe(primary?.pid)
+      expect(h.events.filter((entry) => entry.event === "child.adopted")).toHaveLength(1)
+      expect(h.entries("start").every((entry) => entry.standbyEnv === false)).toBe(true)
+      expect(h.entries("start").find((entry) => entry.pid === standby?.pid)?.apiKeySpellings).toBe(1)
     } finally {
       await h.dispose()
     }
@@ -77,6 +87,7 @@ describe("opt-in account failover", () => {
   test("never dispatches to an API-plan fallback or retries after a quota refusal", async () => {
     const cases = [
       [spent, API, 0],
+      [spent, { ...available, budget: { ...available.budget, paygEnabled: true } }, 0],
       [available, available, 1],
     ] as const
     for (const [primary, backup, count] of cases) {
@@ -97,12 +108,19 @@ describe("opt-in account failover", () => {
     }
   })
 
-  test("skips a missing key and an unreadable standby budget in configuration order", async () => {
+  const weeklySpent = {
+    ...available,
+    budget: { ...available.budget, windows: [{ name: "week", usagePercentage: 100, resetsAt: "2099-01-08T00:00:00Z" }] },
+  }
+  test.each([
+    ["unreadable", spent, { ...available, budget: null }],
+    ["weekly allowance spent", weeklySpent, weeklySpent],
+  ] as const)("skips missing or ineligible standbys (%s) in order", async (_label, primary, firstStandby) => {
     const h = harness(
       {
         accountByKey: {
-          "test-primary": spent,
-          "test-unreadable": { ...available, budget: null },
+          "test-primary": primary,
+          "test-unreadable": firstStandby,
           "test-backup": available,
         },
         turns: [[{ text: "backup answered" }]],
@@ -113,6 +131,51 @@ describe("opt-in account failover", () => {
       expect((await h.settle({ prompt: userPrompt("one") })).error).toBeUndefined()
       expect(h.entries("start")).toHaveLength(3)
       expect(h.prompts()).toHaveLength(1)
+      expect(notices(h).map((entry) => entry.message)).toEqual([
+        "Vibe switched to the standby account configured by VIBE_FAILOVER_BACKUP.",
+      ])
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("does not keep using a standby after its pay-as-you-go setting changes", async () => {
+    const paid = { ...available, budget: { ...available.budget, paygEnabled: true } }
+    const h = harness(
+      {
+        accountByKey: { "test-primary": spent },
+        accountByRead: [available, available, paid],
+        turns: [[{ text: "one" }], [{ text: "two" }]],
+      },
+      { env, allowPayg: false, failoverKeys: ["VIBE_FAILOVER_BACKUP"] },
+    )
+    try {
+      expect((await h.settle({ prompt: userPrompt("one") })).error).toBeUndefined()
+      const turn = await h.settle({ prompt: conversation("one", "two") })
+      expect(String(turn.error)).toContain("no longer confirms that pay-as-you-go is off")
+      expect(h.prompts()).toHaveLength(1)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test.each(["load failure", "model change during account read"])("tries the next standby after %s", async (failure) => {
+    const h = harness(
+      {
+        models: TWO_MODELS,
+        accountByRead: [available, spent],
+        accountByKey: { "test-unreadable": available, "test-backup": available },
+        load: failure === "load failure" ? { error: "session unavailable", errorKey: "test-unreadable" } : undefined,
+        switchOnAccount: failure === "load failure" ? undefined : "other",
+        switchOnAccountKey: "test-unreadable",
+        turns: [[{ text: "one" }], [{ text: "two" }]],
+      },
+      { env, allowPayg: false, failoverKeys: ["VIBE_FAILOVER_FIRST", "VIBE_FAILOVER_BACKUP"] },
+    )
+    try {
+      await h.drive({ prompt: userPrompt("one") })
+      await h.drive({ prompt: conversation("one", "two") })
+      expect(h.prompts()).toHaveLength(2)
       expect(notices(h).map((entry) => entry.message)).toEqual([
         "Vibe switched to the standby account configured by VIBE_FAILOVER_BACKUP.",
       ])
