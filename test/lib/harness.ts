@@ -28,7 +28,7 @@ import type { Assert, AssertRequest } from "../../src/acp/permission.ts"
 import type { FormBridge, FormSource } from "../../src/acp/forms.ts"
 import { toolSpecs } from "../../src/model/language-model.ts"
 import { make as converter, type TurnEvent } from "../../src/model/convert.ts"
-import { toolEnv, type SessionKind } from "../../src/config.ts"
+import { toolEnv, withoutStandbyKeys, type SessionKind } from "../../src/config.ts"
 import type { SpawnSeam } from "../../src/runtime/process.ts"
 import type { NoticeLevel } from "../../src/notices.ts"
 import type { NoticeOptions } from "../../src/notify.ts"
@@ -243,6 +243,7 @@ export interface HarnessOptions {
    * the key does.
    */
   readonly allowPayg?: boolean
+  readonly failoverKeys?: readonly string[]
   /** `paidUsageWarning` from `vibe-agent.json` (§5): `false` silences both paid-use notices. */
   readonly paidUsageWarning?: boolean
   /** How long an account read may take, for the hung-read cases. */
@@ -359,13 +360,18 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
   // activation adds, so a case can read what the child got (ARCHITECTURE §4.6). A case that passes `env` is read as written.
   const env: NodeJS.ProcessEnv =
     options.env ?? toolEnv({ ...process.env, MISTRAL_API_KEY: "synthetic-not-a-real-key" })
+  const failover = new Map<string, string>()
+  for (const name of options.failoverKeys ?? []) {
+    const key = env[name]
+    if (key) failover.set(name, key)
+  }
   const hostTools = options.hostTools === null ? undefined : (options.hostTools ?? [])
   const sessions = new Sessions({
     bridgeUnavailable: options.bridgeUnavailable,
     launcher: {
       binary: process.execPath,
       args: [AGENT, scriptPath, logPath, state],
-      env,
+      env: withoutStandbyKeys(env),
       ...(options.contain === undefined ? {} : { seam: { contain: options.contain } }),
     },
     store: storage,
@@ -398,6 +404,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     ...(options.forms === undefined ? undefined : { forms: formSourceOf(options.forms) }),
     ...(options.elicitationTimeoutMs === undefined ? undefined : { elicitationTimeoutMs: options.elicitationTimeoutMs }),
     ...(options.allowPayg === undefined ? undefined : { allowPayg: options.allowPayg }),
+    ...(failover.size === 0 ? undefined : { failover }),
     ...(options.paidUsageWarning === undefined ? undefined : { paidUsageWarning: options.paidUsageWarning }),
     ...(options.accountReadMs === undefined ? undefined : { accountReadMs: options.accountReadMs }),
     ...(options.idleTimeoutMs === undefined ? undefined : { idleTimeoutMs: options.idleTimeoutMs }),

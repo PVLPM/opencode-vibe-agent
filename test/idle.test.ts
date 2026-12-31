@@ -22,6 +22,7 @@ import type { FormBridge } from "../src/acp/forms.ts"
 import { compactionAnswer } from "../src/plugin.ts"
 import { running } from "../src/runtime/process.ts"
 import {
+  alive,
   conversation,
   harness,
   text,
@@ -183,6 +184,7 @@ describe("a session with nothing to do", () => {
     // The second turn begins with the first turn's clock still running.
     const live = h.driveLive({ prompt: conversation("one", "two") })
     await waitFor(() => (h.prompts().length === 2 ? true : undefined), WAIT)
+    expect(await h.sessions.reconnect(SESSION)).toBe("busy")
 
     // Past the deadline the first turn's end set, while this one is still working.
     await pause(400)
@@ -334,6 +336,79 @@ describe("a session with nothing to do", () => {
 })
 
 describe("the turn after a retirement", () => {
+  test("reconnect replaces the session child, skips the spare, and loads the saved session", async () => {
+    const h = harness({ turns: [[{ text: "one" }], [{ text: "two" }]] }, { idleTimeoutMs: 0 })
+    try {
+      h.sessions.warm(h.cwd)
+      const first = await h.settle({ prompt: userPrompt("one") })
+      expect(first.error).toBeUndefined()
+      expect(await waitFor(() => h.entries("start").length === 2 || undefined, WAIT)).toBe(true)
+
+      expect(await h.sessions.reconnect(SESSION)).toBe("ready")
+      const second = await h.settle({ prompt: conversation("one", "two") })
+      expect(second.error).toBeUndefined()
+      expect(text(second.parts)).toBe("two")
+      const [oldChild, oldSpare] = h.entries("start")
+      const requests = h.entries("recv")
+      const created = requests.filter((entry) => entry.method === "session/new")
+      const loaded = requests.filter((entry) => entry.method === "session/load")
+      expect(created).toHaveLength(1)
+      expect(loaded).toHaveLength(1)
+      expect(loaded[0]?.sessionId).toBe(created[0]?.sessionId)
+      expect(loaded[0]?.pid).toBeNumber()
+      expect([oldChild?.pid, oldSpare?.pid]).not.toContain(loaded[0]?.pid)
+      expect(started(h)).toBe(3)
+      expect(alive(Number(oldSpare?.pid))).toBe(true)
+      expect(h.prompts().map(withoutNote).at(-1)).toBe("<user>\ntwo\n</user>")
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("reconnect before the first turn in this activation leaves a spare in another directory alone", async () => {
+    const original = harness({ turns: [[{ text: "one" }]] })
+    try {
+      expect((await original.settle({ prompt: userPrompt("one") })).error).toBeUndefined()
+    } finally {
+      await original.dispose()
+    }
+
+    const h = harness({ turns: [[{ text: "one" }], [{ text: "two" }]] }, {
+      state: original.dir,
+      storage: original.storage,
+      directory: async () => original.cwd,
+    })
+    try {
+      h.sessions.warm(h.cwd)
+      const spare = await waitFor(() => h.entries("start")[0], WAIT)
+      expect(await h.sessions.reconnect(SESSION)).toBe("ready")
+      const second = await h.settle({ directory: original.cwd, prompt: conversation("one", "two") })
+      expect(second.error).toBeUndefined()
+      expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+      expect(h.events.some((entry) => entry.event === "child.spare-retired")).toBe(false)
+      expect(started(h)).toBe(2)
+      expect(alive(Number(spare?.pid))).toBe(true)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test.each([
+    ["while its worker is alive", 0, 1],
+    ["after its worker exits", 100, 0],
+  ] as const)("reconnect leaves a pending background result alone %s", async (_description, idleTimeoutMs, workers) => {
+    const h = harness({ turns: [[{ text: "one" }]] }, { idleTimeoutMs })
+    try {
+      expect((await h.settle({ prompt: userPrompt("one") })).error).toBeUndefined()
+      await waitFor(() => running() === workers || undefined, WAIT)
+      enqueueResult(h)
+      expect(await h.sessions.reconnect(SESSION)).toBe("busy")
+      expect(running()).toBe(workers)
+    } finally {
+      await h.dispose()
+    }
+  })
+
   test("reopens the same Vibe session with session/load instead of seeding a new one", async () => {
     const h = harness({ turns: [[{ text: "one" }], [{ text: "two" }]] }, { idleTimeoutMs: 200 })
     const second = await afterRetirement(h)

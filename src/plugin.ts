@@ -35,6 +35,7 @@ import {
   PROVIDER_PACKAGE,
   ROUTE_HEADER,
   STORAGE_CATALOG,
+  RECONNECT_COMMAND,
   REFRESH_COMMAND,
   VIBE_COMMANDS,
   VIBE_NOT_INSTALLED,
@@ -46,6 +47,7 @@ import {
   isPrestart,
   layerEnv,
   toolEnv,
+  withoutStandbyKeys,
   type HostToolsDecision,
 } from "./config.ts"
 import {
@@ -250,7 +252,20 @@ export default Plugin.define({
       // environment every child of this activation is spawned with: a session, the spare and a
       // discovery child all carry it. The settings file's `env` goes under those levers, so it
       // cannot undo them (§3.12).
-      const env = toolEnv(layerEnv(baseEnv, merged.settings.env ?? {}))
+      const inheritedEnv = toolEnv(layerEnv(baseEnv, merged.settings.env ?? {}))
+      const env = withoutStandbyKeys(inheritedEnv)
+      const failover = new Map<string, string>()
+      const standby = file.settings.failoverKeys ?? []
+      const byName = new Map(Object.entries(inheritedEnv).map(([name, value]) => [name.toUpperCase(), value]))
+      const trustedLauncher =
+        file.settings.allowPayg === false && file.settings.binary !== undefined && file.settings.args !== undefined
+      if (standby.length > 0 && !trustedLauncher) {
+        notifier.notify("warning", "failoverKeys requires allowPayg: false, binary and args in the global vibe-agent.json.")
+      }
+      for (const name of standby) {
+        const key = byName.get(name)
+        if (trustedLauncher && key) failover.set(name, key)
+      }
 
       // The host's storage domain is Effect-based; the session registry is plain
       // promises, so this is the one adapter between them.
@@ -349,6 +364,7 @@ export default Plugin.define({
         // The billing switch (§5), from the file alone: `false` refuses a turn while the
         // account's allowance is spent, and a missing key follows the account.
         allowPayg: merged.settings.allowPayg ?? true,
+        failover: failover.size === 0 ? undefined : failover,
         // Whether paid use is warned about (§5), from the file alone like the switch above.
         paidUsageWarning: merged.settings.paidUsageWarning ?? true,
         // What a session is measured at when the runtime reports no charge of its own (§3.6).
@@ -493,6 +509,18 @@ export default Plugin.define({
         {
           run: () => refreshCatalogue(),
           raise: commandRaise(notifier),
+        },
+        async (sessionID) => {
+          const result = await sessions.reconnect(sessionID)
+          commandRaise(notifier)({
+            level: result === "unconfirmed" ? "error" : "warning",
+            message: {
+              ready: "The next Vibe turn will use a fresh process for this session.",
+              busy: "This Vibe session still has work pending. Run /vibe-reconnect again when it is idle.",
+              closed: "This Vibe session is closed.",
+              unconfirmed: "The previous Vibe process could not be confirmed stopped. The next Vibe turn will retry cleanup.",
+            }[result],
+          })
         },
       )
 
@@ -1457,6 +1485,7 @@ export function registerCommands(
   domain: CommandDomain,
   session: CommandSubmitter,
   refresh?: CommandRefresh,
+  reconnect?: (sessionID: string) => Promise<void>,
 ): Effect.Effect<void, never, Scope.Scope> {
   return domain
     .transform((draft) => {
@@ -1470,6 +1499,12 @@ export function registerCommands(
             Effect.promise(async () => {
               refresh.raise(catalogueNotice(await refresh.run()))
             }),
+        })
+      }
+      if (reconnect !== undefined) {
+        draft.add({
+          ...RECONNECT_COMMAND,
+          execute: ({ sessionID }) => Effect.promise(() => reconnect(sessionID)),
         })
       }
       for (const command of VIBE_COMMANDS) {

@@ -521,6 +521,7 @@ interface Script {
    */
   readonly activeModel?: string
   readonly account?: Record<string, unknown>
+  readonly accountByKey?: Readonly<Record<string, Record<string, unknown>>>
   readonly accountByModel?: Readonly<Record<string, Record<string, unknown>>>
   /**
    * The n-th `_account/read` of the script answers the n-th entry, and the last entry answers
@@ -532,6 +533,7 @@ interface Script {
   readonly failAccount?: boolean
   readonly hangAccount?: boolean
   readonly hangAccountAfter?: number
+  readonly switchOnAccountKey?: string
   /**
    * Refuse one command line, every time, before the runtime's handler runs — as a session whose
    * own state refuses it does. A client that treats a refused command as done is then tellable
@@ -658,6 +660,7 @@ interface Script {
   readonly trust?: string
   readonly load?: {
     readonly error?: string
+    readonly errorKey?: string
     /** The code `error` answers with; `-32603` unless a test needs another one. */
     readonly code?: number
     /** Fail only the first `session/load` this child serves, as a transient read does. */
@@ -1505,7 +1508,7 @@ async function handle(line: string): Promise<void> {
       turnActive = false
       const sessionId = String(params.sessionId)
       loads.set(sessionId, (loads.get(sessionId) ?? 0) + 1)
-      log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId })
+      log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId, pid: process.pid })
       // The crash left this session's own turn active, and the load reports the session
       // with it still running (`vibe/app_server/session.py:392`).
       if (script.staleTurn !== undefined) {
@@ -1519,7 +1522,7 @@ async function handle(line: string): Promise<void> {
       const mcpServers = params.mcpServers
       const mcpDelay = mcpSpawnDelay("load")
       if (mcpDelay === undefined) mcpSpawnAll(mcpServers)
-      if (script.load?.error) {
+      if (script.load?.error && (script.load.errorKey === undefined || script.load.errorKey === process.env.MISTRAL_API_KEY)) {
         // `errorOnce` is durable: the state directory remembers the attempt, so a
         // replacement child starts with the retry rather than the same failure.
         const attempt = counter(`load-attempt-${sessionId.replaceAll(/[^A-Za-z0-9_-]/g, "_")}`)
@@ -1720,7 +1723,7 @@ async function handle(line: string): Promise<void> {
       turnActive = false
       promptServing = true
       const sessionId = String(params.sessionId)
-      log({ ev: "recv", method, sessionId, prompt: params.prompt })
+      log({ ev: "recv", method, sessionId, prompt: params.prompt, pid: process.pid })
       const prompt = counter("prompt-index")
       const text = (params.prompt as ReadonlyArray<{ text?: string }> | undefined)
         ?.map((block) => block.text ?? "")
@@ -1908,8 +1911,11 @@ async function handle(line: string): Promise<void> {
       return
     }
     case "_account/read": {
-      log({ ev: "recv", method, sessionId: params.sessionId, model: currentModel })
-      if (script.switchOnAccount !== undefined && currentModel !== script.switchOnAccount) {
+      const byKey = script.accountByKey?.[process.env.MISTRAL_API_KEY ?? ""]
+      log({ ev: "recv", method, sessionId: params.sessionId, model: currentModel, pid: process.pid, accountFromKey: byKey !== undefined })
+      const switchKey = script.switchOnAccountKey
+      if (script.switchOnAccount !== undefined && currentModel !== script.switchOnAccount &&
+        (switchKey === undefined || switchKey === process.env.MISTRAL_API_KEY)) {
         currentModel = script.switchOnAccount
         currentThinking = models.find((model) => model.id === script.switchOnAccount)?.thinking?.[0]
         update({ sessionUpdate: "config_option_update", configOptions: configOptions() }, String(params.sessionId))
@@ -1928,7 +1934,8 @@ async function handle(line: string): Promise<void> {
       reads += 1
       send({
         id,
-        result: byModel ??
+        result: byKey ??
+          byModel ??
           byRead ??
           script.account ?? {
             // The live 3.2.0 shape, with synthetic values: `planOffer` and `rateLimitAction`
@@ -1954,7 +1961,12 @@ async function handle(line: string): Promise<void> {
   }
 }
 
-log({ ev: "start", pid: process.pid })
+log({
+  ev: "start",
+  pid: process.pid,
+  standbyEnv: Object.keys(process.env).some((name) => name.toUpperCase().startsWith("VIBE_FAILOVER_")),
+  apiKeySpellings: Object.keys(process.env).filter((name) => name.toUpperCase() === "MISTRAL_API_KEY").length,
+})
 let buffer = ""
 process.stdin.setEncoding("utf8")
 for await (const chunk of process.stdin) {

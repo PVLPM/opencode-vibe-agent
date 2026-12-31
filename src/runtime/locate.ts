@@ -17,6 +17,7 @@ import { execFile } from "node:child_process"
 import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join } from "node:path"
+import { withoutStandbyKeys } from "../config.ts"
 
 export interface LocateOptions {
   /** Absolute path from the plugin's own options. */
@@ -274,7 +275,7 @@ function defaultHealthProbe(timeoutMs: number): HealthProbe {
       execFile(
         python,
         ["-c", CRYPTOGRAPHY_IMPORT],
-        { encoding: "utf8", timeout: timeoutMs, windowsHide: true },
+        { encoding: "utf8", timeout: timeoutMs, windowsHide: true, env: withoutStandbyKeys(process.env) },
         (error, _stdout, stderr) => {
           if (error === null) {
             resolve({ ok: true })
@@ -349,9 +350,14 @@ const PROBE_TIMEOUT_MS = 15_000
 function defaultProbe(timeoutMs: number): VersionProbe {
   return (binary) =>
     new Promise((resolve) => {
-      execFile(binary, ["--version"], { encoding: "utf8", timeout: timeoutMs, windowsHide: true }, (_error, stdout) => {
-        resolve(typeof stdout === "string" ? stdout : undefined)
-      })
+      execFile(
+        binary,
+        ["--version"],
+        { encoding: "utf8", timeout: timeoutMs, windowsHide: true, env: withoutStandbyKeys(process.env) },
+        (_error, stdout) => {
+          resolve(typeof stdout === "string" ? stdout : undefined)
+        },
+      )
     })
 }
 
