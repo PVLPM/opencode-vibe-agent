@@ -20,6 +20,7 @@ const API = { ...CHAT, plan: { kind: "api", name: "SCALE", title: "Pay-as-you-go
 describe("opt-in account failover", () => {
   const available = { ...CHAT, budget: { ...NO_PAYG, resetAt: "2099-01-01T00:00:00Z" } }
   const spent = { ...available, budget: { ...available.budget, usagePercentage: 100 } }
+  const earlierToday = `${new Date().toISOString().slice(0, 10)}T00:00:00Z`
   const env = {
     ...process.env,
     MISTRAL_API_KEY: "test-primary",
@@ -139,12 +140,15 @@ describe("opt-in account failover", () => {
     }
   })
 
-  test("does not keep using a standby after its pay-as-you-go setting changes", async () => {
-    const paid = { ...available, budget: { ...available.budget, paygEnabled: true } }
+  test.each([
+    ["pay-as-you-go changes", { paygEnabled: true }, "no longer confirms that pay-as-you-go is off"],
+    ["the budget expires", { resetAt: earlierToday }, "did not confirm a current allowance"],
+  ] as const)("refuses another prompt on the standby if %s", async (_label, finalBudget, reason) => {
+    const changed = { ...available, budget: { ...available.budget, ...finalBudget } }
     const h = harness(
       {
         accountByKey: { "test-primary": spent },
-        accountByRead: [available, available, paid],
+        accountByRead: [available, available, changed],
         turns: [[{ text: "one" }], [{ text: "two" }]],
       },
       { env, allowPayg: false, failoverKeys: ["VIBE_FAILOVER_BACKUP"] },
@@ -152,11 +156,37 @@ describe("opt-in account failover", () => {
     try {
       expect((await h.settle({ prompt: userPrompt("one") })).error).toBeUndefined()
       const turn = await h.settle({ prompt: conversation("one", "two") })
-      expect(String(turn.error)).toContain("no longer confirms that pay-as-you-go is off")
+      expect(String(turn.error)).toContain(reason)
       expect(h.prompts()).toHaveLength(1)
     } finally {
       await h.dispose()
     }
+  })
+
+  test.each(["weekly reset earlier today", "primary model changed"])("does not switch when the %s", async (cause) => {
+    const weeklyExpired = {
+      ...available,
+      budget: { ...available.budget, windows: [{ name: "week", usagePercentage: 100, resetsAt: earlierToday }] },
+    }
+    const h = harness(
+      {
+        models: TWO_MODELS,
+        accountByKey: {
+          "test-primary": cause === "weekly reset earlier today" ? weeklyExpired : spent,
+          "test-backup": available,
+        },
+        switchOnAccount: cause === "primary model changed" ? "other" : undefined,
+        switchOnAccountKey: "test-primary",
+        turns: [[{ text: "must not run" }]],
+      },
+      { env, allowPayg: false, failoverKeys: ["VIBE_FAILOVER_BACKUP"] },
+    )
+    onTestFinished(h.dispose)
+    const turn = await h.settle({ prompt: userPrompt("one") })
+    const reason = cause === "primary model changed" ? "model" : "did not confirm a current allowance"
+    expect(String(turn.error)).toContain(reason)
+    expect(h.entries("start")).toHaveLength(1)
+    expect(h.prompts()).toHaveLength(0)
   })
 
   test.each(["load failure", "model change during account read"])("tries the next standby after %s", async (failure) => {
@@ -183,11 +213,22 @@ describe("opt-in account failover", () => {
       await h.dispose()
     }
   })
+
+  test("still reports top-up usage if a primary turn crosses the allowance", async () => {
+    const paidSpent = { ...spent, budget: { ...spent.budget, paygEnabled: true } }
+    const h = harness(
+      { accountByRead: [available, paidSpent], turns: [[{ text: "one" }]] },
+      { env, allowPayg: false, failoverKeys: ["VIBE_FAILOVER_BACKUP"] },
+    )
+    onTestFinished(h.dispose)
+    await h.drive({ prompt: userPrompt("one") })
+    expect(notices(h).map((entry) => entry.message)).toEqual([SPENT_NOTICE])
+  })
 })
 
 describe("the reading one account answer gives", () => {
   test("a ready chat account's budget view is the reading", () => {
-    const read = { usage: 12.5, reset: "2026-12-01", payg: false }
+    const read = { usage: 12.5, reset: Date.parse(NO_PAYG.resetAt), payg: false }
     expect(balanceOf(CHAT)).toEqual(read)
     expect(balanceOf({ ...CHAT, plan: { kind: "chat", title: "Team" } })).toEqual(read)
   })
@@ -199,7 +240,7 @@ describe("the reading one account answer gives", () => {
   })
 
   test("a field that cannot be read is left out of the reading, and the others are kept", () => {
-    const read = { usage: 12.5, reset: "2026-12-01" }
+    const read = { usage: 12.5, reset: Date.parse(NO_PAYG.resetAt) }
     expect(balanceOf({ ...CHAT, budget: { ...NO_PAYG, paygEnabled: undefined } })).toEqual(read)
     // Only a literal boolean says whether the top-up is on, so a string is not one.
     expect(balanceOf({ ...CHAT, budget: { ...NO_PAYG, paygEnabled: "false" } })).toEqual(read)

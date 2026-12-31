@@ -1026,7 +1026,7 @@ own question form, so there is no second interface.
   raises nothing.
 - `paidUsageWarning: false` silences both notices. It never changes what is refused.
 - `allowPayg: false` refuses a turn while the last reading is at or past 100%, and names the setting and the reset day.
-  A reading whose reset day has passed is refreshed first.
+  A reading whose reset time has passed is refreshed first.
 - `allowPayg: false` also refuses while there is no usage figure, because the limit cannot be applied: on an API plan,
   whose refusal says every turn is billed, and after a failed or empty read. A later turn reads the account again before
   refusing.

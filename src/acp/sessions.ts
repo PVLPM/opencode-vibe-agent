@@ -1725,8 +1725,10 @@ const API_PLAN = "api"
 interface Balance {
   /** `budget.usagePercentage`: percent of the allowance spent. Fractional, and past 100 on top-up. */
   usage?: number
-  /** `budget.resetAt` as `YYYY-MM-DD`: the day the allowance period resets. */
-  reset?: string
+  /** The reset time in milliseconds of the limiting allowance, when known. */
+  reset?: number
+  /** Earliest reported reset when monthly and weekly windows are present. */
+  validUntil?: number
   /** `budget.paygEnabled`: whether usage past the allowance is billed to the top-up. */
   payg?: boolean
   /** The plan kind of a `ready` account that is not on a subscription, which has no allowance here. */
@@ -1752,8 +1754,14 @@ const BUDGET_WINDOWS = Schema.Array(Schema.Struct({
   resetsAt: Schema.optional(Schema.NullOr(Schema.String)),
 }))
 
-function resetDay(reset: string | null | undefined): string | undefined {
-  return reset != null && /^\d{4}-\d{2}-\d{2}/.test(reset) ? reset.slice(0, 10) : undefined
+function resetTime(reset: string | null | undefined): number | undefined {
+  if (reset == null || !/^\d{4}-\d{2}-\d{2}/.test(reset)) return undefined
+  const time = Date.parse(reset)
+  return Number.isFinite(time) ? time : undefined
+}
+
+function resetDay(reset: number | undefined): string | undefined {
+  return reset === undefined ? undefined : new Date(reset).toISOString().slice(0, 10)
 }
 
 /** The reading one budget view states: a number, an ISO timestamp and a literal boolean (§5). */
@@ -1762,29 +1770,31 @@ function readingOf(view: BudgetView): Balance {
   const usage = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.Number)(view.usagePercentage))
   if (usage !== undefined && Number.isFinite(usage)) balance.usage = usage
   const reset = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.String)(view.resetAt))
-  const day = resetDay(reset)
-  if (day !== undefined) balance.reset = day
+  const monthlyReset = resetTime(reset)
+  if (monthlyReset !== undefined) balance.reset = monthlyReset
   const payg = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.Boolean)(view.paygEnabled))
   if (payg !== undefined) balance.payg = payg
   if (view.windows === undefined) return balance
   const windows = Option.getOrUndefined(Schema.decodeUnknownOption(BUDGET_WINDOWS)(view.windows))
   if (windows === undefined) return { payg: balance.payg }
   const week = windows.find((window) => window.name === "week")
-  if (week === undefined || week.usagePercentage < 100) return balance
-  const weekReset = resetDay(week.resetsAt)
+  if (week === undefined) return balance
+  const weekReset = resetTime(week.resetsAt)
+  const validUntil = Math.min(monthlyReset ?? Infinity, weekReset ?? Infinity)
+  if (Number.isFinite(validUntil)) balance.validUntil = validUntil
+  if (week.usagePercentage < 100) return balance
   if ((balance.usage ?? 0) < 100) return { ...balance, usage: week.usagePercentage, reset: weekReset }
   if (balance.reset === undefined || weekReset === undefined) return { ...balance, reset: undefined }
   return { ...balance, reset: weekReset > balance.reset ? weekReset : balance.reset }
 }
 
 /**
- * Whether a reading's allowance period has already reset (§5): `resetAt`'s calendar day is
- * past. Both sides are `YYYY-MM-DD` strings compared as strings, in UTC, so no locale or
- * timezone enters the decision.
+ * Whether an allowance window has already reset (§5). A reset earlier today also makes
+ * the reading stale, even when the displayed calendar day has not changed.
  */
 function resetPassed(balance: Balance | undefined): boolean {
-  const reset = balance?.reset
-  return reset !== undefined && reset < new Date().toISOString().slice(0, 10)
+  const reset = balance?.validUntil ?? balance?.reset
+  return reset !== undefined && reset <= Date.now()
 }
 
 /**
@@ -1819,10 +1829,11 @@ const SPENT_NOTICE = "Your Vibe allowance is used up; turns are now paid from yo
  * day the allowance comes back. An account that names no reset day loses that clause rather
  * than being given an invented one.
  */
-function paygOff(reset: string | undefined): string {
+function paygOff(reset: number | undefined): string {
+  const day = resetDay(reset)
   return (
     "vibe-agent: your Vibe allowance is used up and pay-as-you-go is off in vibe-agent.json. " +
-    (reset === undefined ? "Remove that setting." : `Remove that setting, or wait for the reset on ${reset}.`)
+    (day === undefined ? "Remove that setting." : `Remove that setting, or wait for the reset on ${day}.`)
   )
 }
 
@@ -1857,12 +1868,13 @@ const ACCOUNT_READ_MS = 10_000
  * and not what changes it. The dashboard switch and the reset day are the two things a user can
  * act on, and the raw sentence names neither.
  */
-function outOfAllowance(reset: string | undefined): string {
+function outOfAllowance(reset: number | undefined): string {
+  const day = resetDay(reset)
   return (
     "vibe-agent: the Vibe allowance on this account is used up, so Vibe refused the turn. Turn " +
     "pay-as-you-go on for Vibe in the Mistral dashboard at admin.mistral.ai to bill the next one to your " +
     "top-up credit" +
-    (reset === undefined ? "." : `, or wait for the reset on ${reset}.`)
+    (day === undefined ? "." : `, or wait for the reset on ${day}.`)
   )
 }
 
@@ -1875,7 +1887,7 @@ export class Sessions {
    * per turn, and one per plugin generation when the account names no reset day — a reload
    * notices the current period once more, which is the only reading a fresh process can have.
    */
-  private readonly spentPeriods = new Set<string>()
+  private readonly spentPeriods = new Set<number | "unnamed">()
   /** Whether the API plan warning was raised (§5): once per plugin generation. */
   private apiNoticed = false
   /** Sessions that were deleted: nothing may spawn for them again. */
@@ -4123,8 +4135,10 @@ export class Sessions {
       // The allowance the gate read is what `allowPayg: false` refuses on (§5): after the
       // settings above are written and before anything is sent, so a refused turn dispatches
       // no prompt and leaves no more trace than the gate's own refusal does.
+      // Check the original account's model before its budget can cause a switch.
       // A turn stopped during that read is over, and has no refusal to report.
       if (live.fenced.value) return
+      if (this.options.failover !== undefined) this.attested(entry, options, input)
       const backup = await this.failover(entry, live, input, fresh)
       if (backup !== undefined) ({ client, opened, options } = backup)
       if (live.fenced.value) return
@@ -4252,6 +4266,7 @@ export class Sessions {
         // model, mode and account reads happened before it.
         if (live.fenced.value) throw cancelled()
         this.attested(entry, options, input)
+        if (this.options.failover !== undefined) this.guard(entry)
       } catch (error) {
         await this.unmark(entry)
         throw error
@@ -5365,11 +5380,11 @@ export class Sessions {
     const balance = balanceOf(await this.readAccount(client, opened.sessionId))
     if (live.fenced.value) throw cancelled()
     if (balance.usage === undefined || balance.usage < 0 || balance.usage >= 100 || balance.payg !== false) return undefined
-    if (resetPassed(balance)) return undefined
     entry.checkedModel = input.model
     await this.requireBridge(entry, client, live)
     if (live.fenced.value) throw cancelled()
     this.attested(entry, options, input)
+    if (resetPassed(balance)) return undefined
     return { opened, options, balance }
   }
 
@@ -5414,7 +5429,6 @@ export class Sessions {
    * `explained` is what translates.
    */
   private spentNotice(balance: Balance): void {
-    if (this.options.allowPayg === false) return
     if (balance.payg !== true || balance.usage === undefined || balance.usage < 100) return
     const period = balance.reset ?? "unnamed"
     if (this.spentPeriods.has(period)) return
@@ -5435,6 +5449,9 @@ export class Sessions {
     const balance = entry.balance
     if (balance?.otherPlan === API_PLAN) throw this.refuse(PAYG_OFF_API)
     if (balance?.usage === undefined) throw this.refuse(PAYG_OFF_UNREADABLE)
+    if (this.options.failover !== undefined && resetPassed(balance)) {
+      throw this.refuse("vibe-agent: Vibe did not confirm a current allowance after its budget reset.")
+    }
     if (balance.usage >= 100) throw this.refuse(paygOff(balance.reset))
     if (entry.accountEnv !== undefined && balance.payg !== false) {
       throw this.refuse("vibe-agent: the standby account no longer confirms that pay-as-you-go is off.")
