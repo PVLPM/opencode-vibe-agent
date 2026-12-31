@@ -4529,7 +4529,8 @@ export class Sessions {
     // A spare warmed for this very directory is this entry's child, already contained
     // and already initializing: adopting it is what the pre-start is for (§3.1). A branch
     // operation runs with no turn, so it spawns its own child rather than adopting one.
-    if (live !== undefined) {
+    const bypassSpare = this.spare?.reconnecting.has(entry.sessionID) === true
+    if (live !== undefined && !bypassSpare) {
       const adopted = await this.adopt(entry, live)
       if (adopted !== undefined) return adopted
     }
@@ -4565,11 +4566,13 @@ export class Sessions {
     entry.forms = this.settledForms(entry, client, forms)
     // The child is established, so this turn's directory is where this instance is serving: the
     // idle spare follows it (§3.1). Never before that point — a spare warmed beside a spawn that
-    // then fails its handshake would be a second process next to a refusal — and never for an
-    // instance nobody asked for one. The directory is kept even when no spare is wanted yet: the
-    // plugin's own ask can arrive long after, and it must then warm this place.
-    this.spawned = entry.cwd
-    this.followSpare(entry.cwd)
+    // then fails its handshake would be a second process next to a refusal. A reconnect keeps
+    // the unassigned worker where it is for other conversations. Otherwise the directory is
+    // kept even when no spare is wanted yet: a deferred ask will warm this place.
+    if (!bypassSpare) {
+      this.spawned = entry.cwd
+      this.followSpare(entry.cwd)
+    }
     return client
   }
 
@@ -4783,7 +4786,6 @@ export class Sessions {
   private async adopt(entry: Entry, live: Live): Promise<AcpClient | undefined> {
     const spare = this.spare
     if (spare === undefined || !sameDirectory(spare.cwd, entry.cwd)) return undefined
-    if (spare.reconnecting.has(entry.sessionID)) return undefined
     // It is this entry's child from here: a fence during the handshake retires it with
     // `entry.child`, exactly as it retires a freshly spawned one. The child is a session's from
     // here too, so the spare's clock stops before the handshake is awaited.
@@ -7352,21 +7354,21 @@ export class Sessions {
   // --------------------------------------------------------------- retirement
 
   /** Reopens just this conversation on the next turn, using a fresh credential read (§3.1, §5). */
-  async reconnect(sessionID: string): Promise<"ready" | "busy" | "closed" | "no-session" | "unconfirmed"> {
+  async reconnect(sessionID: string): Promise<"ready" | "busy" | "closed" | "unconfirmed"> {
     if (this.disposed || this.closed.has(sessionID)) return "closed"
     const entry = this.entries.get(sessionID)
     if (this.queues.has(sessionID) || entry?.closing !== undefined) return "busy"
-    if (entry?.vibeSessionId === undefined) return "no-session"
-    if (entry.child !== undefined && !this.idle(entry)) return "busy"
+    if (entry?.child !== undefined && !this.idle(entry)) return "busy"
 
     // The spare can predate the credential change. This conversation skips it,
-    // even if reopening the journal takes more than one attempt.
+    // even if reopening the journal takes more than one attempt. A saved
+    // conversation may have no entry until it first runs in this activation.
     this.spare?.reconnecting.add(sessionID)
-    if (entry.child !== undefined) {
+    if (entry?.child !== undefined) {
       this.note("child.reconnect", { sessionID })
       await this.retire(entry, "graceful", true)
     }
-    return entry.unconfirmed === undefined ? "ready" : "unconfirmed"
+    return entry?.unconfirmed === undefined ? "ready" : "unconfirmed"
   }
 
   /**

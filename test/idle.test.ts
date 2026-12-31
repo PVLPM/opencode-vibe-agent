@@ -365,14 +365,29 @@ describe("the turn after a retirement", () => {
     }
   })
 
-  test("reconnect reports when the conversation has no saved Vibe session", async () => {
-    const h = harness({ turns: [[{ text: "one" }]] }, { idleTimeoutMs: 0 })
+  test("reconnect before the first turn in this activation leaves a spare in another directory alone", async () => {
+    const original = harness({ turns: [[{ text: "one" }]] })
+    try {
+      expect((await original.settle({ prompt: userPrompt("one") })).error).toBeUndefined()
+    } finally {
+      await original.dispose()
+    }
+
+    const h = harness({ turns: [[{ text: "one" }], [{ text: "two" }]] }, {
+      state: original.dir,
+      storage: original.storage,
+      directory: async () => original.cwd,
+    })
     try {
       h.sessions.warm(h.cwd)
-      expect(await h.sessions.reconnect(SESSION)).toBe("no-session")
-      expect((await h.settle({ prompt: userPrompt("one") })).error).toBeUndefined()
-      expect(h.events.filter((entry) => entry.event === "child.adopted")).toHaveLength(1)
-      expect(h.events.filter((entry) => entry.event === "child.started")).toHaveLength(0)
+      const spare = await waitFor(() => h.entries("start")[0], WAIT)
+      expect(await h.sessions.reconnect(SESSION)).toBe("ready")
+      const second = await h.settle({ directory: original.cwd, prompt: conversation("one", "two") })
+      expect(second.error).toBeUndefined()
+      expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+      expect(h.events.some((entry) => entry.event === "child.spare-retired")).toBe(false)
+      expect(started(h)).toBe(2)
+      expect(alive(Number(spare?.pid))).toBe(true)
     } finally {
       await h.dispose()
     }
