@@ -58,10 +58,13 @@ describe("opt-in account failover", () => {
       expect(await h.sessions.reconnect("session-1")).toBe("ready")
       expect((await h.settle({ prompt: conversation("one", "two", "three") })).error).toBeUndefined()
       const requests = h.entries("recv")
-      const created = requests.filter((entry) => entry.method === "session/new")
-      const loaded = requests.filter((entry) => entry.method === "session/load")
-      expect(created).toHaveLength(1)
-      expect(loaded.map((entry) => entry.sessionId)).toEqual([created[0]?.sessionId, created[0]?.sessionId])
+      const journalOpens = requests.values()
+        .filter((entry) => entry.method === "session/new" || entry.method === "session/load")
+        .map((entry) => [entry.method, entry.sessionId])
+        .toArray()
+      const originalId = journalOpens[0]?.[1]
+      expect(originalId).toBeString()
+      expect(journalOpens).toEqual([["session/new", originalId], ["session/load", originalId], ["session/load", originalId]])
       expect(h.prompts()).toHaveLength(3)
 
       expect((await h.settle({ sessionID: "session-2", prompt: userPrompt("independent") })).error).toBeUndefined()
