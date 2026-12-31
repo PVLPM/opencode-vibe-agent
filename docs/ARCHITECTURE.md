@@ -628,7 +628,7 @@ A server plugin has no surface of its own, so the server part registers an RPC t
 - The file is `vibe-agent.json` in OpenCode's global config directory: `OPENCODE_CONFIG_DIR` when set, even if empty,
   otherwise `<XDG_CONFIG_HOME|~/.config>/opencode`. Windows uses the same rule, not `%APPDATA%`.
 - A missing file means defaults. An unreadable one raises a warning that says so.
-- Every setting except the six below also works as a plugin option in `opencode.json`, and the file wins.
+- Every setting except those below also works as a plugin option in `opencode.json`, and the file wins.
 
 These are read from the file only, because a cloned project's `opencode.json` can set plugin options. The same key there
 is ignored with a warning:
@@ -637,6 +637,7 @@ is ignored with a warning:
 | --- | --- |
 | `containment` | gives up kill-on-close (§3.5) |
 | `allowPayg` | can spend money (§5) |
+| `failoverKeys` | can select another Vibe account (§5) |
 | `paidUsageWarning` | would silence a billing warning (§5) |
 | `env` | can point Vibe at another home, configuration or endpoint |
 | `thinking`, `thinkingByModel` | a project would override the user's own preference |
@@ -648,6 +649,7 @@ Accepted values:
 | `binary`, `bridgeBinary` | a non-empty string |
 | `args` | an array of non-empty strings |
 | `prestart`, `allowPayg`, `paidUsageWarning` | a boolean |
+| `failoverKeys` | up to six `VIBE_FAILOVER_*` environment-variable names |
 | `containment` | `"job"` or `"taskkill"` |
 | `toolMode` | `"opencode"`; `"vibe"`, removed in 0.6.0, raises a warning that says so |
 | `hostTools` | an array of tool names, or `null` |
@@ -995,8 +997,8 @@ own question form, so there is no second interface.
 
 #### Accounts
 
-- Authentication stays in Vibe. The plugin never reads, stores or forwards a credential, identifies itself honestly to
-  Vibe, and has no paid-API fallback of its own.
+- Authentication stays in Vibe. With opt-in failover, the connector passes the chosen standby's value to that child as
+  `MISTRAL_API_KEY`; it does not persist or log the value. The connector has no paid-API fallback.
 - The plugin is a bridge: it accepts whatever Vibe accepts. No plan, key scope, account status or identity refuses a
   turn. Vibe runs it or raises its own error, and a credential error is answered with the way to sign in. Spending is
   controlled in Mistral's admin dashboard.
@@ -1034,6 +1036,18 @@ own question form, so there is no second interface.
 - With the top-up off, Mistral refuses an exhausted turn itself. The plugin replaces `You're out of Vibe allowance.`
   with a sentence that names the dashboard switch and the reset day. It matches the sentence because the plain rate
   limit has the same code, `-31001`.
+
+#### Standby accounts
+
+- Failover is enabled only with `failoverKeys`, `allowPayg: false`, `binary` and `args` in the global settings file.
+  Configured standby variables are removed from the common child environment; an alternate worker receives only
+  the credential selected for it as `MISTRAL_API_KEY`. A primary worker or spare uses the ordinary Vibe sign-in.
+- Before dispatch, a confirmed exhausted subscription can switch to a contained, fresh worker. The switch is under the
+  conversation's own queue, before writing the in-flight marker. The worker loads the saved journal; a new conversation
+  has no journal to load, so it starts a session on the standby. Each candidate is checked at most once.
+- A standby must report a usable included budget and pay-as-you-go off. If none qualifies, the original allowance
+  refusal applies. A prompt already dispatched is never replayed to try a different account. The selected variable
+  name stays in the conversation's in-memory entry for the current plugin activation.
 
 ## 6. Documented limitations
 

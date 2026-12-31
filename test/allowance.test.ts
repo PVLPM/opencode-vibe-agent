@@ -17,6 +17,109 @@ const NO_PAYG = { usagePercentage: 12.5, resetAt: "2026-12-01T00:00:00Z", paygEn
 const CHAT = { status: "ready", plan: { kind: "chat", name: "PRO", title: "Pro" }, apiKey: null, budget: NO_PAYG }
 const API = { ...CHAT, plan: { kind: "api", name: "SCALE", title: "Pay-as-you-go" }, budget: null }
 
+describe("opt-in account failover", () => {
+  const available = { ...CHAT, budget: { ...NO_PAYG, resetAt: "2099-01-01T00:00:00Z" } }
+  const spent = { ...available, budget: { ...available.budget, usagePercentage: 100 } }
+  const env = {
+    ...process.env,
+    MISTRAL_API_KEY: "test-primary",
+    VIBE_FAILOVER_FIRST: "test-unreadable",
+    VIBE_FAILOVER_BACKUP: "test-backup",
+  }
+
+  test("opens a replacement on a fresh conversation before any prompt is sent", async () => {
+    const h = harness(
+      { accountByKey: { "test-primary": spent, "test-backup": available }, turns: [[{ text: "backup answered" }]] },
+      { env, allowPayg: false, failoverKeys: ["VIBE_FAILOVER_BACKUP"] },
+    )
+    try {
+      const turn = await h.settle({ prompt: userPrompt("one") })
+      expect(turn.error).toBeUndefined()
+      expect(turn.parts).toContainEqual(expect.objectContaining({ type: "text-delta", delta: "backup answered" }))
+      expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
+      expect(h.prompts()).toHaveLength(1)
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("loads the same session and keeps the backup for later turns", async () => {
+    const h = harness(
+      {
+        accountByRead: [available, spent, spent],
+        accountByKey: { "test-backup": available },
+        turns: [[{ text: "one" }], [{ text: "two" }], [{ text: "three" }], [{ text: "independent" }]],
+      },
+      { env, allowPayg: false, failoverKeys: ["VIBE_FAILOVER_BACKUP"] },
+    )
+    try {
+      expect((await h.settle({ prompt: userPrompt("one") })).error).toBeUndefined()
+      expect((await h.settle({ prompt: conversation("one", "two") })).error).toBeUndefined()
+      expect(await h.sessions.reconnect("session-1")).toBe("ready")
+      expect((await h.settle({ prompt: conversation("one", "two", "three") })).error).toBeUndefined()
+      const requests = h.entries("recv")
+      const created = requests.filter((entry) => entry.method === "session/new")
+      const loaded = requests.filter((entry) => entry.method === "session/load")
+      expect(created).toHaveLength(1)
+      expect(loaded.map((entry) => entry.sessionId)).toEqual([created[0]?.sessionId, created[0]?.sessionId])
+      expect(h.prompts()).toHaveLength(3)
+
+      expect((await h.settle({ sessionID: "session-2", prompt: userPrompt("independent") })).error).toBeUndefined()
+      const independent = h.entries("recv").slice(requests.length).filter((entry) => entry.method === "_account/read")
+      expect(independent.map((entry) => entry.accountFromKey)).toEqual([false, false])
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("never dispatches to an API-plan fallback or retries after a quota refusal", async () => {
+    const cases = [
+      [spent, API, 0],
+      [available, available, 1],
+    ] as const
+    for (const [primary, backup, count] of cases) {
+      const h = harness(
+        {
+          accountByKey: { "test-primary": primary, "test-backup": backup },
+          turns: [[{ failPrompt: "You're out of Vibe allowance.", failCode: -31001 }]],
+        },
+        { env, allowPayg: false, failoverKeys: ["VIBE_FAILOVER_BACKUP"] },
+      )
+      try {
+        expect((await h.settle({ prompt: userPrompt("one") })).error).toBeDefined()
+        expect(h.prompts()).toHaveLength(count)
+        expect(h.entries("start")).toHaveLength(count === 0 ? 2 : 1)
+      } finally {
+        await h.dispose()
+      }
+    }
+  })
+
+  test("skips a missing key and an unreadable standby budget in configuration order", async () => {
+    const h = harness(
+      {
+        accountByKey: {
+          "test-primary": spent,
+          "test-unreadable": { ...available, budget: null },
+          "test-backup": available,
+        },
+        turns: [[{ text: "backup answered" }]],
+      },
+      { env, allowPayg: false, failoverKeys: ["VIBE_FAILOVER_MISSING", "VIBE_FAILOVER_FIRST", "VIBE_FAILOVER_BACKUP"] },
+    )
+    try {
+      expect((await h.settle({ prompt: userPrompt("one") })).error).toBeUndefined()
+      expect(h.entries("start")).toHaveLength(3)
+      expect(h.prompts()).toHaveLength(1)
+      expect(notices(h).map((entry) => entry.message)).toEqual([
+        "Vibe switched to the standby account configured by VIBE_FAILOVER_BACKUP.",
+      ])
+    } finally {
+      await h.dispose()
+    }
+  })
+})
+
 describe("the reading one account answer gives", () => {
   test("a ready chat account's budget view is the reading", () => {
     const read = { usage: 12.5, reset: "2026-12-01", payg: false }

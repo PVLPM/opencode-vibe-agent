@@ -252,6 +252,18 @@ export default Plugin.define({
       // discovery child all carry it. The settings file's `env` goes under those levers, so it
       // cannot undo them (§3.12).
       const env = toolEnv(layerEnv(baseEnv, merged.settings.env ?? {}))
+      const failover = new Map<string, string>()
+      const standby = file.settings.failoverKeys ?? []
+      const trustedLauncher =
+        file.settings.allowPayg === false && file.settings.binary !== undefined && file.settings.args !== undefined
+      if (standby.length > 0 && !trustedLauncher) {
+        notifier.notify("warning", "failoverKeys requires allowPayg: false, binary and args in the global vibe-agent.json.")
+      }
+      for (const name of standby) {
+        const key = env[name]
+        if (trustedLauncher && key) failover.set(name, key)
+        delete env[name]
+      }
 
       // The host's storage domain is Effect-based; the session registry is plain
       // promises, so this is the one adapter between them.
@@ -350,6 +362,7 @@ export default Plugin.define({
         // The billing switch (§5), from the file alone: `false` refuses a turn while the
         // account's allowance is spent, and a missing key follows the account.
         allowPayg: merged.settings.allowPayg ?? true,
+        failover: failover.size === 0 ? undefined : failover,
         // Whether paid use is warned about (§5), from the file alone like the switch above.
         paidUsageWarning: merged.settings.paidUsageWarning ?? true,
         // What a session is measured at when the runtime reports no charge of its own (§3.6).

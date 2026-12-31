@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **Opt-in Vibe account failover ([#122](https://github.com/PVLPM/opencode-vibe-agent/issues/122)).**
+  When Vibe confirms the active account has spent its included allowance, an idle conversation can resume on a
+  configured standby before the next prompt is sent.
 - **Reconnect Vibe after changing credentials ([#120](https://github.com/PVLPM/opencode-vibe-agent/issues/120)).**
   Run `/vibe-reconnect` in an idle OpenCode conversation to resume it in a fresh Vibe process on the next turn.
 

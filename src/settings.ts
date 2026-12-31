@@ -47,6 +47,7 @@ const SETTINGS_KEYS: ReadonlySet<string> = new Set([
   "toolMode",
   "bridgeBinary",
   "allowPayg",
+  "failoverKeys",
   "paidUsageWarning",
   "idleTimeout",
   "thinking",
@@ -67,6 +68,7 @@ interface Draft {
   hostTools?: readonly string[] | null
   bridgeBinary?: string
   allowPayg?: boolean
+  failoverKeys?: readonly string[]
   paidUsageWarning?: boolean
   /** Minutes a child may sit idle before it is retired; `0` or `false` is never (§3.1). */
   idleTimeout?: number | false
@@ -229,6 +231,15 @@ export function parseSettings(text: string): ParsedSettings {
         }
         // The billing switch (§5), read here so a repository cannot set it (§3.12).
         draft.allowPayg = value
+        break
+      }
+      case "failoverKeys": {
+        const names = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.Array(Schema.String))(raw))
+        if (names === undefined || names.length > 6 || names.some((name) => !/^VIBE_FAILOVER_[A-Z0-9_]+$/.test(name))) {
+          warnings.push('"failoverKeys" must list at most six VIBE_FAILOVER_* environment-variable names')
+          break
+        }
+        draft.failoverKeys = [...new Set(names)]
         break
       }
       case "paidUsageWarning": {
@@ -490,7 +501,7 @@ export function resolveOptions(input: ResolveInput): ResolvedOptions {
  * `thinking` (§3.2) is here for a smaller reason — the level a project picks would silently
  * overrule the user's own in every session opened inside it.
  */
-const FILE_ONLY = ["containment", "allowPayg", "paidUsageWarning", "thinking", "thinkingByModel", "env"] as const
+const FILE_ONLY = ["containment", "allowPayg", "failoverKeys", "paidUsageWarning", "thinking", "thinkingByModel", "env"] as const
 
 /** The one sentence a file-only option in `opencode.json` earns. */
 function ignoredOption(key: string, path: string): string {

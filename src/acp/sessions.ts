@@ -286,6 +286,8 @@ export interface SessionOptions {
    * the account, which is what Mistral does anyway.
    */
   readonly allowPayg?: boolean
+  /** Standby credentials, indexed by their configured environment-variable names (§5). */
+  readonly failover?: ReadonlyMap<string, string>
   /** The `paidUsageWarning` setting (§5): `false` silences both paid-use notices; refusals are unaffected. */
   readonly paidUsageWarning?: boolean
   /** A test seam in the same way as `cancelSettleMs`: absent is `ACCOUNT_READ_MS`. */
@@ -729,6 +731,8 @@ interface Live {
 }
 
 interface Entry {
+  /** Environment-variable name selecting a standby account; never its value (§5). */
+  accountEnv?: string
   readonly sessionID: string
   /** The session directory; the child's cwd and the resource base. */
   cwd: string
@@ -4040,6 +4044,7 @@ export class Sessions {
       // aborted turn never spawns, so the wait is followed by a fresh check.
       if (live.fenced.value) throw cancelled()
       let client = await this.connection(entry, live)
+      let fresh = entry.vibeSessionId === undefined
       let opened: SessionResponse
       try {
         opened = await this.open(client, entry, live)
@@ -4075,6 +4080,7 @@ export class Sessions {
           behind: [],
         }
         client = await this.connection(entry, live)
+        fresh = true
         opened = await this.open(client, entry, live)
       }
       // The session is open; the bridge has to have said hello before a
@@ -4083,20 +4089,24 @@ export class Sessions {
       // A row storage still marks in flight is reconciled against the replay this
       // very load carried, before any setting is written and before anything is sent.
       if (entry.unverified !== undefined) await this.confirm(entry, plan.all)
-      const options = await this.control(client, entry, live, input)
+      let options = await this.control(client, entry, live, input)
       const gated = await this.allowance(client, entry, live, input.model, options)
       // With `allowPayg: false` the guard refuses on a reading whose reset day has passed, and on
       // one with no usage figure (§5). A refused turn earns no follow read, so either would hold for
       // the rest of the session: read again first. A figure the gate has just failed to get is not
       // asked for twice in one turn.
       const missing = !gated && entry.balance?.usage === undefined
-      if (this.options.allowPayg === false && (missing || resetPassed(entry.balance))) {
+      const checkFailover = !gated && this.options.failover !== undefined
+      if (this.options.allowPayg === false && (missing || checkFailover || resetPassed(entry.balance))) {
         await this.follow(client, entry, live)
       }
       // The allowance the gate read is what `allowPayg: false` refuses on (§5): after the
       // settings above are written and before anything is sent, so a refused turn dispatches
       // no prompt and leaves no more trace than the gate's own refusal does.
       // A turn stopped during that read is over, and has no refusal to report.
+      if (live.fenced.value) return
+      const backup = await this.failover(entry, live, input, fresh)
+      if (backup !== undefined) ({ client, opened, options } = backup)
       if (live.fenced.value) return
       this.guard(entry)
       // The mirror of the host's own compaction (§3.3): Vibe compacts the session before
@@ -4529,7 +4539,7 @@ export class Sessions {
     // A spare warmed for this very directory is this entry's child, already contained
     // and already initializing: adopting it is what the pre-start is for (§3.1). A branch
     // operation runs with no turn, so it spawns its own child rather than adopting one.
-    const bypassSpare = this.spare?.reconnecting.has(entry.sessionID) === true
+    const bypassSpare = entry.accountEnv !== undefined || this.spare?.reconnecting.has(entry.sessionID) === true
     if (live !== undefined && !bypassSpare) {
       const adopted = await this.adopt(entry, live)
       if (adopted !== undefined) return adopted
@@ -4538,7 +4548,7 @@ export class Sessions {
       binary: launcher.binary,
       args: launcher.args,
       cwd: entry.cwd,
-      env: launcher.env,
+      env: this.workerEnv(entry),
       containment: launcher.containment ?? this.options.containment,
       owner: this.owner,
       seam: launcher.seam,
@@ -4574,6 +4584,14 @@ export class Sessions {
       this.followSpare(entry.cwd)
     }
     return client
+  }
+
+  private workerEnv(entry: Entry): NodeJS.ProcessEnv {
+    const env = this.options.launcher.env
+    if (entry.accountEnv === undefined) return env
+    const key = this.options.failover?.get(entry.accountEnv)
+    if (!key) throw this.refuse("vibe-agent: the selected standby Vibe credential is unavailable.")
+    return { ...env, MISTRAL_API_KEY: key }
   }
 
   /**
@@ -5268,6 +5286,67 @@ export class Sessions {
     }
     entry.checkedModel = key
     return true
+  }
+
+  /**
+   * Choose a standby only after an included allowance is confirmed spent (§5).
+   * No prompt or in-flight marker has been sent yet, so reopening does not replay a turn.
+   */
+  private async failover(
+    entry: Entry,
+    live: Live,
+    input: RunInput,
+    fresh: boolean,
+  ): Promise<{ client: AcpClient; opened: SessionResponse; options: ReadonlyArray<ConfigOption> } | undefined> {
+    const original = entry.balance
+    const accounts = this.options.failover
+    if (accounts === undefined || this.options.allowPayg !== false || original?.usage === undefined) return undefined
+    if (original.usage < 100 || resetPassed(original)) return undefined
+    const candidates = [...accounts.keys()].filter((name) => name !== entry.accountEnv)
+    if (candidates.length === 0) return undefined
+
+    const prior = entry.accountEnv
+    // A newly opened session has not yet written a loadable journal.
+    const sessionId = fresh ? undefined : entry.vibeSessionId
+    let selected = false
+    try {
+      for (const candidate of candidates) {
+        await this.retire(entry, "graceful", true)
+        if (live.fenced.value) throw cancelled()
+        entry.accountEnv = candidate
+        entry.vibeSessionId = sessionId
+        const client = await this.connection(entry, live)
+        const opened = await this.open(client, entry, live)
+        const options = await this.control(client, entry, live, input)
+        const balance = await this.standbyBalance(client, opened.sessionId)
+        if (live.fenced.value) throw cancelled()
+        if (balance.usage === undefined || balance.usage < 0 || balance.usage >= 100 || balance.payg !== false) continue
+        if (resetPassed(balance)) continue
+        entry.checkedModel = input.model
+        await this.requireBridge(entry, client, live)
+        if (live.fenced.value) throw cancelled()
+        this.record(entry, balance)
+        selected = true
+        this.options.notify?.("warning", `Vibe switched to the standby account configured by ${candidate}.`, { again: true })
+        return { client, opened, options }
+      }
+    } finally {
+      if (!selected) {
+        await this.retire(entry, "graceful", true)
+        entry.accountEnv = prior
+        entry.vibeSessionId = sessionId
+        entry.balance = original
+      }
+    }
+    return undefined
+  }
+
+  private async standbyBalance(client: AcpClient, sessionId: string): Promise<Balance> {
+    try {
+      return balanceOf(await this.readAccount(client, sessionId))
+    } catch {
+      return {}
+    }
   }
 
   /** One `account/read`, bounded by `ACCOUNT_READ_MS`. */

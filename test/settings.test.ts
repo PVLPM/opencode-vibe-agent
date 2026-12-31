@@ -64,6 +64,7 @@ describe("a settings file", () => {
       toolMode: "opencode",
       bridgeBinary: "/usr/local/bin/node",
       allowPayg: true,
+      failoverKeys: ["VIBE_FAILOVER_TEAM", "VIBE_FAILOVER_TEAM", "VIBE_FAILOVER_PERSONAL"],
       paidUsageWarning: false,
       idleTimeout: 5,
       thinking: "low",
@@ -78,6 +79,7 @@ describe("a settings file", () => {
     expect(parsed.settings.bridgeBinary).toBe("/usr/local/bin/node")
     // The billing switch (§5) is a setting like the rest now that it has a meaning.
     expect(parsed.settings.allowPayg).toBe(true)
+    expect(parsed.settings.failoverKeys).toEqual(["VIBE_FAILOVER_TEAM", "VIBE_FAILOVER_PERSONAL"])
     expect(parsed.settings.paidUsageWarning).toBe(false)
     // Minutes, kept as written: `0` and `false` are the off switch (§3.1).
     expect(parsed.settings.idleTimeout).toBe(5)
@@ -91,6 +93,12 @@ describe("a settings file", () => {
     expect(parseSettings('{ "idleTimeout": false }').settings.idleTimeout).toBe(false)
     expect(parseSettings('{ "idleTimeout": 0 }').settings.idleTimeout).toBe(0)
     expect(parseSettings('{ "idleTimeout": 0 }').warnings).toEqual([])
+  })
+
+  test("invalid failover variables are ignored without echoing their contents", () => {
+    const parsed = parseSettings('{ "failoverKeys": ["VIBE_FAILOVER_TEAM", "not-an-env-reference"] }')
+    expect(parsed.settings.failoverKeys).toBeUndefined()
+    expect(parsed.warnings).toEqual(['"failoverKeys" must list at most six VIBE_FAILOVER_* environment-variable names'])
   })
 
   test("`thinking: null` is a choice, not a bad value", () => {
@@ -286,7 +294,7 @@ describe("what outranks what", () => {
     expect(file.warnings).toEqual(['"env" must be an object of variable names to string values, so it is ignored'])
   })
 
-  test.each(["containment", "allowPayg", "paidUsageWarning", "thinking", "thinkingByModel", "env"])(
+  test.each(["containment", "allowPayg", "failoverKeys", "paidUsageWarning", "thinking", "thinkingByModel", "env"])(
     "`%s` is read from the file alone",
     (key) => {
       // A cloned project's `opencode.json` can set plugin options, so a value that relaxes
@@ -299,6 +307,7 @@ describe("what outranks what", () => {
       })
       expect(resolved.settings.containment).toBeUndefined()
       expect(resolved.settings.allowPayg).toBeUndefined()
+      expect(resolved.settings.failoverKeys).toBeUndefined()
       expect(resolved.settings.paidUsageWarning).toBeUndefined()
       expect(resolved.settings.thinking).toBeUndefined()
       expect(resolved.settings.thinkingByModel).toBeUndefined()

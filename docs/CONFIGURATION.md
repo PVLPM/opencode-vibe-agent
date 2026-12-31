@@ -25,6 +25,7 @@ An unknown key or a value of the wrong type is ignored with a warning, and the r
 | `thinking` † | the model's strongest level | The reasoning level used when you pick `Default`. `null` keeps the level set in Vibe. |
 | `thinkingByModel` † | none | The same, per model id: `{ "zai-glm-5-3-flash": "low" }`. |
 | `allowPayg` † | follows your account | `false` refuses a turn once the Vibe allowance is spent, even with pay-as-you-go on, and when there is no usage figure, as on an API plan. |
+| `failoverKeys` † | none | Ordered standby Vibe credentials. See [Account failover](#account-failover). |
 | `paidUsageWarning` † | `true` | `false` turns off the two paid-use warnings: Vibe is on an API plan, and the allowance is used up and turns are paid from top-up credit. It never changes what is refused. |
 | `idleTimeout` | `5` | Minutes before an idle session's `vibe-acp` process is stopped. `0` or `false` keeps it running. |
 | `prestart` | `true` | Keeps one `vibe-acp` process ready so the first message starts faster. |
@@ -190,3 +191,28 @@ went past the allowance, one warning per allowance period. `paidUsageWarning: fa
 `allowPayg: false` refuses a turn when the allowance is spent, and when there is no usage figure to apply it to: on an API
 plan, on a model that does not run on Mistral, when Vibe reports no usage for your account, and when the account cannot be
 read. It does not cover compaction, which also uses the model.
+
+### Account failover
+
+Set `failoverKeys` in your global `vibe-agent.json` to opt in. Set `allowPayg` to `false` and give the absolute path and
+arguments of your own Vibe runtime in the same file. This keeps repository plugin options from choosing the executable
+or arguments that receive standby keys.
+
+```json
+{
+  "allowPayg": false,
+  "binary": "/path/to/vibe-acp",
+  "args": [],
+  "failoverKeys": ["VIBE_FAILOVER_TEAM", "VIBE_FAILOVER_PERSONAL"]
+}
+```
+
+Supply the real Vibe keys as environment variables to the OpenCode service. Use up to six `VIBE_FAILOVER_*` names, in
+preference order. Missing variables are skipped. The normal Vibe sign-in is the primary account; configured keys are
+handed to a fresh worker as `MISTRAL_API_KEY` only when that worker is trying a standby.
+
+With failover enabled, the connector checks the budget before sending a model prompt. If Vibe confirms the included
+allowance is exhausted, it reopens the same saved conversation on the first standby with readable included allowance
+remaining and pay-as-you-go off. It keeps that account for the conversation until the plugin reloads or another switch
+is needed. Other conversations select independently. If no standby is eligible, the normal allowance refusal applies.
+An error received after submitting a prompt never triggers an automatic replay.

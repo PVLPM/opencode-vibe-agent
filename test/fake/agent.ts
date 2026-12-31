@@ -521,6 +521,7 @@ interface Script {
    */
   readonly activeModel?: string
   readonly account?: Record<string, unknown>
+  readonly accountByKey?: Readonly<Record<string, Record<string, unknown>>>
   readonly accountByModel?: Readonly<Record<string, Record<string, unknown>>>
   /**
    * The n-th `_account/read` of the script answers the n-th entry, and the last entry answers
@@ -1908,7 +1909,8 @@ async function handle(line: string): Promise<void> {
       return
     }
     case "_account/read": {
-      log({ ev: "recv", method, sessionId: params.sessionId, model: currentModel })
+      const byKey = script.accountByKey?.[process.env.MISTRAL_API_KEY ?? ""]
+      log({ ev: "recv", method, sessionId: params.sessionId, model: currentModel, accountFromKey: byKey !== undefined })
       if (script.switchOnAccount !== undefined && currentModel !== script.switchOnAccount) {
         currentModel = script.switchOnAccount
         currentThinking = models.find((model) => model.id === script.switchOnAccount)?.thinking?.[0]
@@ -1928,7 +1930,8 @@ async function handle(line: string): Promise<void> {
       reads += 1
       send({
         id,
-        result: byModel ??
+        result: byKey ??
+          byModel ??
           byRead ??
           script.account ?? {
             // The live 3.2.0 shape, with synthetic values: `planOffer` and `rateLimitAction`
