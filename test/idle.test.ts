@@ -393,13 +393,17 @@ describe("the turn after a retirement", () => {
     }
   })
 
-  test("reconnect leaves a session with an undelivered background result alone", async () => {
-    const h = harness({ turns: [[{ text: "one" }]] }, { idleTimeoutMs: 0 })
+  test.each([
+    ["while its worker is alive", 0, 1],
+    ["after its worker exits", 100, 0],
+  ] as const)("reconnect leaves a pending background result alone %s", async (_description, idleTimeoutMs, workers) => {
+    const h = harness({ turns: [[{ text: "one" }]] }, { idleTimeoutMs })
     try {
       expect((await h.settle({ prompt: userPrompt("one") })).error).toBeUndefined()
+      await waitFor(() => running() === workers || undefined, WAIT)
       enqueueResult(h)
       expect(await h.sessions.reconnect(SESSION)).toBe("busy")
-      expect(running()).toBe(1)
+      expect(running()).toBe(workers)
     } finally {
       await h.dispose()
     }

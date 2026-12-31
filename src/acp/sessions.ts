@@ -7356,9 +7356,8 @@ export class Sessions {
   /** Reopens just this conversation on the next turn, using a fresh credential read (§3.1, §5). */
   async reconnect(sessionID: string): Promise<"ready" | "busy" | "closed" | "unconfirmed"> {
     if (this.disposed || this.closed.has(sessionID)) return "closed"
+    if (this.busy(sessionID)) return "busy"
     const entry = this.entries.get(sessionID)
-    if (this.queues.has(sessionID) || entry?.closing !== undefined) return "busy"
-    if (entry?.child !== undefined && !this.idle(entry)) return "busy"
 
     // The spare can predate the credential change. This conversation skips it,
     // even if reopening the journal takes more than one attempt. A saved
@@ -7403,24 +7402,24 @@ export class Sessions {
   }
 
   /**
-   * Whether this session has nothing to do, which is what a retirement may not precede:
-   * no turn running and none waiting in its queue, no retired child still being torn
-   * down, no parked host-tool call, no open question, and no background notification
-   * waiting for the next request. Every one of those is work the session will come back
-   * to, and a parked call in particular has no deadline anywhere in this plugin (§4.6),
-   * so a retirement beside it would end the child the call was waiting on.
+   * A live or queued turn, a child still shutting down, a parked call (§4.6),
+   * an open question, or an undelivered background result counts as work even
+   * when there is no child. Both the idle clock and reconnect use this check.
    */
-  private idle(entry: Entry): boolean {
-    if (entry.child === undefined) return false
-    if (entry.live !== undefined || entry.closing !== undefined) return false
-    if (this.queues.has(entry.sessionID)) return false
+  private busy(sessionID: string): boolean {
+    const entry = this.entries.get(sessionID)
+    if (entry?.live !== undefined || entry?.closing !== undefined || this.queues.has(sessionID)) return true
     for (const park of this.parks.values()) {
-      if (park.sessionID === entry.sessionID) return false
+      if (park.sessionID === sessionID) return true
     }
     for (const pending of this.elicitations.values()) {
-      if (pending.sessionID === entry.sessionID) return false
+      if (pending.sessionID === sessionID) return true
     }
-    return [...(this.pendingWakes.get(entry.sessionID) ?? [])].every((id) => this.summarised.has(id))
+    return [...(this.pendingWakes.get(sessionID) ?? [])].some((id) => !this.summarised.has(id))
+  }
+
+  private idle(entry: Entry): boolean {
+    return entry.child !== undefined && !this.busy(entry.sessionID)
   }
 
   /**

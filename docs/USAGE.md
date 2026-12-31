@@ -86,6 +86,7 @@ the command alone, with no attachment or extra lines. Otherwise the model treats
 `/vibe-refresh-models` and `/vibe-reconnect` work with any model selected. After changing your saved Vibe credentials,
 run `/vibe-reconnect` in an idle conversation. It preserves the conversation, submits no prompt,
 and leaves other conversations open. If the session has work pending, run it again once that work finishes.
+If the worker could not be confirmed stopped, the next Vibe turn retries cleanup before starting a replacement.
 Changes to the plugin's `env` setting take effect after OpenCode reloads the plugin.
 
 Use OpenCode's own `/compact` to compact a session.
