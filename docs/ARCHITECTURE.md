@@ -99,6 +99,9 @@ the ACP client's filesystem and terminal capabilities (§3.1).
   `session/load`. This is also the only end a child gets after `opencode run`, which exits without deleting its session.
 - If that `session/load` fails, the turn starts a new Vibe session from a seed and one warning says so, because the
   plugin is what ended the child.
+- `/vibe-reconnect` uses the same teardown for an idle session. It refuses while that session has work to do and
+  replaces the shared spare, which may have started before the credential change. The next turn uses Vibe's usual
+  credential resolution in a fresh child and reopens the saved session. The command submits no prompt (§5).
 
 #### The spare
 
@@ -109,8 +112,8 @@ the ACP client's filesystem and terminal capabilities (§3.1).
   its connection or failed its handshake is never adopted.
 - A replacement is warmed right after an adoption. When a session spawns in another directory, the spare is closed and a
   new one is started for that directory once the old tree is gone, so an activation never holds two.
-- Nothing else starts a spare. One that fails is replaced only by the next real spawn, so a broken runtime is not
-  restarted in a loop.
+- An explicit reconnect also replaces an existing spare. A spare that fails is replaced only by the next real spawn,
+  so a broken runtime is not restarted in a loop.
 - The spare has the same `idleTimeout`, counted from when it takes the slot. Retiring one (`child.spare-idle-retired`)
   warms nothing.
 - A spare's updates, permission requests and questions are dropped until a session adopts it.

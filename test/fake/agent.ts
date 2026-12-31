@@ -1505,7 +1505,7 @@ async function handle(line: string): Promise<void> {
       turnActive = false
       const sessionId = String(params.sessionId)
       loads.set(sessionId, (loads.get(sessionId) ?? 0) + 1)
-      log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId })
+      log({ ev: "recv", method, cwd: params.cwd, mcpServers: params.mcpServers, sessionId, pid: process.pid })
       // The crash left this session's own turn active, and the load reports the session
       // with it still running (`vibe/app_server/session.py:392`).
       if (script.staleTurn !== undefined) {

@@ -35,6 +35,7 @@ import {
   PROVIDER_PACKAGE,
   ROUTE_HEADER,
   STORAGE_CATALOG,
+  RECONNECT_COMMAND,
   REFRESH_COMMAND,
   VIBE_COMMANDS,
   VIBE_NOT_INSTALLED,
@@ -493,6 +494,18 @@ export default Plugin.define({
         {
           run: () => refreshCatalogue(),
           raise: commandRaise(notifier),
+        },
+        async (sessionID) => {
+          const result = await sessions.reconnect(sessionID)
+          commandRaise(notifier)({
+            level: result === "unconfirmed" ? "error" : "warning",
+            message: {
+              ready: "The next Vibe turn will use a fresh process for this session.",
+              busy: "This Vibe session still has work pending. Run /vibe-reconnect again when it is idle.",
+              closed: "This Vibe session is closed.",
+              unconfirmed: "The previous Vibe process could not be confirmed stopped. The next Vibe turn will retry cleanup.",
+            }[result],
+          })
         },
       )
 
@@ -1457,6 +1470,7 @@ export function registerCommands(
   domain: CommandDomain,
   session: CommandSubmitter,
   refresh?: CommandRefresh,
+  reconnect?: (sessionID: string) => Promise<void>,
 ): Effect.Effect<void, never, Scope.Scope> {
   return domain
     .transform((draft) => {
@@ -1470,6 +1484,12 @@ export function registerCommands(
             Effect.promise(async () => {
               refresh.raise(catalogueNotice(await refresh.run()))
             }),
+        })
+      }
+      if (reconnect !== undefined) {
+        draft.add({
+          ...RECONNECT_COMMAND,
+          execute: ({ sessionID }) => Effect.promise(() => reconnect(sessionID)),
         })
       }
       for (const command of VIBE_COMMANDS) {

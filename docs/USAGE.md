@@ -78,11 +78,17 @@ The plugin also registers one skill, `vibe-agent-host-tools`, which tells the mo
 | `/vibe-reload` | Reloads Vibe's configuration, instructions and skills |
 | `/vibe-log` | Shows the path to the session's Vibe log |
 | `/vibe-refresh-models` | Looks for new Vibe models and says what changed |
+| `/vibe-reconnect` | Reopens this conversation in a fresh Vibe process on the next turn |
 
 The first four are sent to Vibe, so they need a Vibe model selected and at least one earlier message in the session. Send
 the command alone, with no attachment or extra lines. Otherwise the model treats it as ordinary text.
 
-`/vibe-refresh-models` works with any model selected. Use OpenCode's own `/compact` to compact a session.
+`/vibe-refresh-models` and `/vibe-reconnect` work with any model selected. After changing your saved Vibe credentials,
+run `/vibe-reconnect` in an idle conversation. It preserves the conversation, submits no prompt, and leaves other
+conversations open. If the session has work pending, run it again once that work finishes. Changes to the plugin's
+`env` setting take effect after OpenCode reloads the plugin.
+
+Use OpenCode's own `/compact` to compact a session.
 
 ## Images
 

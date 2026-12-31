@@ -7348,6 +7348,29 @@ export class Sessions {
 
   // --------------------------------------------------------------- retirement
 
+  /** Reopens just this conversation on the next turn, using a fresh credential read (§3.1, §5). */
+  async reconnect(sessionID: string): Promise<"ready" | "busy" | "closed" | "unconfirmed"> {
+    if (this.disposed || this.closed.has(sessionID)) return "closed"
+    const entry = this.entries.get(sessionID)
+    if (this.queues.has(sessionID) || entry?.closing !== undefined) return "busy"
+    if (entry?.child !== undefined && !this.idle(entry)) return "busy"
+
+    // The prestarted child can also predate the change. Remove it from the adoption
+    // slot before ending the session's child, so the next turn cannot pick it up.
+    const spare = this.spare
+    if (spare !== undefined) {
+      this.stopSpareIdle(spare)
+      this.spare = undefined
+      this.displace(spare, spare.cwd)
+    }
+
+    if (entry?.child !== undefined) {
+      this.note("child.reconnect", { sessionID })
+      await this.retire(entry, "graceful", true)
+    }
+    return entry?.unconfirmed === undefined ? "ready" : "unconfirmed"
+  }
+
   /**
    * Reconsiders this session's idle clock (ARCHITECTURE §3.1): armed when it has nothing
    * to do, cleared when it has. An armed clock is restarted rather than joined, because

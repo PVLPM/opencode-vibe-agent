@@ -134,6 +134,11 @@ export const REFRESH_COMMAND = {
   description: "Discover the installed Vibe runtime's models again, and say what changed",
 }
 
+export const RECONNECT_COMMAND = {
+  name: "vibe-reconnect",
+  description: "Reconnect this Vibe session after changing credentials",
+}
+
 /**
  * What a registered command submits: `/<name>`, then the arguments typed after it when
  * there are any. Vibe reads a command out of a prompt only when the prompt opens with
