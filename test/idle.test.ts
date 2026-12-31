@@ -22,6 +22,7 @@ import type { FormBridge } from "../src/acp/forms.ts"
 import { compactionAnswer } from "../src/plugin.ts"
 import { running } from "../src/runtime/process.ts"
 import {
+  alive,
   conversation,
   harness,
   text,
@@ -183,6 +184,7 @@ describe("a session with nothing to do", () => {
     // The second turn begins with the first turn's clock still running.
     const live = h.driveLive({ prompt: conversation("one", "two") })
     await waitFor(() => (h.prompts().length === 2 ? true : undefined), WAIT)
+    expect(await h.sessions.reconnect(SESSION)).toBe("busy")
 
     // Past the deadline the first turn's end set, while this one is still working.
     await pause(400)
@@ -334,7 +336,7 @@ describe("a session with nothing to do", () => {
 })
 
 describe("the turn after a retirement", () => {
-  test("reconnect replaces the session child and prestarted spare, then loads the saved session", async () => {
+  test("reconnect replaces the session child, skips the spare, and loads the saved session", async () => {
     const h = harness({ turns: [[{ text: "one" }], [{ text: "two" }]] }, { idleTimeoutMs: 0 })
     try {
       h.sessions.warm(h.cwd)
@@ -355,7 +357,22 @@ describe("the turn after a retirement", () => {
       expect(loaded[0]?.sessionId).toBe(created[0]?.sessionId)
       expect(loaded[0]?.pid).toBeNumber()
       expect([oldChild?.pid, oldSpare?.pid]).not.toContain(loaded[0]?.pid)
+      expect(started(h)).toBe(3)
+      expect(alive(Number(oldSpare?.pid))).toBe(true)
       expect(h.prompts().map(withoutNote).at(-1)).toBe("<user>\ntwo\n</user>")
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("reconnect reports when the conversation has no saved Vibe session", async () => {
+    const h = harness({ turns: [[{ text: "one" }]] }, { idleTimeoutMs: 0 })
+    try {
+      h.sessions.warm(h.cwd)
+      expect(await h.sessions.reconnect(SESSION)).toBe("no-session")
+      expect((await h.settle({ prompt: userPrompt("one") })).error).toBeUndefined()
+      expect(h.events.filter((entry) => entry.event === "child.adopted")).toHaveLength(1)
+      expect(h.events.filter((entry) => entry.event === "child.started")).toHaveLength(0)
     } finally {
       await h.dispose()
     }

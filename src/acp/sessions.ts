@@ -1014,6 +1014,8 @@ interface Spare {
   readonly cwd: string
   /** The handshake, awaited by the adopter instead of a second process being started. */
   readonly ready: Promise<void>
+  /** Conversations that requested a worker newer than this spare (§3.1). */
+  readonly reconnecting: Set<string>
   /**
    * The clock this spare sits on while it waits (§3.1), cleared the moment the slot stops being
    * a spare's — adopted, displaced, exited or disposed. An idle spare is one process per
@@ -4711,7 +4713,7 @@ export class Sessions {
         })
         void this.endSpare(held)
       })
-      spare = { client, cwd: place, ready }
+      spare = { client, cwd: place, ready, reconnecting: new Set() }
       this.spare = spare
       this.armSpareIdle(spare)
       this.note("child.warmed", { cwd: place })
@@ -4781,6 +4783,7 @@ export class Sessions {
   private async adopt(entry: Entry, live: Live): Promise<AcpClient | undefined> {
     const spare = this.spare
     if (spare === undefined || !sameDirectory(spare.cwd, entry.cwd)) return undefined
+    if (spare.reconnecting.has(entry.sessionID)) return undefined
     // It is this entry's child from here: a fence during the handshake retires it with
     // `entry.child`, exactly as it retires a freshly spawned one. The child is a session's from
     // here too, so the spare's clock stops before the handshake is awaited.
@@ -7349,26 +7352,21 @@ export class Sessions {
   // --------------------------------------------------------------- retirement
 
   /** Reopens just this conversation on the next turn, using a fresh credential read (§3.1, §5). */
-  async reconnect(sessionID: string): Promise<"ready" | "busy" | "closed" | "unconfirmed"> {
+  async reconnect(sessionID: string): Promise<"ready" | "busy" | "closed" | "no-session" | "unconfirmed"> {
     if (this.disposed || this.closed.has(sessionID)) return "closed"
     const entry = this.entries.get(sessionID)
     if (this.queues.has(sessionID) || entry?.closing !== undefined) return "busy"
-    if (entry?.child !== undefined && !this.idle(entry)) return "busy"
+    if (entry?.vibeSessionId === undefined) return "no-session"
+    if (entry.child !== undefined && !this.idle(entry)) return "busy"
 
-    // The prestarted child can also predate the change. Remove it from the adoption
-    // slot before ending the session's child, so the next turn cannot pick it up.
-    const spare = this.spare
-    if (spare !== undefined) {
-      this.stopSpareIdle(spare)
-      this.spare = undefined
-      this.displace(spare, spare.cwd)
-    }
-
-    if (entry?.child !== undefined) {
+    // The spare can predate the credential change. This conversation skips it,
+    // even if reopening the journal takes more than one attempt.
+    this.spare?.reconnecting.add(sessionID)
+    if (entry.child !== undefined) {
       this.note("child.reconnect", { sessionID })
       await this.retire(entry, "graceful", true)
     }
-    return entry?.unconfirmed === undefined ? "ready" : "unconfirmed"
+    return entry.unconfirmed === undefined ? "ready" : "unconfirmed"
   }
 
   /**

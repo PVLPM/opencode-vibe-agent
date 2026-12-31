@@ -503,6 +503,7 @@ export default Plugin.define({
               ready: "The next Vibe turn will use a fresh process for this session.",
               busy: "This Vibe session still has work pending. Run /vibe-reconnect again when it is idle.",
               closed: "This Vibe session is closed.",
+              "no-session": "This conversation has no Vibe session open in this OpenCode process.",
               unconfirmed: "The previous Vibe process could not be confirmed stopped. The next Vibe turn will retry cleanup.",
             }[result],
           })
