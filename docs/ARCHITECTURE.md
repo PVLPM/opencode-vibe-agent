@@ -99,6 +99,9 @@ the ACP client's filesystem and terminal capabilities (§3.1).
   `session/load`. This is also the only end a child gets after `opencode run`, which exits without deleting its session.
 - If that `session/load` fails, the turn starts a new Vibe session from a seed and one warning says so, because the
   plugin is what ended the child.
+- `/vibe-reconnect` uses the same teardown for an idle session. It refuses while that session has work to do and
+  makes the session skip the shared spare, which may have started before the credential change. The next turn uses
+  Vibe's usual credential resolution in a fresh child and reopens the saved session. The command submits no prompt (§5).
 
 #### The spare
 

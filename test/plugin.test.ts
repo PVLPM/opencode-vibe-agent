@@ -971,6 +971,24 @@ describe("the Vibe commands", () => {
   })
 })
 
+test("the reconnect command targets the invoking session without submitting a prompt", async () => {
+  const { domain, added } = recordingCommands()
+  const { submitter, submitted } = recordingPrompt()
+  const requested: string[] = []
+  await Effect.runPromise(
+    Effect.scoped(
+      registerCommands(domain, submitter, undefined, async (sessionID) => {
+        requested.push(sessionID)
+      }),
+    ),
+  )
+  const entry = added.find((command) => command.name === "vibe-reconnect")
+  if (entry === undefined) throw new Error("vibe-reconnect was not registered")
+  await Effect.runPromise(entry.execute({ sessionID: "session-2", prompt: { text: "" }, delivery: "steer" }))
+  expect(requested).toEqual(["session-2"])
+  expect(submitted).toEqual([])
+})
+
 describe("the catalogue command", () => {
   /** A refresh the plugin would hand the command, and what the command raised with it. */
   interface RecordedRefresh {

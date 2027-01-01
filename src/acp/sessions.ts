@@ -1022,6 +1022,8 @@ interface Spare {
   readonly cwd: string
   /** The handshake, awaited by the adopter instead of a second process being started. */
   readonly ready: Promise<void>
+  /** Conversations that requested a worker newer than this spare (§3.1). */
+  readonly reconnecting: Set<string>
   /**
    * The clock this spare sits on while it waits (§3.1), cleared the moment the slot stops being
    * a spare's — adopted, displaced, exited or disposed. An idle spare is one process per
@@ -4548,7 +4550,8 @@ export class Sessions {
     // A spare warmed for this very directory is this entry's child, already contained
     // and already initializing: adopting it is what the pre-start is for (§3.1). A branch
     // operation runs with no turn, so it spawns its own child rather than adopting one.
-    if (live !== undefined) {
+    const bypassSpare = this.spare?.reconnecting.has(entry.sessionID) === true
+    if (live !== undefined && !bypassSpare) {
       const adopted = await this.adopt(entry, live)
       if (adopted !== undefined) return adopted
     }
@@ -4584,11 +4587,13 @@ export class Sessions {
     entry.forms = this.settledForms(entry, client, forms)
     // The child is established, so this turn's directory is where this instance is serving: the
     // idle spare follows it (§3.1). Never before that point — a spare warmed beside a spawn that
-    // then fails its handshake would be a second process next to a refusal — and never for an
-    // instance nobody asked for one. The directory is kept even when no spare is wanted yet: the
-    // plugin's own ask can arrive long after, and it must then warm this place.
-    this.spawned = entry.cwd
-    this.followSpare(entry.cwd)
+    // then fails its handshake would be a second process next to a refusal. A reconnect keeps
+    // the unassigned worker where it is for other conversations. Otherwise the directory is
+    // kept even when no spare is wanted yet: a deferred ask will warm this place.
+    if (!bypassSpare) {
+      this.spawned = entry.cwd
+      this.followSpare(entry.cwd)
+    }
     return client
   }
 
@@ -4732,7 +4737,7 @@ export class Sessions {
         })
         void this.endSpare(held)
       })
-      spare = { client, cwd: place, ready }
+      spare = { client, cwd: place, ready, reconnecting: new Set() }
       this.spare = spare
       this.armSpareIdle(spare)
       this.note("child.warmed", { cwd: place })
@@ -7419,6 +7424,23 @@ export class Sessions {
 
   // --------------------------------------------------------------- retirement
 
+  /** Reopens just this conversation on the next turn, using a fresh credential read (§3.1, §5). */
+  async reconnect(sessionID: string): Promise<"ready" | "busy" | "closed" | "unconfirmed"> {
+    if (this.disposed || this.closed.has(sessionID)) return "closed"
+    if (this.busy(sessionID)) return "busy"
+    const entry = this.entries.get(sessionID)
+
+    // The spare can predate the credential change. This conversation skips it,
+    // even if reopening the journal takes more than one attempt. A saved
+    // conversation may have no entry until it first runs in this activation.
+    this.spare?.reconnecting.add(sessionID)
+    if (entry?.child !== undefined) {
+      this.note("child.reconnect", { sessionID })
+      await this.retire(entry, "graceful", true)
+    }
+    return entry?.unconfirmed === undefined ? "ready" : "unconfirmed"
+  }
+
   /**
    * Reconsiders this session's idle clock (ARCHITECTURE §3.1): armed when it has nothing
    * to do, cleared when it has. An armed clock is restarted rather than joined, because
@@ -7451,24 +7473,24 @@ export class Sessions {
   }
 
   /**
-   * Whether this session has nothing to do, which is what a retirement may not precede:
-   * no turn running and none waiting in its queue, no retired child still being torn
-   * down, no parked host-tool call, no open question, and no background notification
-   * waiting for the next request. Every one of those is work the session will come back
-   * to, and a parked call in particular has no deadline anywhere in this plugin (§4.6),
-   * so a retirement beside it would end the child the call was waiting on.
+   * A live or queued turn, a child still shutting down, a parked call (§4.6),
+   * an open question, or an undelivered background result counts as work even
+   * when there is no child. Both the idle clock and reconnect use this check.
    */
-  private idle(entry: Entry): boolean {
-    if (entry.child === undefined) return false
-    if (entry.live !== undefined || entry.closing !== undefined) return false
-    if (this.queues.has(entry.sessionID)) return false
+  private busy(sessionID: string): boolean {
+    const entry = this.entries.get(sessionID)
+    if (entry?.live !== undefined || entry?.closing !== undefined || this.queues.has(sessionID)) return true
     for (const park of this.parks.values()) {
-      if (park.sessionID === entry.sessionID) return false
+      if (park.sessionID === sessionID) return true
     }
     for (const pending of this.elicitations.values()) {
-      if (pending.sessionID === entry.sessionID) return false
+      if (pending.sessionID === sessionID) return true
     }
-    return [...(this.pendingWakes.get(entry.sessionID) ?? [])].every((id) => this.summarised.has(id))
+    return [...(this.pendingWakes.get(sessionID) ?? [])].some((id) => !this.summarised.has(id))
+  }
+
+  private idle(entry: Entry): boolean {
+    return entry.child !== undefined && !this.busy(entry.sessionID)
   }
 
   /**
