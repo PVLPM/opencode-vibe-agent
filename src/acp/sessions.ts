@@ -2141,7 +2141,8 @@ export class Sessions {
    * without one is `missing-summary`; a failed call is `failed`; neither is reported as an
    * empty summary. An aborted hook sends `session/cancel` and answers `interrupted`, so the
    * caller stores the deterministic fallback instead of waiting on a compaction nobody
-   * reads. The signal is the only way out: there is no deadline.
+   * reads. The signal ends an abandoned hook early; otherwise the `compact` limit bounds the
+   * `/compact` itself (§3.1).
    */
   async compact(
     sessionID: string,
@@ -2237,8 +2238,8 @@ export class Sessions {
           // Returning a summary that already arrived would release the queue while the
           // `/compact` still runs, so a turn queued behind it can meet the orphan-refusal
           // backoff and its trailing updates are read by no capture. A child that ignores
-          // the cancel is retired at the containment bound; that bound is containment, not a
-          // deadline on `/compact`, and the summary that already arrived is still used.
+          // the cancel is retired at the containment bound, which is containment alone; the
+          // summary that already arrived is still used.
           if (!(await settles(prompt, this.options.cancelSettleMs ?? CANCEL_SETTLE_MS))) {
             await this.retire(entry, "immediate")
           }
@@ -2251,6 +2252,9 @@ export class Sessions {
         // even when the hook was interrupted after the summary reached the capture.
         const captured = this.compactedSummary(entry, capture, messages)
         if (captured !== undefined) return captured
+        // The timed-out `/compact` may still have finished on disk, so the reloaded session
+        // may have lost the block the first prompt carried (§3.2).
+        if (error instanceof StepTimeout) this.forgetSystem(entry, "reopened")
         if (signal?.aborted) return { reason: "interrupted" }
         this.note("session.compact.failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
         return { reason: "failed", detail: sanitize(error, 300) }
@@ -4048,6 +4052,9 @@ export class Sessions {
     } catch (error) {
       if (error instanceof StepTimeout) {
         entry.mirrorTimedOut = checkpoint
+        // The timed-out `/compact` may still have finished on disk, so the reloaded session
+        // may have lost the block the first prompt carried (§3.2).
+        this.forgetSystem(entry, "reopened")
         throw error
       }
       this.note("session.compact.failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })

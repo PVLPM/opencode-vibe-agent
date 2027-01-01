@@ -192,6 +192,14 @@ async function continued(): Promise<Harness> {
   return h
 }
 
+/** After a `/compact` past its limit ended the child, the next turn continues in a new one. */
+async function continuesAfterTimeout(h: Harness): Promise<void> {
+  expect(await waitFor(() => (running() === 0 ? true : undefined))).toBe(true)
+  const next = await h.settle({ prompt: conversation(CHECKPOINT, "two") })
+  expect(next.error).toBeUndefined()
+  expect(text(next.parts)).toBe("b")
+}
+
 describe("the summary", () => {
   test("names the objective and the last requests, and never nests a checkpoint", () => {
     const summary = compactSummary([
@@ -524,16 +532,41 @@ describe("answering the compaction", () => {
     )
     expect(h.events.some((entry) => entry.event === "session.compacted")).toBe(false)
     expect(stored(h)?.vibeSessionId).toBe(id!)
-    expect(await waitFor(() => (running() === 0 ? true : undefined))).toBe(true)
+    await continuesAfterTimeout(h)
 
     // The saved session is loaded in the new child, not replaced.
-    const next = await h.settle({ prompt: conversation(CHECKPOINT, "two") })
-    expect(next.error).toBeUndefined()
-    expect(text(next.parts)).toBe("b")
     expect(children(h)).toBe(2)
     expect(requests(h, "session/new")).toHaveLength(1)
     expect(requests(h, "session/load")).toMatchObject([{ sessionId: id }])
     expect(stored(h)?.vibeSessionId).toBe(id!)
+    await h.dispose()
+  }, 30_000)
+
+  test("a /compact whose summary arrived before its limit still answers with it", async () => {
+    let compactions = 0
+    const h = harness(
+      {
+        turns: [[{ text: "a" }], [{ text: "b" }]],
+        compact: { summary: "Vibe remembered one.", holdAfterSummary: true },
+      },
+      {
+        limit: (step) => {
+          if (step !== "compact") return undefined
+          compactions += 1
+          return compactions === 1 ? TIGHT : undefined
+        },
+      },
+    )
+    await h.drive({ prompt: userPrompt("one") })
+    const event = await compacted(h, said("one"))
+    // The summary crossed the wire before the limit, so the hook keeps it as a compaction.
+    expect(event.result?.summary).toBe("Vibe remembered one.")
+    expect(h.events.filter((entry) => entry.event === "session.compacted")).toHaveLength(1)
+    expect(h.events.some((entry) => entry.event === "session.compact.failed")).toBe(false)
+    // The timed-out child is gone; the next turn continues the saved session in a new one.
+    await continuesAfterTimeout(h)
+    expect(h.prompts().filter((prompt) => prompt === "/compact")).toHaveLength(1)
+    expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
     await h.dispose()
   }, 30_000)
   // Two ways a runtime can finish without a usable summary: it omits the completed update,
@@ -761,6 +794,8 @@ describe("a mirror over the compact limit", () => {
     expect(withoutNote(prompts.at(-1))).toBe("<user>\ntwo\n</user>")
     expect(requests(h, "session/new")).toHaveLength(1)
     expect(requests(h, "session/load")).toMatchObject([{ sessionId: id }])
+    // The timed-out mirror did not compact Vibe or count as one.
+    expect(h.events.filter((entry) => entry.event === "session.compacted")).toHaveLength(0)
     await h.dispose()
   }, 30_000)
 
@@ -814,6 +849,20 @@ describe("a mirror over the compact limit", () => {
     expect(children(h)).toBe(4)
     expect(h.prompts().filter((prompt) => prompt === "/compact")).toHaveLength(1)
     expect(withoutNote(h.prompts().at(-1))).toBe("<user>\ntwo\n</user>")
+    expect(h.events.filter((entry) => entry.event === "session.compacted")).toHaveLength(0)
+    await h.dispose()
+  }, 30_000)
+
+  test("an ordinary prompt held past the compact limit still answers", async () => {
+    const h = harness(
+      { turns: [[{ text: "a" }]], delayMs: { "session/prompt": 1_200 } },
+      { limit: (step) => (step === "compact" ? TIGHT : undefined) },
+    )
+    const result = await h.settle({ prompt: userPrompt("one") })
+    // The compact limit bounds a `/compact`; an ordinary message is held past it and completes.
+    expect(result.error).toBeUndefined()
+    expect(text(result.parts)).toBe("a")
+    expect(children(h)).toBe(1)
     await h.dispose()
   }, 30_000)
 })

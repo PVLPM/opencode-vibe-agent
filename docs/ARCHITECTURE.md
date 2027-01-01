@@ -270,8 +270,9 @@ configuration `AGENTS.md`. The seed is rendered after the session opens, so the 
 #### Sending the system block again
 
 - The block is sent again when its hash changes, as after an agent switch, or when Vibe has compacted since it was sent
-  (§3.3). It then opens with `This block replaces the earlier one sent in this session.` Tool names in the note are
-  sorted, so a reordered list is not a change.
+  (§3.3), including a `/compact` that reached its limit and may have finished on disk. It then opens with `This block
+  replaces the earlier one sent in this session.` Tool names in the note are sorted, so a reordered list is not a
+  change.
 - A re-send merges all system messages into one block. A seed renders one block per system message.
 - A command prompt carries no block, and a prompt with no user message is refused rather than sent as a block alone. The
   next prompt that can carry the block does.
@@ -326,8 +327,9 @@ The `compaction` hook answers before OpenCode builds a model request:
   whose version did not parse get a deterministic fallback instead: the first ask, the latest asks and any earlier
   checkpoint's summary, all bounded. No history is lost, and a compaction without text raises one warning.
 - A `/compact` past the `compact` limit ends the child and is answered like a failed compaction, with the fallback
-  summary; the next turn loads the saved session in a new child (§3.1). An interrupted hook sends `session/cancel` and
-  answers once the prompt settles or the child is retired. A summary that arrived before the interrupt is still used.
+  summary; the next turn loads the saved session in a new child (§3.1) and carries the system block again (§3.2), since
+  the timed-out `/compact` may still have finished on disk. An interrupted hook sends `session/cancel` and answers once
+  the prompt settles or the child is retired. A summary that arrived before the interrupt or the limit is still used.
 
 OpenCode also runs the hook in the background to prepare a summary early, and the hook cannot tell the two apart. The
 plugin keeps the last summary with the messages it covered:
@@ -340,8 +342,8 @@ plugin keeps the last summary with the messages it covered:
 A checkpoint the hook did not serve through Vibe is mirrored on the next turn: `/compact` is sent once before the
 prompt, while Vibe still holds the history the checkpoint describes. If Vibe refuses it, the turn after that tries
 again. A mirror past the `compact` limit ends the child and uses the message's one restart (§3.1): the restarted child
-sends the message without a second `/compact`, and the same checkpoint is not mirrored again in this process. If that
-restart was already used, the message fails unsent.
+sends the message without a second `/compact`, and the same checkpoint is not mirrored again in this process. The
+retried prompt carries the system block again (§3.2). If that restart was already used, the message fails unsent.
 
 #### Vibe compacts by itself
 

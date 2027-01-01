@@ -1,5 +1,5 @@
-// One restart per message (ARCHITECTURE §3.1): a start, load or settings step past its limit
-// ends the child and the message is prepared once more; a second limit fails it. Every case
+// One restart per message (ARCHITECTURE §3.1): a start, load, settings or compact step past its
+// limit ends the child and the message is prepared once more; a second limit fails it. Every case
 // counts the children started and the prompts sent.
 //
 // Every hang is unconditional. A limit is short only for a request that is hung, and long enough

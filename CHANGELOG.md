@@ -15,9 +15,11 @@ All notable changes to this project are documented here. The format follows
   Vibe, loading and changing a setting are then tried once more, and so is a message whose mirroring `/compact`
   reached the limit: it is prepared again and sent without the mirror. A second limit fails the message, unsent, with
   an error naming the setting. A `/compact` that OpenCode's own compaction asked for is answered with the plugin's
-  fallback summary instead, and the next turn continues the saved session in a new process. The saved session is
-  kept, except when an undo reaches a limit: the conversation then continues in a new Vibe session with the history
-  OpenCode shows. Set the limits in `timeouts` in `vibe-agent.json`; a change applies without a restart.
+  fallback summary instead, and the next turn continues the saved session in a new process. A summary that reached
+  the hook before the limit is still used, and a prompt after a timed-out `/compact` sends the `<opencode-system>`
+  block again because Vibe may have finished the compaction. The saved session is kept, except when an undo reaches
+  a limit: the conversation then continues in a new Vibe session with the history OpenCode shows. Set the limits in
+  `timeouts` in `vibe-agent.json`; a change applies without a restart.
 
 ### Fixed
 

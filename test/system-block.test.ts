@@ -487,6 +487,61 @@ describe("the system block after a Vibe compaction", () => {
     expect(sent.at(-1)!.startsWith(REOPENED)).toBe(true)
     await h.dispose()
   })
+
+  /** A `compact` limit reached once: the first `/compact` times out, the next has no limit. */
+  function compactLimitOnce(ms: number): (step: string) => number | undefined {
+    let hit = false
+    return (step) => {
+      if (step !== "compact" || hit) return undefined
+      hit = true
+      return ms
+    }
+  }
+
+  /** The seed's `/compact` timed out without compacting, leaving the block possibly lost. */
+  async function seededThenTimedOut(h: Harness): Promise<void> {
+    await h.drive({ prompt: request(SYSTEM, "one") })
+    await compacted(h, "one")
+    expect(h.events.some((entry) => entry.event === "session.compacted")).toBe(false)
+  }
+
+  /** The prompt at `index` sends the block again; the one after it carries none. */
+  function expectBlockResentAfterLimit(h: Harness, index: number): void {
+    const sent = h.prompts()
+    expect(sent[index]!.startsWith(REOPENED)).toBe(true)
+    expect(sent[index]).toContain(SYSTEM)
+    expect(sent[index]!.endsWith("<user>\ntwo\n</user>")).toBe(true)
+    expect(sent[index + 1]).toBe("<user>\nthree\n</user>")
+    expect(resent(h)).toEqual([{ reason: "changed", replaces: true }])
+  }
+
+  test("a /compact that reached its limit sends the block again on the next prompt", async () => {
+    const h = harness(
+      { hangOnce: ["session/prompt=/compact"], turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]] },
+      { limit: compactLimitOnce(500) },
+    )
+    await seededThenTimedOut(h)
+    await h.drive({ prompt: request(SYSTEM, "one", "two") })
+    await h.drive({ prompt: request(SYSTEM, "one", "two", "three") })
+    // The timed-out `/compact` may still have compacted on disk, so the next prompt carries the block.
+    expectBlockResentAfterLimit(h, 2)
+    await h.dispose()
+  }, 30_000)
+
+  test("a mirror that reached its limit sends the block again with the retried message", async () => {
+    const checkpoint = "<conversation-checkpoint>\nEarlier work.\n</conversation-checkpoint>"
+    const h = harness(
+      { hang: ["session/prompt=/compact"], turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]] },
+      { compaction: false, limit: compactLimitOnce(500) },
+    )
+    await seededThenTimedOut(h)
+    await h.drive({ prompt: request(SYSTEM, checkpoint, "two") })
+    await h.drive({ prompt: request(SYSTEM, checkpoint, "two", "three") })
+    expect(h.prompts()[1]).toBe("/compact")
+    // The retried message carries the block: the mirror that timed out may have dropped it.
+    expectBlockResentAfterLimit(h, 2)
+    await h.dispose()
+  }, 30_000)
 })
 
 describe("a session whose requests carry no system message", () => {
