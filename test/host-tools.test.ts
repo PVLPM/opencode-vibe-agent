@@ -71,7 +71,6 @@ import {
   systemPrompt,
   userPrompt,
   waitFor,
-  alive,
   type Harness,
   type HarnessOptions,
   type LiveTurn,
@@ -1881,38 +1880,38 @@ ${SYSTEM}`)])
     await h.dispose()
   })
 
-  test("a bridge whose pipe the plugin closed is spawned again, and the next call runs", async () => {
+  // Vibe discovers the tools on one connection and closes it, then calls on another that it never
+  // replaces: losing that one costs the child every later call (§4.6).
+  test.each([
+    { how: "its calling pipe closed", called: true, kill: false, children: 2 },
+    { how: "its calling bridge process died", called: true, kill: true, children: 2 },
+    { how: "the connection that carried no call closed", called: false, kill: false, children: 1 },
+  ])("the turn after $how runs on child $children", async ({ called, kill, children }) => {
     const read = { call: { id: "c", tool: `${BRIDGE_PREFIX}.read`, input: {} } }
-    const h = harness(
-      {
-        turns: [
-          [{ text: "one" }],
-          [read, { permission: { id: "c" } }, { mcpCall: { tool: "read", input: {} } }, { text: "read" }],
-        ],
-      },
-      { hostTools: [] },
-    )
+    const calling = [read, { permission: { id: "c" } }, { mcpCall: { tool: "read", input: {} } }, { text: "read" }]
+    const h = harness({ turns: [called ? calling : [{ text: "one" }], [{ text: "two" }]] }, { hostTools: [] })
     await h.ready()
     try {
       const tools = [tool("read")]
-      expect((await h.settle({ prompt: systemPrompt(SYSTEM, "one"), tools })).error).toBeUndefined()
-      // The plugin's own end of the pipe, which is what closes under a live bridge.
-      for (const socket of h.sessions["bridge"]!["sockets"]) socket.destroy()
-      const pid = Number(h.entries("mcp-spawn")[0]!.pid)
-      await waitFor(() => (alive(pid) ? undefined : true))
-      const turn = h.driveLive({ prompt: conversation("one", "two"), tools })
-      const toolCallId = await parked(turn)
-      h.sessions.toolSettled({ sessionID: "session-1", toolCallId, content: [{ type: "text", text: "contents" }] })
-      const next = await h.settle({
-        prompt: continuation("two", toolCallId, { type: "text", value: "contents" }),
-        tools,
-      })
-      expect(next.error).toBeUndefined()
-      await turn.done
-      expect(h.entries("mcp-spawn")).toHaveLength(2)
-      expect(h.events.filter((entry) => entry.event === "tools.advertised")).toHaveLength(2)
-      await waitFor(() => h.entries("mcp-result")[0])
-      expect(h.entries("mcp-result")[0]!.result).toEqual({ content: [{ type: "text", text: "contents" }] })
+      if (called) {
+        const turn = h.driveLive({ prompt: systemPrompt(SYSTEM, "one"), tools })
+        const toolCallId = await parked(turn)
+        h.sessions.toolSettled({ sessionID: "session-1", toolCallId, content: [{ type: "text", text: "contents" }] })
+        const rest = continuation("one", toolCallId, { type: "text", value: "contents" })
+        expect((await h.settle({ prompt: rest, tools })).error).toBeUndefined()
+        await turn.done
+      } else {
+        expect((await h.settle({ prompt: systemPrompt(SYSTEM, "one"), tools })).error).toBeUndefined()
+      }
+      const sockets = h.sessions["bridge"]!["sockets"]
+      if (kill) process.kill(Number(h.entries("mcp-spawn")[0]!.pid))
+      else for (const socket of sockets) socket.destroy()
+      await waitFor(() => (sockets.size === 0 ? true : undefined))
+      expect((await h.settle({ prompt: conversation("one", "two"), tools })).error).toBeUndefined()
+      // A second child loads the same Vibe session and has a bridge of its own.
+      expect(h.entries("mcp-spawn")).toHaveLength(children)
+      expect(h.events.filter((entry) => entry.event === "session.loaded")).toHaveLength(children - 1)
+      expect(h.events.filter((entry) => entry.event === "tools.advertised")).toHaveLength(children)
     } finally {
       await h.dispose()
     }

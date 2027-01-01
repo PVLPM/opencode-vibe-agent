@@ -762,6 +762,10 @@ interface Entry {
    * child clears it, and a load that fails after one of those keeps its refusal.
    */
   idleRetired?: true
+  /** The connection Vibe makes this child's calls on (§4.6), known once it has carried one. */
+  caller?: BridgeTransport["id"]
+  /** That connection closed (§4.6): the child has no tools, so the next turn opens a new one. */
+  bridgeLost?: true
   /**
    * A retirement whose tree could not be confirmed gone (§3.5). Nothing new starts
    * beside it: the next turn retries the teardown and refuses while it still cannot
@@ -1882,8 +1886,8 @@ export class Sessions {
   private bridge?: Bridge
   /**
    * Sessions whose bridge has said hello (§4.6): the pipe is bound and the tool list handed
-   * over. Kept while the child lives, because a reopened session reuses that child's bridge,
-   * and one that exits is started again at Vibe's next call: a hello is not waited for twice.
+   * over. Kept while the child lives: Vibe closes the connection it discovered the tools on and
+   * opens another at its first call, and a hello is not waited for twice.
    */
   private readonly hellos = new Set<string>()
   /** The one turn of a session waiting on that hello, so it stops waiting when it arrives. */
@@ -4046,6 +4050,10 @@ export class Sessions {
       // The abort may have arrived while that lineage teardown held the turn: an
       // aborted turn never spawns, so the wait is followed by a fresh check.
       if (live.fenced.value) throw cancelled()
+      // Vibe never starts a stdio server again once its connection is gone, so a child without
+      // its bridge has no tools for good: the session moves to a new one. The plugin ends this
+      // child itself, as the idle clock does, so a load Vibe refuses recovers on a seed (§4.6).
+      if (entry.bridgeLost === true) await this.retire(entry, "graceful", true)
       let client = await this.connection(entry, live)
       let opened: SessionResponse
       try {
@@ -6037,6 +6045,7 @@ export class Sessions {
   private onBridgeCall(sessionID: string, call: BridgeCall, transport: BridgeTransport): void {
     const entry = this.entries.get(sessionID)
     const live = entry?.live
+    if (entry !== undefined) entry.caller = transport.id
     const name = JSON.stringify(call.tool)
     if (this.bridge === undefined || !this.advertised(sessionID).some((tool) => tool.name === call.tool)) {
       this.refuseCall(
@@ -6493,6 +6502,14 @@ export class Sessions {
   private onBridgeClose(transport: BridgeTransport): void {
     for (const park of [...this.parks.values()]) {
       if (park.transport.id === transport.id) this.onAbandon(park, "client_disconnect")
+    }
+    // Only the connection that carried a call counts: Vibe closes the one it discovered the
+    // tools on as a matter of course, and a retirement forgets the child's before it closes.
+    for (const entry of this.entries.values()) {
+      if (entry.caller !== transport.id) continue
+      entry.caller = undefined
+      entry.bridgeLost = true
+      this.note("bridge.lost", { sessionID: entry.sessionID })
     }
   }
 
@@ -7497,6 +7514,8 @@ export class Sessions {
     this.hellos.delete(entry.sessionID)
     this.wakeHello(entry.sessionID)
     entry.idleRetired = idle ? true : undefined
+    entry.caller = undefined
+    entry.bridgeLost = undefined
     const client = entry.child
     if (!client) return entry.closing ?? Promise.resolve()
     entry.child = undefined

@@ -14,8 +14,8 @@ All notable changes to this project are documented here. The format follows
   ended the reply with no error, also for the agent that started a Vibe subagent. The next request now fails with it.
 - **A tool bridge that fails to connect no longer refuses every later turn.** That turn is refused with the cause, and
   the next one starts a new Vibe process.
-- **A dropped bridge connection no longer costs a session its tools.** The bridge stayed up and refused every later call.
-  It now exits, and Vibe starts a new one at the next call.
+- **A dropped bridge connection no longer costs a session its tools.** Every later call was refused.
+  The next turn now continues the same Vibe session in a new process, also when the bridge process itself died.
 - **A busy plugin no longer leaves a Vibe session without tools.** The tool bridge gave up on the tool list after 2 s,
   while the log still said the tools were bridged. It now waits up to 20 s.
 - **Stopping a running command now stops the turn.** OpenCode reports a stopped `shell` as a failed command rather than
