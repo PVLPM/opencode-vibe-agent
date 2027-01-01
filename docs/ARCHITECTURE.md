@@ -628,7 +628,7 @@ A server plugin has no surface of its own, so the server part registers an RPC t
 - The file is `vibe-agent.json` in OpenCode's global config directory: `OPENCODE_CONFIG_DIR` when set, even if empty,
   otherwise `<XDG_CONFIG_HOME|~/.config>/opencode`. Windows uses the same rule, not `%APPDATA%`.
 - A missing file means defaults. An unreadable one raises a warning that says so.
-- Every setting except the six below also works as a plugin option in `opencode.json`, and the file wins.
+- Every setting except the seven below also works as a plugin option in `opencode.json`, and the file wins.
 
 These are read from the file only, because a cloned project's `opencode.json` can set plugin options. The same key there
 is ignored with a warning:
@@ -639,7 +639,7 @@ is ignored with a warning:
 | `allowPayg` | can spend money (§5) |
 | `paidUsageWarning` | would silence a billing warning (§5) |
 | `env` | can point Vibe at another home, configuration or endpoint |
-| `thinking`, `thinkingByModel` | a project would override the user's own preference |
+| `thinking`, `thinkingByModel`, `timeouts` | a project would override the user's own preference |
 
 Accepted values:
 
@@ -655,9 +655,11 @@ Accepted values:
 | `thinking` | a level name or `null` |
 | `thinkingByModel` | an object of model ids to a level name or `null` |
 | `env` | an object of variable names to strings |
+| `timeouts` | an object of step and notice names to whole seconds from 0 to 86400; `0` is no limit |
 
 - An unknown key or a value that does not fit is ignored. One warning lists every ignored entry, and the rest of the
-  file applies. `thinkingByModel` and `env` are refused whole when one entry is wrong.
+  file applies. `thinkingByModel` and `env` are refused whole when one entry is wrong; in `timeouts` only the wrong entry
+  is ignored.
 - `env` applies to every `vibe-acp` the activation starts, in the order §3.1 gives. On Windows a name replaces the
   host's whatever its case. Finding `vibe-acp` uses the host's environment only; finding `node` for the bridge uses the
   merged one.
