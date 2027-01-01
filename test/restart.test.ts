@@ -6,11 +6,15 @@
 // for the child to have booted; every other request has no limit or plenty of room.
 
 import { describe, expect, test } from "bun:test"
+import { createHash } from "node:crypto"
 import { writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { STORAGE_SESSION } from "../src/config.ts"
+import { followUp, transcript } from "../src/model/prompt.ts"
 import { running } from "../src/runtime/process.ts"
 import { StepTimeout, type StepKey } from "../src/timeouts.ts"
 import {
+  MemoryStorage,
   conversation,
   finish,
   harness,
@@ -20,6 +24,7 @@ import {
   toolCalls,
   userPrompt,
   waitFor,
+  withoutNote,
   type Harness,
   type HarnessOptions,
 } from "./lib/harness.ts"
@@ -56,8 +61,39 @@ const requests = (h: Harness, method: string) => h.entries("recv").filter((entry
 // SAFETY: the only row under this key is the one this plugin wrote for the session.
 const row = (h: Harness, sessionID = SESSION) =>
   structuredClone(h.storage.values.get(`session/${sessionID}`)) as
-    | { vibeSessionId?: string; messages?: number; inflight?: unknown }
+    | { vibeSessionId?: string; seen?: { count?: number }; messages?: number; inflight?: unknown }
     | undefined
+
+/** The Vibe session id the fake hands out first. */
+const FIRST = "sess-1"
+
+/**
+ * A stored row whose last prompt reached Vibe and was never recorded: the marker names the
+ * second message, and the replay holds both messages that Vibe accepted.
+ */
+function stranded(storage: MemoryStorage): void {
+  const users = transcript(conversation("one", "two")).users
+  const seen = (count: number) => ({
+    count,
+    hash: createHash("sha256").update(JSON.stringify(users.slice(0, count))).digest("hex"),
+  })
+  storage.values.set(STORAGE_SESSION + SESSION, {
+    vibeSessionId: FIRST,
+    seen: seen(1),
+    messages: 1,
+    inflight: { ...seen(2), messages: 1 },
+  })
+}
+
+/** The two user messages a load replays for the marker `stranded` plants. */
+function replayed() {
+  const second = transcript(conversation("one", "two")).users.slice(1, 2)
+  const seed = transcript(conversation("one")).seed
+  return [
+    { accept: seed, messageId: "u1" },
+    { accept: followUp(second), messageId: "u2" },
+  ]
+}
 
 const failure = (result: { error?: unknown }) => (result.error instanceof Error ? result.error.message : undefined)
 
@@ -90,7 +126,7 @@ async function saved(options: HarnessOptions = {}): Promise<Harness> {
 describe("a step that reaches its limit once", () => {
   test.each([
     ["initialize", { start: [BOOT, ROOM] }],
-    ["session/new", { start: [ROOM, BOOT, ROOM] }],
+    ["session/new", { start: [ROOM, TIGHT, ROOM] }],
     ["session/set_config_option", { settings: [TIGHT, ROOM] }],
   ] as const)("restarts after %s and sends the message once", async (method, steps) => {
     const h = harness({ hangOnce: [method], turns: TURNS }, { limit: limits(steps) })
@@ -126,15 +162,29 @@ describe("a step that reaches its limit once", () => {
   }
 
   test("restarts after session/load and reopens the same session", async () => {
-    const { h, id } = await resumed("session/load", { load: [BOOT, ROOM] })
+    const { h, id } = await resumed("session/load", { load: [TIGHT, ROOM] })
     expect(requests(h, "session/new")).toHaveLength(1)
     expect(row(h)?.vibeSessionId).toBe(id)
     await h.dispose()
   }, 30_000)
 
-  test("counts the history both children replayed once", async () => {
-    const { h } = await resumed("session/set_config_option", { settings: [TIGHT, ROOM] })
-    expect(row(h)).toMatchObject({ messages: 2 })
+  test.each([
+    ["session/set_config_option", { settings: [TIGHT, ROOM] }],
+    ["session/load", { load: [TIGHT, ROOM] }],
+  ] as const)("settles a stranded marker after %s hangs once", async (method, steps) => {
+    const storage = new MemoryStorage()
+    stranded(storage)
+    const h = harness(
+      { hangOnce: [method], load: { replay: replayed() }, turns: [[{ text: "third" }]] },
+      { storage, limit: limits(steps) },
+    )
+    const result = await h.settle({ prompt: conversation("one", "two", "three") })
+    expect(result.error).toBeUndefined()
+    expect(text(result.parts)).toBe("third")
+    expect(children(h)).toBe(2)
+    expect(h.prompts()).toHaveLength(1)
+    expect(withoutNote(h.prompts()[0])).toBe("<user>\nthree\n</user>")
+    expect(row(h)).toMatchObject({ vibeSessionId: FIRST, seen: { count: 3 }, messages: 3 })
     expect(row(h)?.inflight).toBeUndefined()
     await h.dispose()
   }, 30_000)
@@ -151,7 +201,7 @@ describe("a step that reaches its limit once", () => {
 describe("a second limit fails the message", () => {
   test.each([
     ["initialize", { start: [BOOT] }, message("starting Vibe", 3, "start")],
-    ["session/new", { start: [ROOM, BOOT, ROOM, BOOT] }, message("starting Vibe", 3, "start")],
+    ["session/new", { start: [ROOM, TIGHT, ROOM, TIGHT] }, message("starting Vibe", 0.5, "start")],
     ["session/set_config_option", { settings: [TIGHT] }, message("changing a setting", 0.5, "settings")],
   ] as const)("%s hung in both children", async (method, steps, expected) => {
     const h = harness({ hang: [method], turns: TURNS }, { limit: limits(steps) })
@@ -199,15 +249,17 @@ describe("a load that reaches its limit keeps the saved session", () => {
   /** Ends the first turn's child the way each case names, with the next load hung. */
   const endings = {
     "idle retirement": async () => {
-      const h = harness({ turns: TURNS }, { idleTimeoutMs: 200, limit: limits({ load: [BOOT] }) })
+      const limit = limits({ load: [TIGHT] })
+      const h = harness({ turns: TURNS }, { idleTimeoutMs: 200, limit })
       expect((await h.settle({ prompt: userPrompt("one") })).error).toBeUndefined()
       await none()
-      return h
+      return { h, limit }
     },
     "a lost bridge": async () => {
       const input = { agent: "general", prompt: "probe" }
       const first = [{ mcpCall: { tool: "subagent", input } }, { mcpKill: true }, { text: "one" }]
-      const h = harness({ turns: [first, ...TURNS.slice(1)] }, { limit: limits({ load: [BOOT] }) })
+      const limit = limits({ load: [TIGHT] })
+      const h = harness({ turns: [first, ...TURNS.slice(1)] }, { limit })
       await h.ready()
       const turn = h.driveLive({ prompt: userPrompt("one") })
       const { toolCallId } = await waitFor(() => toolCalls(turn.parts)[0])
@@ -225,18 +277,21 @@ describe("a load that reaches its limit keeps the saved session", () => {
       expect(answered.error).toBeUndefined()
       await turn.done
       await waitFor(() => h.events.find((entry) => entry.event === "bridge.lost"))
-      return h
+      return { h, limit }
     },
-    "/vibe-reconnect": () => saved({ limit: limits({ load: [BOOT] }) }),
+    "/vibe-reconnect": async () => {
+      const limit = limits({ load: [TIGHT] })
+      return { h: await saved({ limit }), limit }
+    },
   }
 
   // SAFETY: the keys of the literal above are exactly its endings.
   test.each(Object.keys(endings) as Array<keyof typeof endings>)("after %s", async (ending) => {
-    const h = await endings[ending]()
+    const { h, limit } = await endings[ending]()
     const before = row(h)
     rescript(h, { hang: ["session/load"] })
     const result = await h.settle({ prompt: conversation("one", "two") })
-    expect(failure(result)).toBe(message("loading the saved session", 3, "load"))
+    expect(failure(result)).toBe(message("loading the saved session", 0.5, "load"))
     expect(children(h)).toBe(3)
     expect(h.prompts()).toHaveLength(1)
     expect(requests(h, "session/new")).toHaveLength(1)
@@ -244,6 +299,7 @@ describe("a load that reaches its limit keeps the saved session", () => {
 
     // The plugin ended the child that served this session, and two timeouts do not change that:
     // a load Vibe now refuses still recovers on a seed.
+    limit.set({})
     rescript(h, { load: { error: "boom" } })
     expect((await h.settle({ prompt: conversation("one", "two") })).error).toBeUndefined()
     expect(h.prompts()).toHaveLength(2)
@@ -252,7 +308,7 @@ describe("a load that reaches its limit keeps the saved session", () => {
   }, 30_000)
 
   test("and a load refused on the second attempt is seeded, as it would have been on the first", async () => {
-    const h = await saved({ limit: limits({ load: [BOOT, ROOM] }) })
+    const h = await saved({ limit: limits({ load: [TIGHT, ROOM] }) })
     const id = row(h)?.vibeSessionId
     rescript(h, { hangOnce: ["session/load"], load: { error: "boom" } })
     const result = await h.settle({ prompt: conversation("one", "two") })
@@ -288,10 +344,8 @@ describe("nothing is restarted once the turn is over", () => {
     await after
     expect(children(h)).toBe(1)
     expect(h.prompts()).toHaveLength(0)
-    if (how === "Stop") {
-      expect(result.error).toBeUndefined()
-      expect(finish(result.parts)?.finishReason.raw).toBe("cancelled")
-    }
+    expect(result.error).toBeUndefined()
+    expect(finish(result.parts)?.finishReason.raw).toBe("cancelled")
     await none()
     await h.dispose()
   }, 30_000)
