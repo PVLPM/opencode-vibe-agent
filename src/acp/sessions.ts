@@ -615,7 +615,7 @@ interface SessionRow {
    */
   cost?: { readonly usd: number; readonly reading: number }
   /** The request in flight, until a replay proves its delivery and the row settles. */
-  inflight?: Seen & { wakes?: string[]; messages?: number; sentHash?: string }
+  inflight?: Seen & { wakes?: string[]; messages?: number; sentHash?: string; after?: string }
 }
 
 /** One ACP call announced in the stream; the permission request carries only its id. */
@@ -662,6 +662,10 @@ interface Live {
   readonly fibers: Set<Fiber.Fiber<void, unknown>>
   /** Set once this turn's prompt was sent; later usage updates are its own. */
   delivered: boolean
+  /** Set for a command turn, whose messages never enter Vibe's history. */
+  command?: true
+  /** Set once this turn gave up an unproven message's session for a seeded one (§3.1). */
+  unproven?: true
   /** The count this turn's prompt delivers, which is what an acknowledgement records. */
   seen?: Seen
   /** Set once Vibe showed it took this prompt: evidence, or a successful response. */
@@ -674,7 +678,7 @@ interface Live {
   covers?: number[]
   /** The marker this turn wrote, kept so an unsettled turn blocks the next one here too. */
   marker?: {
-    readonly inflight: Seen & { readonly wakes?: readonly string[]; readonly sentHash?: string }
+    readonly inflight: Seen & { readonly wakes?: readonly string[]; readonly sentHash?: string; readonly after?: string }
     readonly prior?: Seen
     readonly messages?: number
   }
@@ -890,7 +894,7 @@ interface Entry {
    * the row predates that count.
    */
   unverified?: {
-    readonly inflight: Seen & { readonly wakes?: readonly string[]; readonly sentHash?: string }
+    readonly inflight: Seen & { readonly wakes?: readonly string[]; readonly sentHash?: string; readonly after?: string }
     readonly prior?: Seen
     readonly messages?: number
     /** Every wake id the row claims, committed plus in-flight. */
@@ -902,6 +906,11 @@ interface Entry {
   replayedIds?: Array<string | undefined>
   /** The `messageId` `replayed` ends with, so that message's chunks concatenate. */
   replayId?: string
+  /**
+   * Vibe's id for the last message this session holds, `""` for none; absent when unknown.
+   * A marker records it, and a replay that still ends there never took the message.
+   */
+  tail?: string
   /** Set while a `session/load` replay is arriving, so its updates are dropped. */
   loading: boolean
   /** The config options in force: present while the session is open in this child. */
@@ -1325,6 +1334,9 @@ interface Restarts {
   first?: StepTimeout
 }
 
+/** What a replay shows of a marked message (§3.1). */
+type Verdict = "delivered" | "unsent" | "unknown"
+
 /** What one turn sends: the seed of a new session, or the inputs not yet delivered. */
 interface Plan {
   readonly seedSession: boolean
@@ -1343,6 +1355,8 @@ interface Plan {
   readonly seed: () => string
   /** The foreign turns this prompt renders before the new user input, when it catches up. */
   readonly catchUp: CatchUp | undefined
+  /** The catch-up an unproven message's prompt renders, once the replay shows it never arrived. */
+  readonly resend?: CatchUp | undefined
   /** The foreign assistant ids the seed carries, recorded once Vibe accepts it. */
   readonly foreign: ReadonlyArray<string>
   /**
@@ -2487,6 +2501,8 @@ export class Sessions {
       counted.add(checkpointId)
     }
     entry.compactions = (entry.compactions ?? 0) + 1
+    // A compacted history no longer ends where it did.
+    entry.tail = undefined
   }
 
   /**
@@ -3247,6 +3263,7 @@ export class Sessions {
     entry.compacted = undefined
     entry.covers = [...cut.kept]
     entry.messages = cut.kept.length
+    entry.tail = undefined
     // The replay above already opened the shortened session on this child;
     // keeping its options lets the next turn reuse that one wrapper instead
     // of loading the same id a second time (which Vibe would subscribe again).
@@ -3460,14 +3477,6 @@ export class Sessions {
         this.note("session.fork.skipped", { sessionID, reason: "directory changed" })
       }
     }
-    // A row left behind by a host that died mid-request is checked against the
-    // reopened session's replay, never resumed blindly — and a request that cannot
-    // reconstruct the marker's payload cannot be checked at all. That row keeps the
-    // safe refusal, and the turn stops here: no child is spawned, and the input is
-    // not silently dropped either. See `confirm` for the reconcilable case.
-    if (entry.unverified !== undefined && !extendsDelivered(entry.unverified.inflight, visible.keys)) {
-      entry.stale = CANNOT_RESUME
-    }
     if (entry.stale !== undefined) throw new Refused(entry.stale)
     // The provider that wrote each assistant message is not in the prompt's lineage
     // keys, so the host's own history is read here: a new foreign answer or tool round
@@ -3623,14 +3632,16 @@ export class Sessions {
     // What Vibe missed can often be caught up in the session it still has: the other
     // provider's turns after the last user message Vibe received, rendered before the
     // new input. A fresh session has nothing to catch up with, so it seeds instead.
-    const missed =
-      !unverified && entry.vibeSessionId !== undefined && fresh
-        ? catchUpOf(history, entry.seen?.count ?? 0, visible.users)
-        : undefined
+    // An unproven message is caught up from the count before it, and only once the replay
+    // shows it never arrived (`resend`).
+    const behindFrom = unverified ? entry.unverified?.prior?.count : entry.seen?.count
+    const caught =
+      entry.vibeSessionId !== undefined && fresh ? catchUpOf(history, behindFrom ?? 0, visible.users) : undefined
+    const missed = unverified ? undefined : caught
     // A command prompt must open with the command for Vibe to run it (§3.2), so a delta
     // cannot carry one. That command is answered alone and the turns stay undelivered,
     // which is what keeps a delta Vibe never read out of the record.
-    const held = missed !== undefined && commandPrompt(visible.users.slice(missed.users)) !== undefined
+    const held = caught !== undefined && commandPrompt(visible.users.slice(caught.users)) !== undefined
     const catchUp = missed !== undefined && !held && !continues ? missed : undefined
     // A held delta is neither a catch-up nor a reason to reseed: the command adds no
     // message to Vibe's history, so the session is still the one to catch up in.
@@ -3669,6 +3680,7 @@ export class Sessions {
           this.skillTool(sessionID),
         ).seed,
       catchUp,
+      resend: unverified && !held ? caught : undefined,
       foreign: carried,
       seedForeign,
       all: visible.users,
@@ -3721,7 +3733,7 @@ export class Sessions {
       // next request still refuses to read the shorter history as delivered. A
       // restart that threw under a fence keeps it too: its stored row survived the
       // in-memory clear, so the next turn would restore the old Vibe session.
-      if (reverted && !unverified && live.restartFailed !== true) this.settleRevert(sessionID, mark)
+      if (reverted && live.restartFailed !== true) this.settleRevert(sessionID, mark)
     } finally {
       this.stopQuiet(live)
       if (entry.live === live) entry.live = undefined
@@ -4091,15 +4103,15 @@ export class Sessions {
    * Reconciles a row whose in-flight marker outlived its turn (§3.1), on the replay
    * the reopened session just carried. A replay that ends with exactly the message
    * the marker describes proves Vibe took those messages, so the delivered count
-   * catches up and this turn continues on that very session. A replay that does not
-   * prove it is not proof of the opposite — a compacted or trimmed one lacks what
-   * would show the message arrived — so the session stays refused and nothing is
-   * sent: the child is not retired, the marker is not cleared, and no prompt is
-   * retried.
+   * catches up and this turn continues on that very session. One that ends where the
+   * session did before the message proves it never arrived, so it goes out again with
+   * the new one. A replay that shows neither is no proof of either — a compacted or
+   * trimmed one lacks what would show the message arrived — so the message is never
+   * sent again and the caller moves to a seeded session.
    */
-  private async confirm(entry: Entry, users: ReadonlyArray<string>): Promise<void> {
+  private async confirm(entry: Entry, users: ReadonlyArray<string>, keys: ReadonlyArray<string>): Promise<Verdict> {
     const unverified = entry.unverified
-    if (unverified === undefined) return
+    if (unverified === undefined) return "delivered"
     const { inflight, prior } = unverified
     const last = entry.replayed?.[entry.replayed.length - 1]
     const seeded = users[inflight.count - 1]
@@ -4131,16 +4143,26 @@ export class Sessions {
     // same, so a replay ending with the *earlier* occurrence would look like proof.
     // So the replay has to show what the payload added as well — and for a command, that
     // is nothing: no history entry exists to end it, only the count it started from.
+    const replayed = entry.replayed?.length ?? 0
     const proven =
+      extendsDelivered(inflight, keys) &&
       unverified.messages !== undefined &&
-      (entry.replayed?.length ?? 0) === unverified.messages + adds &&
+      replayed === unverified.messages + adds &&
       (command !== undefined || (last !== undefined && proves(last)))
     if (!proven) {
-      throw new Refused(
-        "vibe-agent: the saved Vibe session was reopened, but its replay does not contain the message the " +
-          "previous request sent, so that request cannot be confirmed. A compacted or trimmed replay cannot prove " +
-          "the message never arrived, so nothing was sent: start a new OpenCode session to continue.",
-      )
+      // The message never arrived only if the session ends exactly where it did before it:
+      // the same count and the same last entry, which a compaction or a trim would change.
+      // Every doubt is "unknown": the message is then never sent again (§3.1).
+      const unread =
+        unverified.messages !== undefined &&
+        replayed === unverified.messages &&
+        inflight.after !== undefined &&
+        inflight.after === entry.tail &&
+        command === undefined &&
+        (prior === undefined || (inflight.count > prior.count && extendsDelivered(prior, keys)))
+      if (!unread) return "unknown"
+      await this.unread(entry, unverified)
+      return "unsent"
     }
     entry.seen = inflight
     entry.unverified = undefined
@@ -4169,12 +4191,39 @@ export class Sessions {
       entry.unverified = unverified
       entry.messages = unverified.messages
       entry.wakes = committed
-      throw new Refused(
-        `vibe-agent: this request was not sent: the saved Vibe session was recovered but that recovery could not ` +
-          `be recorded (${stored.message.replace(/^vibe-agent: /, "")}), so what the session holds is still unproven. ` +
-          "Send the message again once storage is available.",
-      )
+      throw unrecorded(stored)
     }
+    return "delivered"
+  }
+
+  /**
+   * Takes the marker of a message that never arrived out of storage, before anything is
+   * sent: a process that dies between this and the next marker has neither sent it twice
+   * nor recorded it as delivered (§3.1).
+   */
+  private async unread(entry: Entry, unverified: NonNullable<Entry["unverified"]>): Promise<void> {
+    if (entry.vibeSessionId === undefined) return
+    const seen = entry.seen
+    entry.seen = unverified.prior
+    entry.messages = unverified.messages
+    entry.unverified = undefined
+    try {
+      await this.write(entry, this.rowOf(entry, entry.vibeSessionId, entry.seen, entry.messages))
+    } catch (error) {
+      entry.seen = seen
+      entry.unverified = unverified
+      throw unrecorded(new Error(sanitize(error, 300)))
+    }
+  }
+
+  /**
+   * The background notices an unproven message carried are part of what goes out now, in the
+   * message resent or the history seeded, so the prompt that takes it commits them (§3.9).
+   */
+  private carryWakes(entry: Entry, live: Live, unverified: NonNullable<Entry["unverified"]>): void {
+    const committed = new Set(entry.wakes ?? [])
+    const owed = (unverified.wakes ?? unverified.inflight.wakes ?? []).filter((id) => !committed.has(id))
+    if (owed.length > 0) live.wakes = [...new Set([...(live.wakes ?? []), ...owed])]
   }
 
   /**
@@ -4192,10 +4241,11 @@ export class Sessions {
     // exactly them (§3.9). `sentHash` stands for the prompt, recorded only when the
     // request adds a journal entry: it is what proves the arrival when the two counts
     // cannot, and it is a hash because a row holds no message text.
-    const inflight: Seen & { wakes?: string[]; messages?: number; sentHash?: string } = { ...delivering }
+    const inflight: Seen & { wakes?: string[]; messages?: number; sentHash?: string; after?: string } = { ...delivering }
     if (wakes !== undefined && wakes.length > 0) inflight.wakes = [...wakes]
     if (entry.messages !== undefined) inflight.messages = entry.messages
     if (sentHash !== undefined) inflight.sentHash = sentHash
+    if (entry.tail !== undefined) inflight.after = entry.tail
     const row = this.rowOf(entry, entry.vibeSessionId, entry.seen, entry.messages)
     row.inflight = inflight
     try {
@@ -4445,6 +4495,7 @@ export class Sessions {
       // against, so it stays where the history is — `seen` still advances, because the
       // message was delivered.
       const adds = command === undefined ? 1 : 0
+      if (command !== undefined) live.command = true
       live.messages = entry.messages === undefined ? undefined : entry.messages + adds
       // Which journal entry this prompt adds, by position. A command adds none; a seed
       // covers every visible message, and a follow-up covers exactly the ones it carries. A
@@ -4470,6 +4521,7 @@ export class Sessions {
           ...(live.wakes === undefined || live.wakes.length === 0 ? undefined : { wakes: [...live.wakes] }),
           ...(entry.messages === undefined ? undefined : { messages: entry.messages }),
           ...(sentHash === undefined ? undefined : { sentHash }),
+          ...(entry.tail === undefined ? undefined : { after: entry.tail }),
         },
         ...(entry.seen === undefined ? undefined : { prior: entry.seen }),
         ...(entry.messages === undefined ? undefined : { messages: entry.messages }),
@@ -4503,6 +4555,7 @@ export class Sessions {
         this.rebuilt.delete(entry.sessionID)
         this.options.notify?.("warning", rebuiltNotice())
       }
+      if (live.unproven === true) this.options.notify?.("warning", unprovenNotice())
       const pending = this.dispatch(client, entry, opened.sessionId, content(text, images), live)
       // Dispatched from here on: the prompt is out, but only Vibe's evidence — or its
       // answer — establishes that it was taken, which is what the record follows. A steer
@@ -4563,6 +4616,12 @@ export class Sessions {
       // it against a replay before another turn may run.
       else if (live.delivered && live.accepted !== true && live.marker !== undefined) {
         entry.unverified = live.marker
+      }
+      // A session opened for an unproven message that never got the prompt is let go: the
+      // row still holds the old one and its marker, and the next message decides again.
+      if (live.unproven === true && !live.delivered) {
+        this.dropSession(entry)
+        await this.retire(entry, "immediate")
       }
       // An accepted prompt delivered the notification ids it carried: they are
       // committed to the in-memory ledger and persisted with the turn's row. A request
@@ -4734,7 +4793,29 @@ export class Sessions {
         await this.requireBridge(entry, client, live)
         // A row storage still marks in flight is reconciled against the replay this
         // very load carried, before any setting is written and before anything is sent.
-        if (entry.unverified !== undefined) await this.confirm(entry, plan.all)
+        const unverified = entry.unverified
+        if (unverified !== undefined) {
+          const verdict = await this.confirm(entry, plan.all, plan.keys)
+          if (verdict !== "delivered") this.carryWakes(entry, live, unverified)
+          if (verdict === "unsent") {
+            // A session that never received anything takes the history as its seed.
+            plan =
+              unverified.prior === undefined
+                ? { ...plan, seedSession: true, foreign: plan.seedForeign }
+                : { ...plan, catchUp: plan.resend, foreign: plan.resend?.foreign ?? [] }
+          }
+          if (verdict === "unknown") {
+            // Neither side of the message: the history OpenCode shows seeds a new session.
+            // The row keeps the old one until the new marker replaces it.
+            this.rebuilt.delete(entry.sessionID)
+            live.unproven = true
+            await this.restartForTurn(live, entry, "unproven", true)
+            saved = undefined
+            idled = undefined
+            plan = asSeed(plan)
+            continue
+          }
+        }
         const options = await this.control(client, entry, live, input)
         const gated = await this.allowance(client, entry, live, input.model, options)
         // With `allowPayg: false` the guard refuses on a reading whose reset day has passed, and on
@@ -5133,6 +5214,7 @@ export class Sessions {
     entry.replayed = []
     entry.replayedIds = []
     entry.replayId = undefined
+    entry.tail = ""
     try {
       const loaded = await client.loadSession("load", entry.vibeSessionId, entry.cwd, this.bridge?.servers(entry.sessionID) ?? [])
       this.trust(entry, loaded)
@@ -5368,6 +5450,7 @@ export class Sessions {
       // against and the first marker a count to start from.
       entry.baseline = { input: 0, cached: 0, output: 0 }
       entry.messages = 0
+      entry.tail = ""
       entry.options = created.configOptions ?? []
       this.note("session.created", { sessionID: entry.sessionID })
       this.logBridged(entry)
@@ -5381,6 +5464,7 @@ export class Sessions {
     entry.replayed = []
     entry.replayedIds = []
     entry.replayId = undefined
+    entry.tail = ""
     // A reopened session carries its saved pins into the next turn boundary, not
     // into this snapshot: nothing here is a write this child has made (§3.2).
     entry.pinned = undefined
@@ -5412,6 +5496,7 @@ export class Sessions {
     entry.vibeSessionId = undefined
     entry.seen = undefined
     entry.messages = undefined
+    entry.tail = undefined
     entry.covers = undefined
     entry.foreign = undefined
     entry.unverified = undefined
@@ -5440,7 +5525,7 @@ export class Sessions {
    */
   private async restart(
     entry: Entry,
-    reason: "lineage" | "reopen" = "lineage",
+    reason: "lineage" | "reopen" | "unproven" = "lineage",
     keepRow = false,
   ): Promise<void> {
     this.note("session.restarted", { sessionID: entry.sessionID, reason })
@@ -5469,7 +5554,7 @@ export class Sessions {
   private async restartForTurn(
     live: Live,
     entry: Entry,
-    reason: "lineage" | "reopen" = "lineage",
+    reason: "lineage" | "reopen" | "unproven" = "lineage",
     keepRow = false,
   ): Promise<void> {
     try {
@@ -6007,6 +6092,15 @@ export class Sessions {
       }
       entry.baseline = carryCounters(counts, entry.baseline)
       return
+    }
+    // The last message this session holds, by Vibe's own entry id: what a marker records
+    // and a replay is compared with. A command's messages never enter that history (§3.1).
+    if (
+      (update.sessionUpdate === "user_message_chunk" || update.sessionUpdate === "agent_message_chunk") &&
+      isString(update.messageId) &&
+      entry.live?.command !== true
+    ) {
+      entry.tail = update.messageId
     }
     if (entry.loading) {
       this.replay(entry, update)
@@ -8224,6 +8318,24 @@ function untilAborted(work: Promise<void>, signal: AbortSignal): Promise<void> {
     signal.addEventListener("abort", done, { once: true })
     void work.then(done, done)
   })
+}
+
+/** What the one warning says when a message's arrival could not be settled (§3.1). */
+function unprovenNotice(): string {
+  return (
+    "Vibe's saved session shows neither that your earlier message arrived nor that it did not, so it may " +
+    "already have run: check what it may have changed before sending it again. This conversation continues in " +
+    "a new Vibe session seeded with the history OpenCode shows."
+  )
+}
+
+/** The refusal for a verdict storage would not take: nothing is sent on it. */
+function unrecorded(error: Error): Error {
+  return new Refused(
+    `vibe-agent: this request was not sent: the saved Vibe session was recovered but that recovery could not ` +
+      `be recorded (${error.message.replace(/^vibe-agent: /, "")}), so what the session holds is still unproven. ` +
+      "Send the message again once storage is available.",
+  )
 }
 
 /** What the one warning a rebuilt session sends says (§3.4). */

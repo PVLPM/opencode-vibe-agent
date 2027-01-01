@@ -1192,7 +1192,8 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
       }
     }
     if (step.text !== undefined) {
-      update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: step.text } }, sessionId)
+      const { text, messageId } = step
+      update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text }, messageId }, sessionId)
       continue
     }
     if (step.thought !== undefined) {
@@ -1606,8 +1607,10 @@ async function handle(line: string): Promise<void> {
       // the runtime's own history does not hold it.
       for (const step of script.load?.replay ?? journal(sessionId)) {
         if (emitAccept(step, sessionId)) continue
+        // A reply keeps its entry id from the live stream to the replay (`messageId`).
         if (step.text !== undefined) {
-          update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: step.text } }, sessionId)
+          const { text, messageId } = step
+          update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text }, messageId }, sessionId)
         }
         if (step.call) {
           update(

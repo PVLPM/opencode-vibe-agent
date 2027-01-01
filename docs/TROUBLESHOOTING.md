@@ -38,6 +38,10 @@ subagents: `"edit": "allow"` gives the read-only `explore` agent `write` and `ed
 **`Unknown tool 'opencode.models'`.** A permission rule hides OpenCode's model lookup. Allow `opencode_models`, or give the
 model the exact model ID.
 
+**A warning says your earlier message may already have run.** Vibe stopped before it confirmed that message, and its
+saved session no longer shows either way. The plugin did not send it again. Check what it may have changed before you
+repeat it.
+
 **A `/vibe-*` command is answered as chat.** Send another message first, then the command alone.
 
 **`MCP server '<name>' failed to connect` appears in a reply.** That server is in `~/.vibe/config.toml`. Vibe starts it in

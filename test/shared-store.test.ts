@@ -144,7 +144,9 @@ describe("a row another process moved", () => {
   test("another process mid-turn refuses nothing for good", async () => {
     const script = { turns: [[{ text: "a" }], [{ gate: "b-may-end" }, { text: "b" }], [{ text: "c" }]] }
     // B's Vibe has said nothing yet, so B's row still carries its in-flight marker.
-    const { a, b, storage, done } = twoProcesses(script, {}, { ...script, silent: true })
+    // Vibe leases an open session to one process, so A cannot load the one B is running in.
+    const leased = { ...script, load: { error: "session is already open" } }
+    const { a, b, storage, done } = twoProcesses(leased, {}, { ...script, silent: true })
     await driveTurn(a.sessions, { prompt: userPrompt("one") })
     const running = b.driveLive({ prompt: conversation("one", "two") })
     await waitFor(() => (row(storage)?.inflight !== undefined && b.prompts().length === 1 ? true : undefined))
@@ -154,17 +156,18 @@ describe("a row another process moved", () => {
     // While B is mid-turn A refuses, whether or not its request carries what B is sending, and
     // leaves B's row alone.
     const carrying = await a.settle({ prompt: conversation("one", "two", "three") })
-    expect(String(carrying.error)).toContain("cannot be confirmed")
+    expect(String(carrying.error)).toContain("session is already open")
     const diverged = await a.settle({ prompt: conversation("one", "other") })
-    expect(String(diverged.error)).toContain("cannot be resumed")
+    expect(String(diverged.error)).toContain("session is already open")
+    expect(a.prompts()).toHaveLength(1)
     expect(row(storage)).toEqual(marked!)
 
     b.open("b-may-end")
     await running.done
     // Once B's turn has settled neither refusal is left over: A follows the settled row.
+    // B still holds the session open, so A continues on a seed, as after any such reload.
     await driveTurn(a.sessions, { prompt: conversation("one", "two", "three") })
-    expect(a.prompts().at(-1)).toContain("three")
-    expect(a.prompts().at(-1)).not.toContain("two")
+    for (const message of ["one", "two", "three"]) expect(a.prompts().at(-1)).toContain(message)
     expect(row(storage)).toMatchObject({ seen: { count: 3 } })
     await done()
   })

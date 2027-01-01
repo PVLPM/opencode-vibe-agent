@@ -44,6 +44,10 @@ All notable changes to this project are documented here. The format follows
 - **Stopping a running command now stops the turn.** OpenCode reports a stopped `shell` as a failed command rather than
   as a stop. The turn stayed open, and about a minute later the session started again by itself and could run the command
   again.
+- **A message Vibe may not have received no longer ends the conversation.** Every later message was refused. The next
+  one now checks Vibe's saved session: a message it holds is continued from, an unread one is sent together with the new
+  one, and when neither shows, the conversation moves to a new Vibe session built from the history OpenCode shows, with
+  a warning that the earlier message may already have run.
 
 ## [0.6.1] — 2026-12-31
 

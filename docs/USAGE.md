@@ -115,9 +115,13 @@ A message sent while the model is working cancels the running turn and starts a 
 and anything a tool had already changed stays changed. Queue the message if you want the turn to finish first. When an
 OpenCode tool is running, the plugin delivers your message along with the tool's result and cancels nothing.
 
-Vibe does not pick up an interrupted answer by itself, so send another message to continue. After a crash the plugin
-sometimes cannot tell whether Vibe received your last message. It then refuses the request, because sending it again could
-run the same work twice.
+Vibe does not pick up an interrupted answer by itself, so send another message to continue. If Vibe stopped before it
+showed that it received your last message, the next message checks Vibe's saved session:
+
+- It holds the message: the conversation continues from there.
+- It ends where it did before the message: the unread message goes along with the new one, in order.
+- Neither: the conversation continues in a new Vibe session built from the history OpenCode shows, and a warning says the
+  earlier message may already have run.
 
 ### Undo and fork
 
