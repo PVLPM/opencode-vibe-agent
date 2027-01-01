@@ -226,6 +226,18 @@ running.
 - A step that used more than half of its limit writes `step.slow` with the step, the time and the limit in
   milliseconds to the log file (§3.11). `VIBE_AGENT_DEBUG` is not needed, and no surface shows it.
 
+#### The reply limit
+
+- `timeouts.reply` bounds silence from Vibe during a turn, not the turn's duration; `0` is off. The clock starts when
+  the prompt leaves and is read through `quiet(live)`, which reports when the silence began and whether it is paused.
+- Any update from Vibe for the turn and `_session/retrying` restart the clock. An unanswered bridged call, a permission
+  ask and a question pause it; a command OpenCode moved to the background does not.
+- Past the limit the child is ended and the turn fails with an error saying the message was not sent again. The prompt
+  is not sent again, nothing restarts or seeds, and the row keeps its Vibe session and `inflight` marker as after any
+  mid-turn child death. `/compact` is not covered.
+- The clock counts only time the computer is awake, as step limits do. Its timer does not keep the process alive and is
+  cleared on every end: finish, Stop, `session.deleted`, dispose and child exit.
+
 ### 3.2 Turns
 
 #### Model, level and mode

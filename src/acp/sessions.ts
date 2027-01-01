@@ -41,7 +41,7 @@ import { sanitize } from "../redact.ts"
 import type { NoticeOptions } from "../notify.ts"
 import type { NoticeLevel } from "../notices.ts"
 import { cleanTitle } from "../title.ts"
-import { StepTimeout, type SlowStep, type StepKey } from "../timeouts.ts"
+import { StepTimeout, type SlowStep, type StepKey, type TimeoutKey } from "../timeouts.ts"
 import { extendSummary, type CompactMessage } from "./compaction.ts"
 import { settles, stopAll, type SpawnSeam, type Teardown } from "../runtime/process.ts"
 import {
@@ -288,8 +288,8 @@ export interface SessionOptions {
   }) => boolean | Promise<boolean>
   /** Decision trace: used by tests and by the packaged gates, never for secrets. */
   readonly note?: (event: string, data?: Record<string, unknown>) => void
-  /** A step's limit in milliseconds, asked as each one starts; absent bounds none (§3.1). */
-  readonly limit?: (step: StepKey) => number | undefined
+  /** A step's or the reply's limit in milliseconds, asked as each one starts; absent bounds none (§3.1). */
+  readonly limit?: (step: TimeoutKey) => number | undefined
   /** Hears of a step that used more than half of its limit, from every child started here. */
   readonly onSlow?: (step: SlowStep) => void
   /**
@@ -622,6 +622,9 @@ interface Call extends AnnouncedCall {
   bridged: boolean
 }
 
+/** What pauses a turn's silence clock: an unanswered call, a permission or a question (§3.1). */
+type QuietHold = Park | { readonly kind: "permission" | "question" }
+
 /** One call's announcement, as the permission relay sees it. */
 interface Live {
   readonly sessionID: string
@@ -703,6 +706,22 @@ interface Live {
    * completed restart.
    */
   restartFailed?: true
+  /**
+   * When the current silence from Vibe began, as a `Date.now()` value: the moment this turn's
+   * prompt left or the last update arrived, moved while a call or ask pauses it (§3.1). Read
+   * through `quiet`.
+   */
+  quietSince?: number
+  /** When the pause currently holding the silence clock began, if any. */
+  quietPause?: number
+  /** The last moment the silence clock counted from, so a tick after sleep counts for at most two. */
+  quietLast?: number
+  /** The `reply` limit this turn was armed with, in milliseconds; absent is no limit. */
+  quietLimit?: number
+  /** The repeating clock that ends a silent reply; cleared on every way the turn ends. */
+  quietTimer?: ReturnType<typeof setInterval>
+  /** The unanswered calls and asks that pause the silence clock. */
+  holds?: Set<QuietHold>
   /** The last cumulative counters seen while this turn's prompt was in flight. */
   usage?: Counts
   /**
@@ -3650,6 +3669,7 @@ export class Sessions {
       // in-memory clear, so the next turn would restore the old Vibe session.
       if (reverted && !unverified && live.restartFailed !== true) this.settleRevert(sessionID, mark)
     } finally {
+      this.stopQuiet(live)
       if (entry.live === live) entry.live = undefined
       // A turn that ends with a park still live never answers it: the park
       // is failed closed rather than left for a caller that is gone.
@@ -4437,6 +4457,7 @@ export class Sessions {
       // running (§3.5).
       live.delivered = true
       live.pending = pending
+      this.armQuiet(live)
       // A prompt the client abandons never answers, so the turn races its own
       // cancellation instead of waiting for a reply that cannot come.
       const settle = pending.then(
@@ -5689,6 +5710,119 @@ export class Sessions {
   // -------------------------------------------------------------------- stream
 
   /**
+   * The silence clock of one live turn (ARCHITECTURE §3.1): the moment the current silence
+   * began and whether an unanswered call or ask pauses it. `Date.now() - since` is the silence
+   * counted so far: time asleep and time paused does not move it, and while paused `since` moves
+   * ahead with the wall clock so the difference stays frozen. Correct with `reply: 0` too.
+   */
+  private quiet(live: Live): { readonly since: number; readonly paused: boolean } {
+    const paused = (live.holds?.size ?? 0) > 0
+    const now = Date.now()
+    const since = live.quietSince ?? now
+    if (paused && live.quietPause !== undefined) return { since: since + (now - live.quietPause), paused }
+    return { since, paused }
+  }
+
+  /** Vibe showed it is alive: the reply's silence clock starts over at `now` (§3.1). */
+  private touchQuiet(live: Live): void {
+    const now = Date.now()
+    live.quietSince = now
+    live.quietLast = now
+    if (live.holds !== undefined && live.holds.size > 0) live.quietPause = now
+  }
+
+  /** Pauses the reply's silence clock for one unanswered call or ask (§3.1). */
+  private holdQuiet(live: Live, token: QuietHold): void {
+    const holds = (live.holds ??= new Set())
+    if (holds.has(token)) return
+    if (holds.size === 0 && live.quietSince !== undefined && live.quietPause === undefined) {
+      const now = Date.now()
+      live.quietPause = now
+      live.quietLast = now
+    }
+    holds.add(token)
+  }
+
+  /** Lets the silence clock move again once nothing waits; the time it counted stays (§3.1). */
+  private releaseQuiet(live: Live, token: QuietHold): void {
+    const holds = live.holds
+    if (holds === undefined || !holds.delete(token) || holds.size > 0) return
+    if (live.quietPause === undefined) return
+    const now = Date.now()
+    live.quietSince = (live.quietSince ?? now) + (now - live.quietPause)
+    live.quietPause = undefined
+    live.quietLast = now
+  }
+
+  /** A park no longer waits for its result: its turn's silence clock may move again (§3.1). */
+  private unhold(park: Park): void {
+    const live = this.entries.get(park.sessionID)?.live
+    if (live !== undefined) this.releaseQuiet(live, park)
+  }
+
+  /** Starts the reply's silence clock and, when `reply` is set, its timer (§3.1). */
+  private armQuiet(live: Live): void {
+    const now = Date.now()
+    live.quietSince = now
+    live.quietLast = now
+    if (live.holds !== undefined && live.holds.size > 0) live.quietPause = now
+    const limit = this.options.limit?.("reply")
+    if (limit === undefined || limit <= 0) return
+    live.quietLimit = limit
+    // A clock is never a reason for the host to stay up, as with the idle clock (§3.1).
+    const timer = setInterval(() => this.tickQuiet(live), Math.min(1_000, limit))
+    timer.unref?.()
+    live.quietTimer = timer
+  }
+
+  /** Clears the reply's silence timer. Safe on a turn that has none. */
+  private stopQuiet(live: Live): void {
+    if (live.quietTimer === undefined) return
+    clearInterval(live.quietTimer)
+    live.quietTimer = undefined
+  }
+
+  /** One tick of the reply's silence clock; past `reply` the turn is ended and the child retired (§3.1). */
+  private tickQuiet(live: Live): void {
+    const limit = live.quietLimit
+    if (limit === undefined) return
+    const entry = this.entryOf(live)
+    if (
+      entry === undefined ||
+      live.fenced.value ||
+      live.finished.value ||
+      live.closing.value ||
+      live.violation !== undefined ||
+      this.disposed ||
+      this.closed.has(live.sessionID)
+    ) {
+      this.stopQuiet(live)
+      return
+    }
+    const now = Date.now()
+    if (this.quiet(live).paused) {
+      live.quietLast = now
+      return
+    }
+    // One tick after the computer slept counts for at most two, as every step limit does (§3.1).
+    const every = Math.min(1_000, limit)
+    const last = live.quietLast ?? now
+    const delta = Math.max(0, now - last)
+    const counted = Math.min(delta, 2 * every)
+    live.quietSince = (live.quietSince ?? now) + delta - counted
+    live.quietLast = now
+    if (now - live.quietSince < limit) return
+    this.stopQuiet(live)
+    const seconds = limit / 1_000
+    live.violation = new Refused(
+      `vibe-agent: Vibe sent nothing for ${seconds} s, so it was stopped. ` +
+        "Your message was not sent again: write a message to continue.",
+    )
+    this.note("turn.silent", { sessionID: entry.sessionID, seconds })
+    void this.retire(entry, "immediate")
+  }
+
+  /**
    * Vibe's own retry notice (`_session/retrying`): a text part in the turn it belongs to,
    * the way §3.4's restart notice is one, so a retry has a reason on screen where the wait
    * is spent. Only the turn that prompted into that session is its reader: a lineage
@@ -5712,6 +5846,8 @@ export class Sessions {
       return
     }
     if (entry.vibeSessionId !== undefined && notice.sessionId !== entry.vibeSessionId) return
+    // A retry notice is a message from Vibe for this turn: it restarts the silence clock (§3.1).
+    this.touchQuiet(live)
     // Only a string category and detail are the notice; anything else would print as junk.
     const category = valueOf(notice, "category")
     const detail = valueOf(notice, "detail")
@@ -5749,6 +5885,10 @@ export class Sessions {
       if (checkpoint) this.recordCheckpoint(entry, update)
       else this.note("turn.orphan_update", { sessionID: entry.sessionID, update: kind })
       return
+    }
+    // Any update from Vibe for this turn restarts the reply's silence clock (§3.1).
+    if (live?.delivered === true && !live.fenced.value && !live.finished.value && !live.closing.value) {
+      this.touchQuiet(live)
     }
     // The first notification that can only follow an accepted prompt is Vibe's own
     // evidence that it took the request, so the delivered count is recorded durably
@@ -6177,7 +6317,15 @@ export class Sessions {
       save: [mapping.tool],
       metadata: { provider: "vibe-agent", tool: mapping.tool },
     }
-    const outcome = await decide(this.options.assert, asserted, live.fibers)
+    // An approval waiting for the user pauses the reply's silence clock (§3.1).
+    const hold: QuietHold = { kind: "permission" }
+    this.holdQuiet(live, hold)
+    let outcome: Awaited<ReturnType<typeof decide>>
+    try {
+      outcome = await decide(this.options.assert, asserted, live.fibers)
+    } finally {
+      this.releaseQuiet(live, hold)
+    }
     // A steer or a fence that landed while this decision ran closes the turn, and a grant
     // must not reach a runtime nobody is waiting for: the ask is answered `cancelled` even
     // though the assertion itself allowed (§3.5, §4.6).
@@ -6242,11 +6390,20 @@ export class Sessions {
     )
     timer.unref?.()
     try {
-      const outcome = await forms.wait({
-        sessionID: entry.sessionID,
-        formID: form.id,
-        signal: controller.signal,
-      })
+      // A question waiting for the user pauses the reply's silence clock (§3.1).
+      const live = entry.live
+      const hold: QuietHold = { kind: "question" }
+      if (live !== undefined) this.holdQuiet(live, hold)
+      let outcome: Awaited<ReturnType<FormBridge["wait"]>>
+      try {
+        outcome = await forms.wait({
+          sessionID: entry.sessionID,
+          formID: form.id,
+          signal: controller.signal,
+        })
+      } finally {
+        if (live !== undefined) this.releaseQuiet(live, hold)
+      }
       if (outcome.status === "answered") {
         const content = answerOf(mapped.form.fields, outcome.answer)
         if (content === undefined) {
@@ -6566,6 +6723,7 @@ export class Sessions {
 
   /** OpenCode is done with a call; on the open stream the step's continuation still repeats it. */
   private conclude(park: Park): void {
+    this.unhold(park)
     if (this.entries.get(park.sessionID)?.live?.step.has(park) !== true) return this.drop(park)
     this.stopClock(park)
     this.stopAck(park)
@@ -6574,6 +6732,8 @@ export class Sessions {
 
   /** The command of a call is now OpenCode's background job: only its completion is its result. */
   private detached(park: Park, shellID: string): void {
+    // A command already moved to the background does not pause the silence clock (§3.1).
+    this.unhold(park)
     park.asking = false
     // Vibe was answered without it, so OpenCode's own message will report the result. The start is
     // news to Vibe, and it keeps the step that follows from being an empty one (§4.6). Once the
@@ -6617,6 +6777,8 @@ export class Sessions {
       state: this.openNative(live) || live.detached ? "waiting" : "injected",
     }
     this.parks.set(park.key, park)
+    // A call waiting for its result pauses the reply's silence clock (§3.1).
+    this.holdQuiet(live, park)
     // Vibe abandons a bridged call 60.08 s after it starts, so the answer has to leave before
     // that: the clock is this park's own, and no fence hangs off it (§4.6).
     park.timer = setTimeout(() => this.background(park), this.options.backgroundAfterMs ?? BACKGROUND_AFTER_MS)
@@ -6784,6 +6946,8 @@ export class Sessions {
 
   /** A call the host was given and Vibe no longer waits for: its outcome goes back as a message. */
   private letGo(park: Park): void {
+    // Vibe no longer waits for this call: it pauses the silence clock no longer (§3.1).
+    this.unhold(park)
     this.note("park.cancelled", { sessionID: park.sessionID, toolCallId: park.toolCallId, tool: park.tool })
     // A command already in OpenCode's background reports itself.
     if (park.shellID !== undefined) return this.conclude(park)
@@ -6873,6 +7037,7 @@ export class Sessions {
 
   /** Takes a park out of the registry, with its clocks. */
   private drop(park: Park): void {
+    this.unhold(park)
     this.stopClock(park)
     this.stopAck(park)
     this.parks.delete(park.key)
@@ -6927,6 +7092,8 @@ export class Sessions {
    * answered as not started and said out loud: nothing else would ever tell the user why.
    */
   private background(park: Park): void {
+    // Vibe is told the call is still running; nothing waits for its result any more (§3.1).
+    this.unhold(park)
     park.timer = undefined
     // The host already finished with it: the bound only says the continuation is not coming yet.
     if (park.state === "injected" && park.outcome !== undefined) {
@@ -6997,6 +7164,8 @@ export class Sessions {
 
   /** Answers Vibe from the host's tool event, keeping the call for the continuation to repeat. */
   private answer(park: Park, outcome: Outcome): void {
+    // Vibe has its result: the call no longer pauses the silence clock (§3.1).
+    this.unhold(park)
     this.stopClock(park)
     this.stopAck(park)
     park.state = "answered"
@@ -7634,6 +7803,7 @@ export class Sessions {
 
   private async stopping(live: Live, reason: string): Promise<void> {
     live.fenced.value = true
+    this.stopQuiet(live)
     this.note("turn.fenced", { sessionID: live.sessionID, reason })
     // A fenced step abandons its parks: the parked call is failed closed and
     // any late native result is discarded.
@@ -7834,6 +8004,7 @@ export class Sessions {
     // Whatever ends the child, no clock outlives it: a timer left behind would fire on a
     // session whose child is already gone, and dispose must leave nothing scheduled.
     this.stopIdle(entry)
+    if (entry.live !== undefined) this.stopQuiet(entry.live)
     // The pipe is that child's, so its hello and its silence say nothing about the one that
     // replaces it: the next turn waits for a hello of its own (§4.6). Waking the waiter stops
     // a wait that outlived its child.

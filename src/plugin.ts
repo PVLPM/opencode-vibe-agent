@@ -99,7 +99,7 @@ import {
   settingsWarning,
   type PluginSettings,
 } from "./settings.ts"
-import { Timeouts, type SlowStep, type StepKey } from "./timeouts.ts"
+import { Timeouts, type SlowStep, type TimeoutKey } from "./timeouts.ts"
 
 const PROVIDER = Provider.ID.make(PROVIDER_ID)
 
@@ -192,7 +192,7 @@ export default Plugin.define({
         (message) => notifier.notify("warning", message),
         settingsFile,
       )
-      const limit = (step: StepKey) => timeouts.ms(step)
+      const limit = (step: TimeoutKey) => timeouts.ms(step)
       // An option that cannot name a runtime is reported before anything is looked up: a
       // fallback to `VIBE_ACP_PATH` or `PATH` would run an install the operator did not
       // point at, and look like a working setup (§3.1, docs/CONFIGURATION.md).

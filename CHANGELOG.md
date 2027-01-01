@@ -23,6 +23,10 @@ All notable changes to this project are documented here. The format follows
   the conversation in a new Vibe session from the history OpenCode shows on the next prompt, with one warning. A turn
   waiting on a fork can now be stopped, and Stop during a hung undo leaves the undo owed for the next prompt. Set the
   limits in `timeouts` in `vibe-agent.json`; a change applies without a restart.
+- **An optional limit on a silent reply.** `timeouts.reply` (default `0`, off) ends a Vibe process that has sent nothing
+  for that many seconds during a turn, and fails the message without sending it again. Updates and retry notices restart
+  the clock; a pending tool call, permission or question pauses it, and a command moved to the background does not.
+  `/compact` is not covered.
 
 ### Fixed
 

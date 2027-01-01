@@ -109,6 +109,7 @@ also finds processes by id, so if Vibe has already exited and Windows has reused
 | `history` | 120 | one undo, fork or close request |
 | `discovery` | 600 | one whole model discovery |
 | `compact` | 0 | one `/compact`, from OpenCode's compaction hook or the mirror of a host compaction |
+| `reply` | 0 | silence from Vibe during a turn |
 
 A step that reaches its limit ends that `vibe-acp` process, because the request may still be running in it. While a
 message is being prepared, a `start`, `load`, `settings` or `compact` limit is then followed by one new attempt in a new
@@ -123,7 +124,10 @@ parent. A second limit, or a saved session that matches neither, rebuilds the co
 the history OpenCode shows on the next prompt, with one warning. An undo at the start of a message shares that
 message's one retry.
 
-Time the computer spends asleep does not count. A reply has no limit.
+Time the computer spends asleep does not count. `reply` is off by default, because a long silence can be legitimate
+while the model reasons. When set, a turn that hears nothing from Vibe for that long ends that process and fails without
+sending the message again. Any update or Vibe's retrying notice restarts the silence clock; an unanswered tool call, a
+permission or a question pauses it, and a command moved to the background does not. `/compact` is not covered.
 
 The file is read again before each step, so an edit applies to the next one in every running OpenCode. A wrong entry is
 warned about and ignored. While the file cannot be read or is not valid JSON, the last good values stay in force.
