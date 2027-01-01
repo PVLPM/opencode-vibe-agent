@@ -72,9 +72,13 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const ANY_VARIANT = "*"
 const ALLOWED_MODELS = {
   session: {
-    variants: new Set(["high", "max", "xhigh"]),
+    variants: new Set(["low", "high", "max", "xhigh"]),
     variantRequired: true,
-    ids: new Map([["vibe-agent/deepseek-v4-1-flash-1017", new Set(["high", "max", "xhigh"])]]),
+    ids: new Map([
+      ["vibe-agent/deepseek-v4-1-flash-1017", new Set(["high", "max", "xhigh"])],
+      // The smallest model at its lowest level: whether the plugin's own texts are enough for it.
+      ["vibe-agent/mistral-5-0-nano", new Set(["low"])],
+    ]),
   },
   child: {
     variantRequired: false,
@@ -85,6 +89,7 @@ const ALLOWED_MODELS = {
       ["claude-agent/claude-haiku-4-5-20251001", new Set(["low", "medium"])],
       // Leg B: this plugin — Vibe delegating to a second Vibe session.
       ["vibe-agent/deepseek-v4-1-flash-1017", new Set(["low", "medium"])],
+      ["vibe-agent/mistral-5-0-nano", new Set(["low"])],
       // Leg C: a direct-API provider with no agent runtime in between, in fallback order.
       // Nexus Auto is the owner's cross-provider child for the 0.3.0 live run (Task 9).
       ["opencode/fireworks-ai/auto", new Set(["high"])],
