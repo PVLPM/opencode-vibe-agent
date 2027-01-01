@@ -921,7 +921,9 @@ the step.
 - A call with no result after 45 s (`BACKGROUND_AFTER_MS`, one clock per call) is answered as still running in
   OpenCode, and the model is told to end its turn. The result arrives later as a wake (§3.9). The number leaves a 15 s margin before Vibe's own
   limit, measured at 60.08 s from the start of the call. Parking the call takes up to 1.9 s of that.
-- A call that was not started within 45 s is answered as not started, with a warning.
+- A call that was not started within 45 s is answered as not started, with a warning. When the step has closed and
+  another call of the session is still running, OpenCode can start nothing until that one ends: the answer names it and
+  tells the model to end its turn, and the warning says that stopping that call frees the session.
 - A `run_typescript` program has its own 60 s budget. When it runs out, the program stops before its next call, but a
   call already running keeps its own time.
 

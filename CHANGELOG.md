@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **A model waiting behind a running call is told to stop retrying.** It was told to call again, which could not work
+  until that call ended. The warning now says that stopping the running call frees the session.
 - **A turn that fails after a tool call is no longer an empty success.** A rate limit or a Vibe crash at that point
   ended the reply with no error, also for the agent that started a Vibe subagent. The next request now fails with it.
 - **A tool bridge that fails to connect no longer refuses every later turn.** That turn is refused with the cause, and

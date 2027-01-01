@@ -6631,11 +6631,36 @@ export class Sessions {
     if (park.state !== "waiting") return
     // The bound is said as it is measured: a second and a half is not two seconds.
     const seconds = (this.options.backgroundAfterMs ?? BACKGROUND_AFTER_MS) / 1_000
-    const text =
-      `vibe-agent: the bridged call ${park.tool} (${park.toolCallId}) was not started within ${seconds} s; ` +
-      `nothing ran. Call it again if it is still needed.`
-    this.declined(park, text, "not started")
-    this.options.notify?.("warning", text)
+    const blocker = this.blocker(park)
+    if (blocker === undefined) {
+      const text =
+        `vibe-agent: the bridged call ${park.tool} (${park.toolCallId}) was not started within ${seconds} s; ` +
+        `nothing ran. Call it again if it is still needed.`
+      this.declined(park, text, "not started")
+      this.options.notify?.("warning", text)
+      return
+    }
+    // OpenCode sends no request until that call ends, so a retry could only be refused again.
+    const running = `${blocker.tool} (${blocker.toolCallId}) is still running`
+    this.declined(
+      park,
+      `vibe-agent: the bridged call ${park.tool} (${park.toolCallId}) was not started. Nothing ran. ${running}. ` +
+        `OpenCode can start nothing until it ends. End your turn now. Do not call ${park.tool} again.`,
+      "not started",
+    )
+    this.options.notify?.(
+      "warning",
+      `vibe-agent: ${park.tool} (${park.toolCallId}) was not started, because ${running}. ` +
+        "Stop that call to free the session.",
+    )
+  }
+
+  /** The other host call a closed step is still waiting on, which holds back every further one (§4.6). */
+  private blocker(park: Park): Park | undefined {
+    if (this.entries.get(park.sessionID)?.live?.detached !== true) return undefined
+    return [...this.parks.values()].find(
+      (other) => other !== park && other.sessionID === park.sessionID && this.running(other),
+    )
   }
 
   /** The host took a call off the open stream: its events are flowing, and the stream may stay open. */

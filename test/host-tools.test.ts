@@ -3663,6 +3663,36 @@ describe("a slow bridged call", () => {
     }
   })
 
+  test("a call sent while another still runs behind a closed step is told to end the turn, not to retry", async () => {
+    const script = {
+      turns: [[...SLOW.slice(0, 2), { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } }, ...STEPS.slice(3, 6)]],
+    }
+    const { h, turn1, toolCallId } = await hybrid({
+      script,
+      tools: ["subagent", "todowrite"],
+      passed: [...PASSED],
+      bound: 1_500,
+    })
+    try {
+      const refused = await mcpAnswer(h, 1)
+      const blocked = h.events.find((event) => event.event === "park.rejected")!
+      const second = String(blocked.data?.toolCallId)
+      expect(refused.isError).toBe(true)
+      expect(refused.content[0]!.text).toBe(
+        `vibe-agent: the bridged call todowrite (${second}) was not started. Nothing ran. ` +
+          `subagent (${toolCallId}) is still running. OpenCode can start nothing until it ends. ` +
+          "End your turn now. Do not call todowrite again.",
+      )
+      expect(h.notified.filter((entry) => entry.level === "warning").map((entry) => entry.message)).toEqual([
+        `vibe-agent: todowrite (${second}) was not started, because subagent (${toolCallId}) is still running. ` +
+          "Stop that call to free the session.",
+      ])
+      await turn1.done
+    } finally {
+      await h.dispose()
+    }
+  })
+
   test("dispose with a call still running in OpenCode warns once, naming it and what it swallowed", async () => {
     const { h, turn1, toolCallId } = await hybrid({ script: { turns: [SLOW] }, bound: 100 })
     await backgrounded(h, turn1)
