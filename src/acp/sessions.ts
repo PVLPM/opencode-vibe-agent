@@ -2060,6 +2060,8 @@ export class Sessions {
    * turn seeds the visible history; that seed settles this with the mark.
    */
   private readonly revertFallback = new Set<string>()
+  /** The undo target each session's drain is applying now, and whether the host cleared it. */
+  private readonly applying = new Map<string, { readonly to: string; cleared: boolean }>()
   /**
    * The revert the host staged but has not committed, with the context that was
    * visible when it staged. The desktop stages a rewind and commits it in the
@@ -2752,6 +2754,16 @@ export class Sessions {
   }
 
   /**
+   * A fork that could not be cut owes the child's seed the rebuild warning. A child that has
+   * its own session by now never seeds for this, and the mark would surface on a later,
+   * unrelated restart.
+   */
+  private owesRebuild(childID: string): void {
+    const child = this.entries.get(childID)
+    if (child?.vibeSessionId === undefined && child?.live === undefined) this.rebuilt.add(childID)
+  }
+
+  /**
    * OpenCode forked a session. When its parent is open and its boundary is a
    * Vibe journal id this plugin can identify, the child starts from Vibe's own
    * `session/fork` instead of a text seed. Anything uncertain is left to the
@@ -2788,6 +2800,7 @@ export class Sessions {
       return
     }
     const work = this.serialised(input.parentID, async () => {
+      let first: StepTimeout | undefined
       try {
         const live = parent.live
         if (live !== undefined) {
@@ -2815,7 +2828,6 @@ export class Sessions {
           this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "no journal edge" })
           return
         }
-        let first: StepTimeout | undefined
         /** The parent journal ids this fork was first asked for; a fork does not change them. */
         let before: ReadonlyArray<string | undefined> | undefined
         for (;;) {
@@ -2845,7 +2857,7 @@ export class Sessions {
               return
             }
             if (before !== undefined && !sameIds(before, ids)) {
-              this.rebuilt.add(input.sessionID)
+              this.owesRebuild(input.sessionID)
               this.note("session.fork.failed", {
                 sessionID: input.sessionID,
                 reason: "the saved parent session changed while the fork was retried",
@@ -2902,7 +2914,7 @@ export class Sessions {
           } catch (error) {
             if (!(error instanceof StepTimeout) || !BRANCH_STEPS.has(error.step)) throw error
             if (first !== undefined) {
-              this.rebuilt.add(input.sessionID)
+              this.owesRebuild(input.sessionID)
               this.note("session.fork.failed", { sessionID: input.sessionID, reason: sanitize(error, 300) })
               return
             }
@@ -2913,6 +2925,7 @@ export class Sessions {
       } catch (error) {
         // A native fork is an optimization over the seed, never a new failure
         // surface: the child's first turn still distinguishes its own errors.
+        if (first !== undefined && parent.unconfirmed !== undefined) this.owesRebuild(input.sessionID)
         this.note("session.fork.failed", { sessionID: input.sessionID, reason: sanitize(error, 300) })
       }
     })
@@ -2958,17 +2971,32 @@ export class Sessions {
     if (consumed === cleared) this.consumedReverts.delete(sessionID)
     const waiting = this.rewindTargets.get(sessionID)
     const index = waiting?.findIndex((target) => target.to === cleared) ?? -1
-    if (waiting === undefined || index < 0) return
-    const [target] = waiting.splice(index, 1)
-    if (target?.cut !== undefined) {
-      this.rewindTargets.delete(sessionID)
-      this.rebuilt.add(sessionID)
+    if (waiting === undefined || index < 0) {
+      // The drain took it out of the queue and is applying it now: the drain reads this if
+      // a Stop would otherwise put it back.
+      const applying = this.applying.get(sessionID)
+      if (applying?.to === cleared) applying.cleared = true
       return
     }
-    if (waiting.length === 0) {
+    const [target] = waiting.splice(index, 1)
+    this.dropCleared(sessionID, target?.cut)
+  }
+
+  /**
+   * What is left once a cleared target is out of the queue. With `_rewind/to` already sent
+   * for it, no other waiting cut can be trusted and the next prompt seeds with the warning.
+   */
+  private dropCleared(sessionID: string, cut: RewindCut | undefined): void {
+    if (cut !== undefined) {
       this.rewindTargets.delete(sessionID)
-      if (!this.revertFallback.has(sessionID)) this.settleRevert(sessionID, this.revertPending.get(sessionID))
+      this.rebuilt.add(sessionID)
+      // A newer undo must not settle the revert this one leaves owed a seed.
+      this.revertFallback.add(sessionID)
+      return
     }
+    if ((this.rewindTargets.get(sessionID)?.length ?? 0) > 0) return
+    this.rewindTargets.delete(sessionID)
+    if (!this.revertFallback.has(sessionID)) this.settleRevert(sessionID, this.revertPending.get(sessionID))
   }
 
   /**
@@ -3061,13 +3089,21 @@ export class Sessions {
         if (applied) this.settleRevert(sessionID, this.revertPending.get(sessionID))
         return false
       }
-      const result = await this.applyRevert(entry, target, restarts ?? {}, signal)
+      const applying = { to: target.to, cleared: false }
+      this.applying.set(sessionID, applying)
+      const result = await this.applyRevert(entry, target, restarts ?? {}, signal).finally(() => {
+        this.applying.delete(sessionID)
+      })
       if (result.outcome === "applied") {
         applied = true
         continue
       }
       if (result.outcome === "stopped") {
         if (!this.disposed && !this.closed.has(sessionID)) {
+          if (applying.cleared) {
+            this.dropCleared(sessionID, result.cut)
+            return true
+          }
           const waiting = this.rewindTargets.get(sessionID)
           const restored: RevertTarget = result.cut === undefined ? target : { ...target, cut: result.cut }
           if (waiting === undefined) this.rewindTargets.set(sessionID, [restored])
@@ -3125,6 +3161,8 @@ export class Sessions {
         try {
           const client = await this.ensureClient(entry)
           const reopened = await this.refreshReplay(entry, client)
+          // The cut `_rewind/to` was already sent for; one worked out below is not yet.
+          const asked = cut
           if (cut === undefined) {
             const ids = entry.replayedIds
             const covers = entry.covers
@@ -3151,6 +3189,8 @@ export class Sessions {
               return { outcome: applied ? "applied" : "failed" }
             }
           }
+          // The second attempt reads Stop once more: its start and load can take a while.
+          if (restarts.first !== undefined && signal?.aborted) return { outcome: "stopped", cut: asked }
           await reopened.rewindTo("history", entry.vibeSessionId, cut.messageId, false)
           const applied = await this.finishRewind(entry, snapshot, to, at, cut)
           return { outcome: applied ? "applied" : "failed" }
@@ -3170,6 +3210,8 @@ export class Sessions {
     } catch (error) {
       // The flag stays set: the next turn forces the lineage seed rather
       // than judging a shorter history as already delivered.
+      // A retry refused because the old child is not proven gone still ends in a rebuild.
+      if (restarts.first !== undefined && entry.unconfirmed !== undefined) this.rebuilt.add(sessionID)
       this.note("session.rewind.failed", { sessionID, reason: sanitize(error, 300) })
       return { outcome: "failed" }
     }

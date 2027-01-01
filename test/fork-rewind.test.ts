@@ -4,7 +4,7 @@
 // rest of the suite; the fake keeps a real user-message journal for these.
 
 import { describe, expect, test } from "bun:test"
-import { writeFileSync } from "node:fs"
+import { readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { Schema } from "effect"
 import { NOTICE } from "../src/model/prompt.ts"
@@ -1962,28 +1962,33 @@ describe("a frozen undo or fork", () => {
     expect(received(h, "_rewind/to")).toHaveLength(1)
     expect(received(h, "session/load")).toHaveLength(1)
     expect(h.events.filter((entry) => entry.event === "session.rewound")).toHaveLength(0)
+    // No second attempt was even tried: one would end in a refusal the undo records.
+    expect(logged(h, "session.rewind.failed")).toHaveLength(0)
     expect(warnings(h)).toHaveLength(0)
     expect(await waitFor(() => (running() === 0 ? true : undefined))).toBe(true)
     await h.dispose()
   }, 30_000)
+
+  /** A staged undo of `m2` and the replacement message that applies it, stopped by `signal`. */
+  function undoMessage(h: ReturnType<typeof harness>, signal: AbortSignal) {
+    h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+    h.sessions.observeContext("session-1", ctx("one", { id: "m2b", text: "two edited" }))
+    return h.settle({ prompt: journal("one", { id: "m2b", text: "two edited" }), sessionID: "session-1", signal })
+  }
 
   /** A staged undo of `m2` whose first attempt hangs at `hung`, with Stop pressed while it hangs. */
   async function stoppedHungUndo(
     script: ScriptExtra = { hangFirst: ["_rewind/to"] },
     hung = "_rewind/to",
     timeouts: Partial<Record<TimeoutKey, number>> = {},
+    beforeStop: (h: ReturnType<typeof harness>) => void = () => {},
   ) {
     const h = scripted(3, script, { timeouts: { history: 500, ...timeouts } })
     const before = await twoSaid(h)
-    h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
-    h.sessions.observeContext("session-1", ctx("one", { id: "m2b", text: "two edited" }))
     const abort = new AbortController()
-    const turn = h.settle({
-      prompt: journal("one", { id: "m2b", text: "two edited" }),
-      sessionID: "session-1",
-      signal: abort.signal,
-    })
+    const turn = undoMessage(h, abort.signal)
     await waitFor(() => received(h, hung)[0])
+    beforeStop(h)
     abort.abort()
     return { h, before, settled: await turn }
   }
@@ -2113,6 +2118,235 @@ describe("a frozen undo or fork", () => {
     expect(h.prompts().at(-1)).toContain("<user>\ntwo\n</user>")
     expect(h.prompts().at(-1)).toContain("<user>\nthree\n</user>")
     expect(rowOf(h)?.vibeSessionId).not.toBe(before.vibeSessionId)
+    await h.dispose()
+  }, 30_000)
+
+  test("an undo committed after a cleared cut seeds once and leaves no warning behind", async () => {
+    // `_rewind/to` was sent and never applied, so a newer undo still has its entry to cut.
+    const { h, settled } = await stoppedHungUndo()
+    expectStoppedUndo(h, settled)
+    h.sessions.revertCleared("session-1")
+
+    await h.sessions.reverted({ sessionID: "session-1", to: "m1" })
+    expect(received(h, "_rewind/to")).toHaveLength(1)
+
+    await say(h, "session-1", { id: "m1b", text: "one edited" })
+    expect(received(h, "session/new")).toHaveLength(2)
+    expectWarnedOnce(h)
+
+    // A later change of history is an ordinary restart, not the rebuild again.
+    await say(h, "session-1", { id: "m9", text: "something else" })
+    expect(received(h, "session/new")).toHaveLength(3)
+    expect(warnings(h)).toHaveLength(1)
+    await h.dispose()
+  }, 30_000)
+
+  test("a fork that fails after its child opened its own session leaves the child unwarned", async () => {
+    const barrier = Promise.withResolvers<void>()
+    const held = Promise.withResolvers<void>()
+    let hold = false
+    const h = harness(
+      { loadLeak: true, turns: [[{ text: "a" }], [{ gate: "parent" }, { text: "b" }], [{ text: "c" }]], hang: ["session/fork"] },
+      {
+        timeouts: { history: 500 },
+        history: async (sessionID) => {
+          if (hold && sessionID === "session-2") {
+            held.resolve()
+            await barrier.promise
+          }
+          return []
+        },
+      },
+    )
+    await say(h, "session-1", "one")
+    const parent = say(h, "session-1", "one", "two")
+    await waitFor(() => (h.prompts().length === 2 ? true : undefined))
+    hold = true
+    const child = say(h, "session-2", "one")
+    await held.promise
+    const forked = requestFork(h, { type: "through", messageID: "m1" })
+    barrier.resolve()
+    await child
+    h.open("parent")
+    await parent
+    await forked
+    expect(received(h, "session/fork")).toHaveLength(2)
+
+    await say(h, "session-2", { id: "m9", text: "something else" })
+    expect(warnings(h)).toHaveLength(0)
+    await h.dispose()
+  }, 30_000)
+
+  /** A staged undo of `m2` that hangs at `hung`, cleared by the host, stopped, then followed by a message. */
+  async function clearedWhileApplying(script: ScriptExtra, hung: string, timeouts: Partial<Record<TimeoutKey, number>>) {
+    const { h, before, settled } = await stoppedHungUndo(script, hung, timeouts, (rig) => {
+      rig.sessions.revertCleared("session-1")
+    })
+    expect(finish(settled.parts)?.finishReason.raw).toBe("aborted before start")
+    return { h, before, parts: await say(h, "session-1", "one", "two", "three") }
+  }
+
+  test("a clear during the undo, then Stop, rebuilds when `_rewind/to` was sent", async () => {
+    const { h, parts } = await clearedWhileApplying({ hangFirst: ["_rewind/to"] }, "_rewind/to", { history: 500 })
+    expect(received(h, "_rewind/to")).toHaveLength(1)
+    expect(received(h, "session/new")).toHaveLength(2)
+    expectWarnedOnce(h)
+    expect(text(parts)).toEndWith("c")
+    expect(h.prompts().at(-1)).toContain("<user>\ntwo\n</user>")
+    await h.dispose()
+  }, 30_000)
+
+  test("a clear during the undo, then Stop, drops it when `_rewind/to` was never sent", async () => {
+    const { h, before, parts } = await clearedWhileApplying({ hangFirst: ["session/load"] }, "session/load", {
+      load: 500,
+    })
+    expect(received(h, "_rewind/to")).toHaveLength(0)
+    expect(h.prompts().at(-1)).toBe("<user>\nthree\n</user>")
+    expect(text(parts)).toBe("c")
+    expect(rowOf(h)?.vibeSessionId).toBe(before.vibeSessionId)
+    noFreshSession(h)
+    expect(warnings(h)).toHaveLength(0)
+    await h.dispose()
+  }, 30_000)
+
+  test("Stop between the second attempt's load and its `_rewind/to` sends none", async () => {
+    const abort = new AbortController()
+    let restarted = false
+    const h: ReturnType<typeof harness> = scripted(
+      3,
+      { hangFirst: ["_rewind/to"] },
+      {
+        timeouts: { history: 500 },
+        onNote: (event) => {
+          if (event === "step.restart") restarted = true
+          else if (restarted && event === "child.started") abort.abort()
+        },
+      },
+    )
+    const before = await twoSaid(h)
+
+    const settled = await undoMessage(h, abort.signal)
+
+    expectStoppedUndo(h, settled)
+    expect(received(h, "session/load")).toHaveLength(2)
+    const parts = await editedAfterUndo(h)
+    expect(received(h, "_rewind/to")).toHaveLength(2)
+    expectUndoFinished(h, before, parts)
+    await h.dispose()
+  }, 30_000)
+
+  // Windows only: a POSIX stop never asks the fake job, so the teardown is confirmed there.
+  test.skipIf(process.platform !== "win32").each(["_rewind/to", "session/fork"])(
+    "a teardown left unconfirmed by the retry of %s still carries the rebuild warning",
+    async (method) => {
+      let stuck = false
+      const job = { active: () => (stuck ? 2 : 0), terminate: () => {}, close: () => {} }
+      const h = scripted(3, { hangFirst: [method] }, { contain: () => job, timeouts: { history: 1_500 } })
+      await twoSaid(h)
+      const undo = method === "_rewind/to"
+      const branch = undo
+        ? revertTo(h, "m2")
+        : requestFork(h, { type: "through", messageID: "m2" })
+      await waitFor(() => received(h, method)[0])
+      stuck = true
+      await branch
+      expect(logged(h, "teardown.unconfirmed").length).toBeGreaterThan(0)
+      stuck = false
+
+      if (undo) await editedAfterUndo(h)
+      else await say(h, "session-2", "one", "two", "three")
+
+      expect(received(h, "session/new")).toHaveLength(2)
+      expectWarnedOnce(h)
+      await h.dispose()
+    },
+    30_000,
+  )
+
+  test("a fork whose parent changed during the retry seeds the child with one warning", async () => {
+    const h: ReturnType<typeof harness> = scripted(
+      3,
+      { hangFirst: ["session/fork"] },
+      {
+        timeouts: { history: 500 },
+        onNote: (event) => {
+          if (event !== "step.restart") return
+          const path = join(h.dir, "journal.jsonl")
+          writeFileSync(path, readFileSync(path, "utf8").replaceAll('"u1"', '"z1"'), "utf8")
+        },
+      },
+    )
+    const before = await twoSaid(h)
+    await requestFork(h, { type: "through", messageID: "m2" })
+
+    expect(received(h, "session/fork")).toHaveLength(1)
+    expect(rowOf(h)).toEqual(before)
+    await say(h, "session-2", "one", "two", "three")
+    expect(received(h, "session/new")).toHaveLength(2)
+    expectWarnedOnce(h)
+    await h.dispose()
+  }, 30_000)
+
+  test.each(["undo", "fork"])("a hung start inside a %s is retried once", async (branch) => {
+    const { h, limits } = limitedHarness()
+    await twoSaid(h)
+    limits.set("start", 500, ROOM)
+    rescript(h, 3, { hangFirst: ["initialize"] })
+
+    if (branch === "undo") await revertTo(h, "m2")
+    else await requestFork(h, { type: "through", messageID: "m2" })
+
+    expect(logged(h, "step.restart")).toHaveLength(1)
+    expect(logged(h, "step.restart")[0]?.data).toMatchObject({ step: "start" })
+    expect(logged(h, branch === "undo" ? "session.rewound" : "session.forked")).toHaveLength(1)
+    expect(warnings(h)).toHaveLength(0)
+    await h.dispose()
+  }, 30_000)
+
+  test("the late commit of a stopped undo, after a new one is staged, applies neither twice", async () => {
+    const { h, settled } = await stoppedHungUndo()
+    expectStoppedUndo(h, settled)
+    h.sessions.revertStaged({ sessionID: "session-1", to: "m1" })
+
+    await h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+    expect(received(h, "_rewind/to")).toHaveLength(1)
+
+    await say(h, "session-1", { id: "m1b", text: "one edited" })
+    expect(rewinds(h).slice(1)).toEqual(["u2", "u1"])
+    expect(h.prompts()).toHaveLength(3)
+    expect(warnings(h)).toHaveLength(0)
+    noFreshSession(h)
+    await h.dispose()
+  }, 30_000)
+
+  test("Stop while the undo reads its row makes no attempt and leaves it owed", async () => {
+    const read = Promise.withResolvers<void>()
+    const reading = Promise.withResolvers<void>()
+    let reads = -1
+    class HeldStorage extends MemoryStorage {
+      override async get(key: Parameters<MemoryStorage["get"]>[0]): ReturnType<MemoryStorage["get"]> {
+        // The turn reads its row first; the undo's own read is the second.
+        if (reads >= 0 && key === "session/session-1" && ++reads === 2) {
+          reading.resolve()
+          await read.promise
+        }
+        return await super.get(key)
+      }
+    }
+    const h = scripted(3, {}, { storage: new HeldStorage() })
+    const before = await twoSaid(h)
+    const abort = new AbortController()
+    reads = 0
+    const turn = undoMessage(h, abort.signal)
+    await reading.promise
+    abort.abort()
+    read.resolve()
+
+    expect(finish((await turn).parts)?.finishReason.raw).toBe("aborted before start")
+    expect(received(h, "session/load")).toHaveLength(0)
+    expect(received(h, "_rewind/to")).toHaveLength(0)
+    const parts = await editedAfterUndo(h)
+    expectUndoFinished(h, before, parts)
     await h.dispose()
   }, 30_000)
 })
