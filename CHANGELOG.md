@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **A busy plugin no longer leaves a Vibe session without tools.** The tool bridge gave up on the tool list after 2 s,
+  while the log still said the tools were bridged. It now waits up to 20 s.
 - **Stopping a running command now stops the turn.** OpenCode reports a stopped `shell` as a failed command rather than
   as a stop. The turn stayed open, and about a minute later the session started again by itself and could run the command
   again.

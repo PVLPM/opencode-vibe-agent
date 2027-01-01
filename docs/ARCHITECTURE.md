@@ -791,6 +791,9 @@ A child's environment is fixed at spawn. Every child, the spare and discovery in
   never in its arguments, which other processes can list. A hello that names another session is refused.
 - Every declaration has a new nonce in its arguments. Vibe caches discovered tools by command and arguments, and a cache
   hit would answer without starting the bridge.
+- The bridge holds `tools/list` for up to 20 s (`HOLD_MS`) until the plugin sends the session's tools, because Vibe
+  asks once and never again. An empty answer after that is one line on the bridge's stderr. When the pipe cannot be
+  connected at all, held lists are answered at once.
 - A crashed host leaves its unix endpoint behind. Each activation removes those older than 30 minutes that belong to
   this user and answer no connection, up to 200.
 
