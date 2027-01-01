@@ -69,13 +69,13 @@ interface Awake {
 /**
  * The time awake from `last` to `clock.now()` (§3.1): one gap counts for at most `cap`
  * milliseconds, so the time asleep between two ticks is not a limit's. `skipped` is the rest
- * of the gap; a clock set back gives none.
+ * of the gap, and negative for a clock set back, which counts as no time at all.
  */
 export function awakeBetween(clock: Clock, last: number, cap: number): Awake {
   const now = clock.now()
-  // A clock set back gives a negative difference, which would push the limit out.
-  const gap = Math.max(0, now - last)
-  const counted = Math.min(gap, cap)
+  const gap = now - last
+  // A clock set back gives a negative gap, which would push the limit out.
+  const counted = Math.max(0, Math.min(gap, cap))
   return { now, counted, skipped: gap - counted }
 }
 

@@ -580,7 +580,12 @@ describe("the reply limit", () => {
     }
   }, 20_000)
 
-  test("a long sleep does not trip the limit, and the silence after it does", async () => {
+  // The jump, and the seconds of silence still missing after it: a tick after sleep counts as two
+  // of the five, and a clock set back counts as none and takes none away.
+  test.each([
+    ["an hour asleep", 3_600_000, 3],
+    ["a clock set back an hour", -3_600_000, 5],
+  ] as const)("%s does not trip the limit, and the silence after it does", async (_label, jump, missing) => {
     const clock = testClock()
     const h = harness(
       { turns: [[{ afterMs: 30_000 }]], silent: true },
@@ -593,14 +598,11 @@ describe("the reply limit", () => {
       void turn.then(() => {
         done = true
       })
-      // One hour asleep: the tick after it counts as two seconds of the five.
-      clock.advance(3_600_000)
+      clock.advance(jump)
       expect(done).toBe(false)
       expect(h.events.some((entry) => entry.event === "turn.silent")).toBe(false)
-      // Three more seconds of real silence reach the limit.
-      clock.advance(1_000)
-      clock.advance(1_000)
-      expect(done).toBe(false)
+      for (let second = 1; second < missing; second += 1) clock.advance(1_000)
+      expect(h.events.some((entry) => entry.event === "turn.silent")).toBe(false)
       clock.advance(1_000)
       await waitFor(() => (h.events.some((entry) => entry.event === "turn.silent") ? true : undefined), 1_000)
       const result = await turn
