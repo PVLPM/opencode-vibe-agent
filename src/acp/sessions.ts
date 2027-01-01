@@ -687,6 +687,8 @@ interface Live {
    * completed restart.
    */
   restartFailed?: true
+  /** Set once this message used its one restart after a step timed out (§3.1). */
+  restarted: boolean
   /** The last cumulative counters seen while this turn's prompt was in flight. */
   usage?: Counts
   /**
@@ -3418,6 +3420,7 @@ export class Sessions {
       fibers: new Set(),
       delivered: false,
       detached: false,
+      restarted: false,
       step: new Set(),
     }
     // A turn that carries no notification ids has no `wakes` at all, rather than an empty one.
@@ -4036,8 +4039,8 @@ export class Sessions {
   }
 
   private async start(entry: Entry, live: Live, input: RunInput, planned: Plan): Promise<void> {
-    // What this turn sends, and the one thing that can still change it: a reopen the
-    // plugin's own idle retirement made necessary, which falls back to a seed below.
+    // What this turn sends, and the one thing that can still change it: a saved session
+    // Vibe will not reopen, which `prepared` replaces with a seed.
     let plan = planned
     const onAbort = () => {
       void this.fence(live, "aborted")
@@ -4062,66 +4065,9 @@ export class Sessions {
       // its bridge has no tools for good: the session moves to a new one. The plugin ends this
       // child itself, as the idle clock does, so a load Vibe refuses recovers on a seed (§4.6).
       if (entry.bridgeLost === true) await this.retire(entry, "graceful", true)
-      let client = await this.connection(entry, live)
-      let opened: SessionResponse
-      try {
-        opened = await this.open(client, entry, live)
-      } catch (error) {
-        // A saved session Vibe will not reopen — after this plugin ended its child for
-        // being idle, or with the journal-poison rejection ("cannot be reconfigured after
-        // session creation") whose replay fails identically on every retry, or while
-        // another OpenCode process has it open, which lasts until that one goes idle —
-        // never recovers by retrying. The turn restarts the lineage and sends the seed a first
-        // turn would have sent, the visible history and nothing else, and says what that
-        // cost (§3.1, §2.4). A row whose in-flight marker is still unproven keeps its
-        // refusal, because a seeded copy would run messages the reopened session may
-        // already hold.
-        const reopening = entry.vibeSessionId
-        const reopen = error instanceof ReopenRefused ? error : undefined
-        const cause = reopen?.cause ?? (entry.idleRetired === true ? "idle" : undefined)
-        if (reopening === undefined || entry.unverified !== undefined || cause === undefined) throw error
-        if (live.fenced.value || error instanceof StepTimeout) throw error
-        const reason = reopen?.reason ?? sanitize(error, 300)
-        this.note("session.reopen.failed", { sessionID: entry.sessionID, reason })
-        this.options.notify?.("warning", replacedNotice(reopening, reason, cause))
-        await this.restartForTurn(live, entry, "reopen")
-        // The seed is the whole visible history, checkpoint included: it is Vibe's context
-        // now, so nothing of the old lineage — nor its mirror — survives (§3.3, §3.4).
-        plan = {
-          ...plan,
-          seedSession: true,
-          restart: false,
-          catchUp: undefined,
-          foreign: plan.seedForeign,
-          checkpoint: false,
-          mirror: false,
-          behind: [],
-        }
-        client = await this.connection(entry, live)
-        opened = await this.open(client, entry, live)
-      }
-      // The session is open; the bridge has to have said hello before a
-      // prompt can be sent, because that hello is what the tools arrived on (§4.6).
-      await this.requireBridge(entry, client, live)
-      // A row storage still marks in flight is reconciled against the replay this
-      // very load carried, before any setting is written and before anything is sent.
-      if (entry.unverified !== undefined) await this.confirm(entry, plan.all)
-      const options = await this.control(client, entry, live, input)
-      const gated = await this.allowance(client, entry, live, input.model, options)
-      // With `allowPayg: false` the guard refuses on a reading whose reset day has passed, and on
-      // one with no usage figure (§5). A refused turn earns no follow read, so either would hold for
-      // the rest of the session: read again first. A figure the gate has just failed to get is not
-      // asked for twice in one turn.
-      const missing = !gated && entry.balance?.usage === undefined
-      if (this.options.allowPayg === false && (missing || resetPassed(entry.balance))) {
-        await this.follow(client, entry, live)
-      }
-      // The allowance the gate read is what `allowPayg: false` refuses on (§5): after the
-      // settings above are written and before anything is sent, so a refused turn dispatches
-      // no prompt and leaves no more trace than the gate's own refusal does.
-      // A turn stopped during that read is over, and has no refusal to report.
-      if (live.fenced.value) return
-      this.guard(entry)
+      const ready = await this.prepared(entry, live, input, plan)
+      const { client, opened, options } = ready
+      plan = ready.plan
       // The mirror of the host's own compaction (§3.3): Vibe compacts the session before
       // this prompt, so what answers is a session that survives the checkpoint instead of
       // one rebuilding its context from the host's summary.
@@ -4425,6 +4371,100 @@ export class Sessions {
     if (live.fenced.value && live.violation === undefined) return
     if (live.violation !== undefined) throw live.violation
     if (failure !== undefined) throw failure
+  }
+
+  /**
+   * Everything a prompt needs first: the child, its Vibe session, the bridge, the settings and
+   * the account gate. A start, load or settings step past its limit ends the child and this is
+   * run once more (§3.1). Nothing has been sent yet, so running it again repeats no prompt.
+   */
+  private async prepared(
+    entry: Entry,
+    live: Live,
+    input: RunInput,
+    planned: Plan,
+  ): Promise<{ client: AcpClient; opened: SessionResponse; options: ReadonlyArray<ConfigOption>; plan: Plan }> {
+    let plan = planned
+    /** The Vibe session this message found; absent once it has to make one. */
+    let saved = entry.vibeSessionId
+    /** Why the last child was ended, which ending one over a timeout must not replace. */
+    let idled = entry.idleRetired
+    let first: StepTimeout | undefined
+    for (;;) {
+      try {
+        let client = await this.connection(entry, live)
+        let opened: SessionResponse
+        try {
+          opened = await this.open(client, entry, live)
+        } catch (error) {
+          // A saved session Vibe will not reopen — after this plugin ended its child for
+          // being idle, or with the journal-poison rejection ("cannot be reconfigured after
+          // session creation") whose replay fails identically on every retry, or while
+          // another OpenCode process has it open, which lasts until that one goes idle —
+          // never recovers by retrying. The turn restarts the lineage and sends the seed a first
+          // turn would have sent, the visible history and nothing else, and says what that
+          // cost (§3.1, §2.4). A row whose in-flight marker is still unproven keeps its
+          // refusal, because a seeded copy would run messages the reopened session may
+          // already hold.
+          const reopening = entry.vibeSessionId
+          const reopen = error instanceof ReopenRefused ? error : undefined
+          const cause = reopen?.cause ?? (entry.idleRetired === true ? "idle" : undefined)
+          if (reopening === undefined || entry.unverified !== undefined || cause === undefined) throw error
+          if (live.fenced.value || error instanceof StepTimeout) throw error
+          const reason = reopen?.reason ?? sanitize(error, 300)
+          this.note("session.reopen.failed", { sessionID: entry.sessionID, reason })
+          this.options.notify?.("warning", replacedNotice(reopening, reason, cause))
+          await this.restartForTurn(live, entry, "reopen")
+          // The seed has no saved session, and no earlier end of a child left to answer for.
+          saved = undefined
+          idled = undefined
+          plan = asSeed(plan)
+          client = await this.connection(entry, live)
+          opened = await this.open(client, entry, live)
+        }
+        // The session is open; the bridge has to have said hello before a
+        // prompt can be sent, because that hello is what the tools arrived on (§4.6).
+        await this.requireBridge(entry, client, live)
+        // A row storage still marks in flight is reconciled against the replay this
+        // very load carried, before any setting is written and before anything is sent.
+        if (entry.unverified !== undefined) await this.confirm(entry, plan.all)
+        const options = await this.control(client, entry, live, input)
+        const gated = await this.allowance(client, entry, live, input.model, options)
+        // With `allowPayg: false` the guard refuses on a reading whose reset day has passed, and on
+        // one with no usage figure (§5). A refused turn earns no follow read, so either would hold for
+        // the rest of the session: read again first. A figure the gate has just failed to get is not
+        // asked for twice in one turn.
+        const missing = !gated && entry.balance?.usage === undefined
+        if (this.options.allowPayg === false && (missing || resetPassed(entry.balance))) {
+          await this.follow(client, entry, live)
+        }
+        // The allowance the gate read is what `allowPayg: false` refuses on (§5): after the
+        // settings above are written and before anything is sent, so a refused turn dispatches
+        // no prompt and leaves no more trace than the gate's own refusal does.
+        // A turn stopped during that read is over, and has no refusal to report.
+        if (live.fenced.value) throw cancelled()
+        this.guard(entry)
+        return { client, opened, options, plan }
+      } catch (error) {
+        if (!(error instanceof StepTimeout) || !(error.step in RESTARTED_STEPS)) throw error
+        // A session made for this message has received no prompt, and Vibe may not reopen
+        // one: the next attempt, or the next message, makes its own.
+        if (saved === undefined) {
+          entry.vibeSessionId = undefined
+          entry.messages = undefined
+        }
+        const closing = this.retire(entry, "immediate")
+        entry.idleRetired = idled
+        if (live.fenced.value) throw cancelled()
+        if (live.restarted) throw gaveUp(first ?? error, error)
+        live.restarted = true
+        first = error
+        this.note("step.restart", { sessionID: entry.sessionID, step: error.step, seconds: error.seconds })
+        await closing
+        await this.reap(entry)
+        if (live.fenced.value || this.disposed || this.closed.has(entry.sessionID)) throw cancelled()
+      }
+    }
   }
 
   /**
@@ -4840,6 +4880,8 @@ export class Sessions {
       // proven gone refuses the replacement instead of starting beside it.
       await this.reap(entry)
       if (live.fenced.value) throw cancelled()
+      // A turn that waited on a handshake past its limit has had its first attempt (§3.1).
+      if (error instanceof StepTimeout) throw error
       return undefined
     }
     // The spare settled this in its own handshake, before it had an entry to hand it to.
@@ -7613,6 +7655,43 @@ export class Sessions {
         "the next attempt retries the teardown.",
     )
   }
+}
+
+/**
+ * The plan of a turn that seeds a new Vibe session. The seed is the whole visible history,
+ * checkpoint included: it is Vibe's context now, so nothing of the old lineage, nor its mirror,
+ * survives (§3.3, §3.4).
+ */
+function asSeed(plan: Plan): Plan {
+  return {
+    ...plan,
+    seedSession: true,
+    restart: false,
+    catchUp: undefined,
+    foreign: plan.seedForeign,
+    checkpoint: false,
+    mirror: false,
+    behind: [],
+  }
+}
+
+/** The steps whose timeout restarts the message, as its error words them (§3.1). */
+const RESTARTED_STEPS: Partial<Record<StepKey, string>> = {
+  start: "starting Vibe",
+  load: "loading the saved session",
+  settings: "changing a setting",
+}
+
+/** What a message fails with once its one restart also reached a limit. */
+function gaveUp(first: StepTimeout, second: StepTimeout): StepTimeout {
+  const took = (timeout: StepTimeout) => `${RESTARTED_STEPS[timeout.step]} took longer than ${timeout.seconds} s`
+  const said = first.step === second.step ? `${took(second)}, twice` : `${took(second)}, after ${took(first)}`
+  return new StepTimeout(
+    second.step,
+    second.seconds * 1000,
+    `vibe-agent: ${said}, so your message was not sent. Send it again, or change "timeouts.${second.step}" in ` +
+      "vibe-agent.json.",
+  )
 }
 
 /** How a retirement ends the child: after the stdin grace, or now. */

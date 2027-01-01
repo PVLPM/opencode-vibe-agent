@@ -159,8 +159,9 @@ function asked(step: StepKey, first: number, ...rest: number[]) {
 describe("each request of a turn is bounded by its step", () => {
   test.each([
     ["initialize", "start", [500]],
-    // The handshake shares this key and is not hung, so only the second request is held tight.
-    ["session/new", "start", [ROOM, 500]],
+    // The handshake shares this key and is not hung, so only `session/new` is held tight, in
+    // the first child and in the one that replaces it.
+    ["session/new", "start", [ROOM, 500, ROOM, 500]],
     ["session/set_config_option", "settings", [500]],
   ] as const)("%s by %s", async (method, step, [first, ...rest]) => {
     const h = scripted([method], { limit: asked(step, first, ...rest) })
@@ -188,7 +189,7 @@ describe("each request of a turn is bounded by its step", () => {
     await h.dispose()
   })
 
-  test("a handshake that offered elicitation starts no second child after its limit", async () => {
+  test("a handshake that offered elicitation starts no child of its own after its limit", async () => {
     const forms: FormBridge = {
       usable: () => true,
       create: async () => ({ id: "form-1" }),
@@ -200,7 +201,8 @@ describe("each request of a turn is bounded by its step", () => {
     await endedBy(h, result, "start")
     // The abandoned handshake gets a moment to do the wrong thing.
     await new Promise((resolve) => setTimeout(resolve, 500))
-    expect(h.entries("start")).toHaveLength(1)
+    // The first attempt's child and the restart's.
+    expect(h.entries("start")).toHaveLength(2)
     expect(running()).toBe(0)
     await h.dispose()
   })
@@ -235,13 +237,13 @@ describe("each request of a turn is bounded by its step", () => {
     rmSync(dir, { recursive: true, force: true })
   })
 
-  test("the turn after a timeout runs in a new child", async () => {
+  test("the turn that timed out and the one after it run in a new child", async () => {
     const h = harness(
-      { hangOnce: ["session/set_config_option"], turns: [[{ text: "two" }]] },
+      { hangOnce: ["session/set_config_option"], turns: [[{ text: "one" }], [{ text: "two" }]] },
       { limit: asked("settings", 500, ROOM) },
     )
     const first = await h.settle({ prompt: userPrompt("one") })
-    expect(first.error).toBeInstanceOf(StepTimeout)
+    expect(first.error).toBeUndefined()
     const second = await h.settle({ prompt: conversation("one", "two") })
     expect(second.error).toBeUndefined()
     expect(text(second.parts)).toBe("two")

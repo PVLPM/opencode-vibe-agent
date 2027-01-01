@@ -19,7 +19,7 @@ The fake reads a JSON script and logs every message it receives to `fake.jsonl`.
 | `h.prompts()` | the prompt text of every `session/prompt` the fake received |
 | `h.entries(event)` | log entries with that `ev`, such as `recv`, `mcp-spawn`, `mcp-result` |
 | `h.childEnv()` | only the environment variables a test asked about, never a dump |
-| `h.events` | the same lifecycle notes `VIBE_AGENT_DEBUG` would log |
+| `h.events` | the lifecycle notes `VIBE_AGENT_DEBUG` would log, and `step.slow`, which is logged without it |
 | `h.notified` | the level and sentence of every refusal this part raised |
 
 ### A first case

@@ -205,12 +205,20 @@ running.
   | `discovery` | everything one model discovery sends, under a single limit (§3.7) |
 
 - `session/prompt`, `/compact` included, is not bounded. `_account/read` keeps its own 10 s (§5).
-- A step that is not answered in time may still be running, so the child is ended. The turn fails with an error that
-  names the step and its setting. A timed-out `session/load` is never read as a session Vibe will not open, so no
-  replacement session is started and the stored row keeps its Vibe session id. An undo is the exception: a load or a
-  rewind that times out there fails it, and the next turn starts a new session with the history OpenCode shows.
-- A prestarted spare's `start` clock runs from when it was started. A turn that takes over a spare whose handshake
-  timed out spawns a child of its own.
+- A step that is not answered in time may still be running, so the child is ended. A timed-out `session/load` is never
+  read as a session Vibe will not open, so no replacement session is started for it and the stored row keeps its Vibe
+  session id. An undo is the exception: any step that reaches its limit there fails it, and the next turn starts a new
+  session with the history OpenCode shows.
+- A `start`, `load` or `settings` limit reached while a message is prepared restarts once: the child is ended and the
+  same message, which Vibe has not received, is prepared again in a new one. A message has one such restart, whichever
+  step timed out. A second limit fails it with an error that names the step and its setting. The restart is separate
+  from the seed of *Reopening a session*, which a message also has at most once.
+- The restart waits for the teardown. A child that cannot be confirmed gone is not replaced (§3.5), and a stopped or
+  closed session or a plugin shutting down gets no second attempt.
+- A Vibe session created for that message has received no prompt, so it is forgotten with its child and another is
+  created. Why the earlier child was ended is kept, so a load Vibe refuses afterwards is read as it would have been.
+- A prestarted spare's `start` clock runs from when it was started. A turn waiting on a spare whose handshake times out
+  has had its first attempt.
 - The clock counts only time the computer is awake: it ticks once a second, and one tick counts for at most two.
 - A step that used more than half of its limit writes `step.slow` with the step, the time and the limit in
   milliseconds to the log file (§3.11). `VIBE_AGENT_DEBUG` is not needed, and no surface shows it.

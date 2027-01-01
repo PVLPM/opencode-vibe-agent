@@ -109,10 +109,11 @@ also finds processes by id, so if Vibe has already exited and Windows has reused
 | `history` | 120 | one undo, fork or close request |
 | `discovery` | 600 | one whole model discovery |
 
-A step that reaches its limit ends that `vibe-acp` process, because the request may still be running in it. The message
-fails with an error that names the step and the setting, and the saved Vibe session is kept. A discovery that reaches its
-limit keeps the models already listed. An undo or fork that reaches one ends like one Vibe refuses: the conversation
-continues in a new Vibe session with the history OpenCode shows.
+A step that reaches its limit ends that `vibe-acp` process, because the request may still be running in it. A `start`,
+`load` or `settings` step is then tried once more in a new process, and the message is sent once. If a limit is reached
+again, the message is not sent and fails with an error that names the step and the setting. The saved Vibe session is
+kept. A discovery that reaches its limit keeps the models already listed. An undo or fork that reaches one ends like one
+Vibe refuses: the conversation continues in a new Vibe session with the history OpenCode shows.
 
 Time the computer spends asleep does not count. A reply has no limit.
 

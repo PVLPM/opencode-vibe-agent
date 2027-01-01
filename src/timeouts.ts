@@ -31,11 +31,12 @@ export type StepKey = Extract<TimeoutKey, "start" | "load" | "settings" | "histo
 export class StepTimeout extends Error {
   readonly step: StepKey
   readonly seconds: number
-  constructor(step: StepKey, ms: number) {
+  constructor(step: StepKey, ms: number, message?: string) {
     const seconds = ms / 1000
     super(
-      `vibe-agent: Vibe did not finish the "${step}" step within ${seconds} s, so its process was ended. ` +
-        `Set "timeouts.${step}" in vibe-agent.json to change the limit.`,
+      message ??
+        `vibe-agent: Vibe did not finish the "${step}" step within ${seconds} s, so its process was ended. ` +
+          `Set "timeouts.${step}" in vibe-agent.json to change the limit.`,
     )
     this.name = "StepTimeout"
     this.step = step
