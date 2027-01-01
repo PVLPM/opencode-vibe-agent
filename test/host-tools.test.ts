@@ -1949,36 +1949,28 @@ ${SYSTEM}`)])
     const result = await h.settle({ prompt: userPrompt("one") })
     expect(result.error).toBeUndefined()
     expect(text(result.parts)).toBe("slow")
-    expect(h.events.some((entry) => entry.event === "bridge.hello-late")).toBe(false)
     await h.dispose()
   }, 20_000)
 
-  test("a hello after the grace refuses the turn, notes how late it was, and the next turn runs", async () => {
-    // An idle retirement makes the next turn `session/load`; the bridge then says hello 3 s
-    // after that answer, past the injected 0.5 s grace, and the next turn reuses the session.
-    // The 6 s idle keeps the child alive past the delayed spawn so the late hello can land.
+  test("a missed hello refuses that turn and retires the child, so the next turn hears its own bridge", async () => {
+    // Nothing connects from the first child: its script is not there yet.
+    const script = join(mkdtempSync(join(tmpdir(), "vibe-bridge-")), "bridge.mjs")
     const h = harness(
-      { mcpSpawnDelayMs: { load: 3_000 }, turns: [[{ text: "one" }], [{ text: "two" }]] },
-      { hostTools: [], bridgeHelloGraceMs: 500, idleTimeoutMs: 6_000 },
+      { turns: [[{ text: "two" }]] },
+      { hostTools: [], bridgeScript: script, bridgeHelloGraceMs: 3_000 },
     )
     await h.ready()
     const tools = [tool("read")]
-    const first = await h.settle({ prompt: systemPrompt(SYSTEM, "one"), tools })
-    expect(first.error).toBeUndefined()
-    expect(text(first.parts)).toBe("one")
-    await waitFor(() => (running() === 0 ? true : undefined), 10_000)
-    const refused = await h.settle({ prompt: conversation("one", "two"), tools })
+    const refused = await h.settle({ prompt: userPrompt("one"), tools })
     // SAFETY: the harness hands back the error the turn threw, so its own message is this one.
     expect((refused.error as Error).message).toContain("the bridge did not say hello after `session/new`")
-    const late = await waitFor(
-      () => h.events.find((entry) => entry.event === "bridge.hello-late" && entry.data?.sessionID === "session-1"),
-      10_000,
-    )
-    expect(Number(late.data?.lateMs)).toBeGreaterThan(0)
-    const next = await h.settle({ prompt: conversation("one", "two"), tools })
+    expect(running()).toBe(0)
+    copyFileSync(BRIDGE_SCRIPT, script)
+    const next = await h.settle({ prompt: userPrompt("one"), tools })
     expect(next.error).toBeUndefined()
     expect(text(next.parts)).toBe("two")
-    expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+    // Nothing was delivered to the first session, so the new child opens one of its own.
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
     await h.dispose()
   }, 30_000)
 
@@ -2015,12 +2007,11 @@ ${SYSTEM}`)])
     const next = await h.settle({ prompt: userPrompt("one") })
     expect(next.error).toBeUndefined()
     expect(text(next.parts)).toContain("recovered")
-    expect(h.events.some((entry) => entry.event === "bridge.hello-late")).toBe(false)
   }
 
   test("an abort during the hello wait settles at once and the next turn is not refused", async () => {
     // A long grace makes the timing plain: the aborted turn must not wait it out, and the
-    // child it retired must not leave a miss that refuses the replacement.
+    // child it retired must not take the replacement with it.
     const h = harness(
       { mcpSpawnDelayMs: 2_500, turns: [[{ text: "recovered" }]] },
       { hostTools: [], bridgeHelloGraceMs: LONG_GRACE_MS },
@@ -2033,15 +2024,13 @@ ${SYSTEM}`)])
     abort.abort()
     expectCancelled(await turn, started)
     // The next turn spawns a fresh child and runs once the delayed bridge says hello.
-    // A miss recorded for the aborted child would refuse it before the hello could.
     await recoveredTurn(h)
     await h.dispose()
   }, 30_000)
 
   test("a child exit during the hello wait ends the turn and the replacement's hello runs the next", async () => {
     // The first child dies after `session/new` answers, while the turn waits for its bridge.
-    // The wait must end with the exit, not record a miss for a child that is gone; the next
-    // turn's fresh child hears its bridge on time and runs.
+    // The wait must end with the exit; the next turn's fresh child hears its bridge on time and runs.
     const h = harness(
       { exitAfterOpenMs: { new: 100 }, mcpSpawnDelayMs: 2_000, turns: [[{ text: "recovered" }]] },
       { hostTools: [], bridgeHelloGraceMs: LONG_GRACE_MS },

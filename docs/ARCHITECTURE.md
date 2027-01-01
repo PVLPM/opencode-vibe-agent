@@ -778,8 +778,9 @@ A child's environment is fixed at spawn. Every child, the spare and discovery in
 
 - The model has no tools without the bridge, so a turn is refused with the cause. The causes are `hostTools` turned
   off, no JavaScript runtime, an endpoint that could not be bound, and a bridge that does not connect.
-- After `session/new`, a turn waits up to 10 s (`BRIDGE_HELLO_GRACE_MS`) for the bridge to say hello, once per session.
-  Later turns are refused until a late hello arrives or the child is replaced.
+- After `session/new` or `session/load`, a turn waits up to 10 s (`BRIDGE_HELLO_GRACE_MS`) for the bridge to say hello,
+  once per child. A miss refuses that turn and ends the child (§3.5), so the next turn starts a new one and waits for
+  its hello.
 
 #### The connection
 

@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **A tool bridge that fails to connect no longer refuses every later turn.** That turn is refused with the cause, and
+  the next one starts a new Vibe process.
 - **A dropped bridge connection no longer costs a session its tools.** The bridge stayed up and refused every later call.
   It now exits, and Vibe starts a new one at the next call.
 - **A busy plugin no longer leaves a Vibe session without tools.** The tool bridge gave up on the tool list after 2 s,
