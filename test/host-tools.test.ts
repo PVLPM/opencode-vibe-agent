@@ -3545,6 +3545,72 @@ describe("a slow bridged call", () => {
     }
   })
 
+  /** Vibe sends the call, waits for nothing, and then ends the turn as `last` says. */
+  const afterCall = (...last: object[]) => [
+    ...SLOW.slice(0, 2),
+    { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
+    { gate: "die" },
+    ...last,
+  ]
+  const result = (toolCallId: string) => continuation("delegate this", toolCallId, { type: "text", value: "ok" })
+  /** The message of the error a request failed with; empty when it did not. */
+  const failure = (settled: Settled) => (settled.error instanceof Error ? settled.error.message : "")
+
+  /** Lets an `afterCall` turn end once the stream that carried its call has: nobody reads it. */
+  async function endsUnread(h: Harness, turn1: LiveTurn): Promise<void> {
+    await waitFor(() => finish(turn1.parts))
+    h.open("die")
+    await waitFor(() => h.events.find((event) => event.event === "turn.ended"))
+  }
+
+  test("a turn that fails after the result is given fails the continuation that gave it", async () => {
+    const script = { turns: [[...SLOW.slice(0, 3), { text: "partial" }, { failPrompt: "Rate limit exceeded" }]] }
+    const { h, turn1, toolCallId } = await hybrid({ script })
+    try {
+      const next = await h.settle({ prompt: result(toolCallId) })
+      expect(failure(next)).toContain("Rate limit exceeded")
+      // What the turn wrote before it failed is still shown.
+      expect(text(next.parts)).toBe("partial")
+      await turn1.done
+      // Said once: a repeat of the same request is a late result like any other.
+      const again = await h.settle({ prompt: result(toolCallId) })
+      expect(again.error).toBeUndefined()
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test.each([
+    ["a refused prompt", { failPrompt: "Rate limit exceeded" }, "Rate limit exceeded"],
+    ["a crashed child", { exit: 1 }, ""],
+  ])("%s that ends a turn nobody is reading fails the continuation that follows", async (_, last, says) => {
+    const { h, turn1, toolCallId } = await hybrid({ script: { turns: [afterCall(last)] }, cancelSettleMs: 300 })
+    try {
+      await endsUnread(h, turn1)
+      const next = await h.settle({ prompt: result(toolCallId) })
+      expect(next.error).toBeInstanceOf(Error)
+      expect(failure(next)).toContain(says)
+      expect((await h.settle({ prompt: result(toolCallId) })).error).toBeUndefined()
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a continuation with a new message runs its turn, whatever the last one failed with", async () => {
+    const script = { turns: [afterCall({ failPrompt: "Rate limit exceeded" }), [{ text: "next" }]] }
+    const { h, turn1, toolCallId } = await hybrid({ script })
+    try {
+      await endsUnread(h, turn1)
+      const next = await h.settle({
+        prompt: [...result(toolCallId), ...userPrompt("carry on")],
+      })
+      expect(next.error).toBeUndefined()
+      expect(text(next.parts)).toBe("next")
+    } finally {
+      await h.dispose()
+    }
+  })
+
   test("a feedback reject is left to the continuation the host sends", async () => {
     const { h, turn1, toolCallId } = await hybrid({ script: { turns: [SLOW] } })
     try {

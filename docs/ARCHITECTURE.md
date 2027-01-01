@@ -825,6 +825,9 @@ Further rules:
   at the turn's end, leaves the message to the continuation those calls bring, even when that turn is already over.
 - A second call, or one made while an earlier one is still running, is not refused.
 - Refusals and denials cross MCP as `isError: true` results. Vibe drops the text of a JSON-RPC error.
+- A turn that fails after its stream ended, as on a rate limit or a child crash, keeps the failure. The request that
+  continues it shows what the turn wrote and then fails with it, once. A turn the user cancelled or steered stays
+  silent, and a request that also carries a new user message starts its turn instead.
 - A result for a call that is no longer parked is discarded. A tool that may have run is never run again.
 - A closed connection, an aborted step, the turn's end or dispose fails the park. So does a cancel from Vibe, except as
   set out below.

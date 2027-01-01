@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **A turn that fails after a tool call is no longer an empty success.** A rate limit or a Vibe crash at that point
+  ended the reply with no error, also for the agent that started a Vibe subagent. The next request now fails with it.
 - **A tool bridge that fails to connect no longer refuses every later turn.** That turn is refused with the cause, and
   the next one starts a new Vibe process.
 - **A dropped bridge connection no longer costs a session its tools.** The bridge stayed up and refused every later call.

@@ -954,6 +954,11 @@ interface Entry {
    */
   backlog?: TurnEvent[]
   /**
+   * What a turn failed with after its own stream had ended (§4.6). The request that continues
+   * the turn throws it once; without this the failure would reach nobody.
+   */
+  failed?: unknown
+  /**
    * The texts of the notices this plugin itself enqueued to wake a session (§4.6). A request
    * that carries nothing but them is not sent to Vibe: it exists to hand the detached turn
    * the stream, and the call, it was waiting for.
@@ -3406,6 +3411,8 @@ export class Sessions {
     // A turn that carries no notification ids has no `wakes` at all, rather than an empty one.
     if (wakes !== undefined && wakes.length > 0) live.wakes = wakes
     entry.live = live
+    // This request starts a turn of its own: an earlier failure nobody asked about is past.
+    entry.failed = undefined
     try {
       await this.start(entry, live, input, plan)
       // The fallback consumed the revert; a failure above keeps the flag so the
@@ -4393,6 +4400,10 @@ export class Sessions {
       if (failure instanceof Error) failure = this.explained(failure, entry)
     }
     this.note("turn.ended", { sessionID: entry.sessionID, fenced: live.fenced.value })
+    // The stream this turn was given has ended once the sink moved off it: what is thrown
+    // below reaches nobody, so the continuation gets it (§4.6). A fence stays silent.
+    const lost = live.violation ?? (live.fenced.value ? undefined : failure)
+    if (live.emit !== input.emit) entry.failed = lost
     // A fence the user asked for stays silent, which is what makes a cancel silent. One
     // this turn had to make still says why: its violation outlives the fence (D4).
     if (live.fenced.value && live.violation === undefined) return
@@ -6893,7 +6904,16 @@ export class Sessions {
     if (this.owes(entry, this.rendered(input, entry))) {
       return this.serialised(input.sessionID, () => this.turn(input))
     }
+    this.rethrow(entry)
     input.emit({ type: "finish", reason: "stop", raw: "abandoned" })
+  }
+
+  /** Throws, once, the failure of a turn whose stream had already ended (§4.6). */
+  private rethrow(entry: Entry | undefined): void {
+    const failed = entry?.failed
+    if (failed === undefined) return
+    entry!.failed = undefined
+    throw failed
   }
 
   /** Whether the request carries a user message Vibe has not been given (§3.4, §4.6). */
@@ -6935,13 +6955,19 @@ export class Sessions {
           this.drop(park)
         }
         this.flush(input, entry)
+        // A turn that has answered and is still closing records its failure as it ends.
+        if (live !== undefined && !live.fenced.value) await live.done
         // The turn is over, and what it owes is this request's to report: a violation that
         // landed after its stream closed would otherwise be lost (D4).
-        if (live?.violation !== undefined) throw live.violation
+        if (live?.violation !== undefined) {
+          if (entry !== undefined) entry.failed = undefined
+          throw live.violation
+        }
         const rendered = this.rendered(input, entry)
         if (await this.settleCarriers(entry, rendered, input)) return
         // A late result alone is answered with nothing; a request that met a detached turn's
         // leftovers, or that brings a new message, is an ordinary turn of its own.
+        if (!this.owes(entry, rendered)) this.rethrow(entry)
         if (parks.length > 0 && !this.owes(entry, rendered)) {
           input.emit({ type: "finish", reason: "stop", raw: "abandoned" })
           return
@@ -7010,6 +7036,7 @@ export class Sessions {
       // host held the turn reaches only the toast (D4). The finish a failed turn emitted is
       // held like any other, so it is the error's to release.
       if (live.violation !== undefined) {
+        if (entry !== undefined) entry.failed = undefined
         if (end !== undefined) input.emit(end)
         throw live.violation
       }
@@ -7020,6 +7047,10 @@ export class Sessions {
       if (handedOff || live.emit !== emit) return
       const rendered = this.rendered(input, entry)
       if (await this.settleCarriers(entry, rendered, input)) return
+      if (entry?.failed !== undefined && !this.owes(entry, rendered)) {
+        if (end !== undefined) input.emit(end)
+        this.rethrow(entry)
+      }
       // A steer the host promoted into the running turn arrives as a user message
       // after the just-written tool result. The park resolved and the turn has
       // settled, so the undelivered message is sent now, in this same request —
@@ -7077,6 +7108,8 @@ export class Sessions {
     entry.carriers = remaining.length === 0 ? undefined : remaining
     const error = await this.persist(entry, seenOf(rendered.keys), entry.messages)
     if (error !== undefined) throw error
+    // A notice is all that continues a declined call's turn, so its failure is said here.
+    this.rethrow(entry)
     input.emit({ type: "finish", reason: "stop", raw: "stop" })
     return true
   }
