@@ -158,6 +158,10 @@ interface McpChild {
   readonly waiting: Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>
   nextId: number
   buffer: string
+  /** The descriptor it was spawned from, so a server that exits can be started again. */
+  readonly server: unknown
+  /** Settles once the handshake and `tools/list` have been answered. */
+  ready: Promise<void>
 }
 
 const mcps = new Map<string, McpChild>()
@@ -240,9 +244,9 @@ function rememberMcpDescriptor(key: string): void {
  * earlier child is a cache hit and starts no process, exactly as Vibe serves its
  * cached tool descriptors without spawning the server.
  */
-function mcpSpawnAll(servers: unknown): void {
+function mcpSpawnAll(servers: unknown, cached = script.mcpDescriptorCache === true): void {
   if (!Array.isArray(servers)) return
-  const cache = script.mcpDescriptorCache === true ? readMcpDescriptorCache() : undefined
+  const cache = cached ? readMcpDescriptorCache() : undefined
   for (const server of servers as ReadonlyArray<Record<string, unknown>>) {
     const name = String(server.name ?? "mcp")
     const cacheKey = cache === undefined ? undefined : mcpDescriptorKey(server)
@@ -265,7 +269,16 @@ function mcpSpawnAll(servers: unknown): void {
       log({ ev: "mcp-error", name, error: "the spawned server has no stdin pipe" })
       continue
     }
-    const mcp: McpChild = { name, child, stdin, waiting: new Map(), nextId: 1, buffer: "" }
+    const mcp: McpChild = {
+      name,
+      child,
+      stdin,
+      waiting: new Map(),
+      nextId: 1,
+      buffer: "",
+      server,
+      ready: Promise.resolve(),
+    }
     mcps.set(name, mcp)
     if (cache !== undefined && cacheKey !== undefined) {
       cache.add(cacheKey)
@@ -311,7 +324,7 @@ function mcpSpawnAll(servers: unknown): void {
         appendFileSync(join(stateDir, `mcp-${name}.stderr.log`), decoder.decode(chunk, { stream: true }))
       }
     })().catch(() => {})
-    void (async () => {
+    mcp.ready = (async () => {
       try {
         await mcpRequest(mcp, "initialize", {
           protocolVersion: "2025-06-18",
@@ -367,6 +380,19 @@ function exitAfterOpenReply(method: "new" | "load"): void {
     log({ ev: "exit", code: 1 })
     process.exit(1)
   }, delay)
+}
+
+/**
+ * The server a call goes to. One that exited on its own is started again first, as Vibe does
+ * for a disconnected stdio server; one the script killed stays dead.
+ */
+async function mcpAlive(mcp: McpChild | undefined): Promise<McpChild | undefined> {
+  if (mcp === undefined || mcp.child.exitCode !== 0) return mcp
+  mcps.delete(mcp.name)
+  mcpSpawnAll([mcp.server], false)
+  const next = mcps.get(mcp.name)
+  await next?.ready
+  return next
 }
 
 /** The one MCP server to call, by name or the only one spawned. */
@@ -1304,7 +1330,7 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
     }
     if (step.mcpCall !== undefined || step.mcpCallAsync !== undefined) {
       const call = (step.mcpCall ?? step.mcpCallAsync) as McpCall
-      const mcp = mcpPick(call.server)
+      const mcp = await mcpAlive(mcpPick(call.server))
       const send = () => {
         if (!mcp) {
           log({ ev: "mcp-error", error: "no MCP server was spawned" })

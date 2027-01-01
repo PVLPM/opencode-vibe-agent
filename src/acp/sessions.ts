@@ -1878,8 +1878,8 @@ export class Sessions {
   private bridge?: Bridge
   /**
    * Sessions whose bridge has said hello (§4.6): the pipe is bound and the tool list handed
-   * over. Kept for the instance's life, because a reopened session reuses the same child's
-   * bridge and a hello is not worth waiting for twice.
+   * over. Kept while the child lives, because a reopened session reuses that child's bridge,
+   * and one that exits is started again at Vibe's next call: a hello is not waited for twice.
    */
   private readonly hellos = new Set<string>()
   /** The one turn of a session waiting on that hello, so it stops waiting when it arrives. */

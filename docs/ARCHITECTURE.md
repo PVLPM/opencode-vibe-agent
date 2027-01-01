@@ -794,6 +794,10 @@ A child's environment is fixed at spawn. Every child, the spare and discovery in
 - The bridge holds `tools/list` for up to 20 s (`HOLD_MS`) until the plugin sends the session's tools, because Vibe
   asks once and never again. An empty answer after that is one line on the bridge's stderr. When the pipe cannot be
   connected at all, held lists are answered at once.
+- When the pipe closes under a live bridge, it answers every parked call and held list, waits for those answers to be
+  written and exits. Vibe starts a new server at its next call, which says hello again; the session is not asked to say
+  hello before a turn that starts in between. A call left unanswered at the exit would be sent again by Vibe and run
+  twice.
 - A crashed host leaves its unix endpoint behind. Each activation removes those older than 30 minutes that belong to
   this user and answer no connection, up to 200.
 

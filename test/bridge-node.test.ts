@@ -103,7 +103,12 @@ const spawnBridge = async (unreachable = false) => {
     child.kill()
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
-  return { send, reply, frame, parkedCall, answer, dispose, log: () => ({ stdout, stderr }) }
+  /** The plugin's end of the pipe closes, as a plugin that drops the connection does. */
+  const sever = () => plugin!.destroy()
+  const exited = () => child.exitCode
+  /** Every reply line for one request id, so a second answer is seen. */
+  const replies = (id: number) => stdout.split("\n").filter((candidate) => candidate.includes(`"id":${id},`))
+  return { send, reply, replies, frame, parkedCall, answer, sever, exited, dispose, log: () => ({ stdout, stderr }) }
 }
 
 type BridgeProc = Awaited<ReturnType<typeof spawnBridge>>
@@ -190,6 +195,25 @@ describe("bridge.mjs under node", () => {
       bridge.send({ jsonrpc: "2.0", id: 3, method: "tools/list" })
       await waitFor(() => (bridge.reply(3) !== undefined ? true : undefined), 8_000)
       expect(bridge.log().stderr).toContain("could not connect")
+    } finally {
+      await bridge.dispose()
+    }
+  }, 30_000)
+
+  run("a closed pipe answers every parked call and held list once, then the bridge exits", async () => {
+    const bridge = await spawnBridge()
+    try {
+      bridge.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })
+      await waitFor(() => (bridge.frame("hello") !== undefined ? true : undefined))
+      // No tools frame yet: the list is held while both calls are parked.
+      bridge.send({ jsonrpc: "2.0", id: 2, method: "tools/list" })
+      await parkSubagent(bridge, 3)
+      await parkSubagent(bridge, 4)
+      bridge.sever()
+      // An exit code of 0 is the bridge's own, not the test's kill.
+      expect(await waitFor(() => bridge.exited() ?? undefined, 8_000)).toBe(0)
+      expect([2, 3, 4].map((id) => bridge.replies(id).length)).toEqual([1, 1, 1])
+      for (const id of [3, 4]) expect(bridge.reply(id)?.result).toMatchObject({ isError: true })
     } finally {
       await bridge.dispose()
     }

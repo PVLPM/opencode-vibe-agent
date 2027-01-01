@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **A dropped bridge connection no longer costs a session its tools.** The bridge stayed up and refused every later call.
+  It now exits, and Vibe starts a new one at the next call.
 - **A busy plugin no longer leaves a Vibe session without tools.** The tool bridge gave up on the tool list after 2 s,
   while the log still said the tools were bridged. It now waits up to 20 s.
 - **Stopping a running command now stops the turn.** OpenCode reports a stopped `shell` as a failed command rather than

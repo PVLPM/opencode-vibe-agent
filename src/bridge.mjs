@@ -76,8 +76,8 @@ let tools = null
 const heldLists = []
 let holdTimer
 const HOLD_MS = 20_000
-// Set when the pipe never connected: no list can come, so nothing is held for one.
-let unreachable = false
+// Set once no list can come any more, so nothing is held for one.
+let gone = false
 
 const answerList = (id) => {
   write({ jsonrpc: "2.0", id, result: { tools: tools ?? [] } })
@@ -156,8 +156,8 @@ if (SOCKET) {
     }
   })
   const lost = () => {
+    gone = true
     if (!connected) {
-      unreachable = true
       process.stderr.write("bridge: could not connect to the plugin, so tools/list is answered empty\n")
       releaseLists()
       return
@@ -178,6 +178,10 @@ if (SOCKET) {
         isError: true,
       })
     }
+    // Left running it would refuse every later call, while Vibe starts a new server at the next
+    // call after this one exits. Vibe sends a call still unanswered at that exit again, which is
+    // why each was answered above; the exit waits for those answers to leave.
+    process.stdout.write("", () => process.exit(0))
   }
   // A failed connect closes too.
   socket.on("close", lost)
@@ -219,7 +223,7 @@ async function handle(message) {
     case "tools/list":
       // The plugin's list is the answer. Until it arrives, the request is held for a
       // bounded time and then answered empty — Vibe never gets a list it did not ask for.
-      if (tools !== null || unreachable) return answerList(id)
+      if (tools !== null || gone) return answerList(id)
       heldLists.push(id)
       if (holdTimer === undefined) holdTimer = setTimeout(expireLists, HOLD_MS)
       return
