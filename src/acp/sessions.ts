@@ -1223,6 +1223,15 @@ const decodeRunningShell = Schema.decodeUnknownOption(
   Schema.Struct({ status: Schema.Literal("running"), shellID: Schema.String }),
 )
 
+/** The mark the host's `shell` puts on a command a user stop ended: a failure, not `aborted`. */
+const decodeInterrupted = Schema.decodeUnknownOption(Schema.Struct({ interrupted: Schema.Literal(true) }))
+
+/** Whether the host ended this call because the user stopped it (§4.6). */
+function stoppedByUser(outcome: Outcome): boolean {
+  if (outcome.error === undefined) return false
+  return outcome.error.type === "aborted" || Option.isSome(decodeInterrupted(outcome.metadata))
+}
+
 /** What Vibe is told about a call the host has not finished (§4.6). */
 function unfinished(park: Park): string {
   const next = "Do the work that does not need it; if there is none, end your turn."
@@ -6669,9 +6678,9 @@ export class Sessions {
       return
     }
     const live = this.entries.get(park.sessionID)?.live
-    // A decline and a user stop are both `aborted` on the wire; only the answer to the ask
+    // A decline and a user stop are both a stop on the wire; only the answer to the ask
     // tells them apart, and reading either message instead would be parsing prose.
-    const aborted = data.error?.type === "aborted"
+    const aborted = stoppedByUser(data)
     const declined = park.declined === true
     // A rejection with feedback fails the one call and leaves the step running.
     if (declined && !aborted) this.sweep(park, false)

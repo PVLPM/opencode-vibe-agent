@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **Stopping a running command now stops the turn.** OpenCode reports a stopped `shell` as a failed command rather than
+  as a stop. The turn stayed open, and about a minute later the session started again by itself and could run the command
+  again.
+
 ## [0.6.1] — 2026-12-31
 
 ### Fixed

@@ -820,6 +820,9 @@ Further rules:
 - A result for a call that is no longer parked is discarded. A tool that may have run is never run again.
 - A closed connection, an aborted step, the turn's end or dispose fails the park. So does a cancel from Vibe, except as
   set out below.
+- A user stop reaches the plugin as `session.tool.failed` with `error.type: "aborted"`, or, for a foreground `shell`
+  that OpenCode 2.7.0 stops, as an ordinary failure with `metadata.interrupted: true`. The two are handled alike, and
+  the message is never read: Vibe's turn is fenced, and no wake resumes the session.
 
 #### Several calls
 
