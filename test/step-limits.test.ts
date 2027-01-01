@@ -310,8 +310,9 @@ describe("each request of an undo or a fork is bounded by its step", () => {
     ["_rewind/to", "history", [500], rewind, "session.rewind.failed"],
     ["session/load", "load", [500], rewind, "session.rewind.failed"],
     ["session/fork", "history", [500], fork, "session.fork.failed"],
-    // The fork before the close shares its key and is not hung.
-    ["session/close", "history", [ROOM, 500], fork, "session.fork.close-failed"],
+    // A close that hangs is retried like any timed-out fork step, so both forks and
+    // both closes get their limits; the hung close is bounded each time.
+    ["session/close", "history", [ROOM, 500, ROOM, 500], fork, "session.fork.failed"],
   ] as const)("%s by %s", async (method, step, [first, ...rest], branch, event) => {
     const h = scripted([method], { limit: asked(step, first, ...rest) })
     await twoTurns(h)

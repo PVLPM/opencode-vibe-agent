@@ -4,11 +4,24 @@
 // rest of the suite; the fake keeps a real user-message journal for these.
 
 import { describe, expect, test } from "bun:test"
+import { writeFileSync } from "node:fs"
+import { join } from "node:path"
 import { Schema } from "effect"
 import { NOTICE } from "../src/model/prompt.ts"
 import { applyBranchEvent } from "../src/plugin.ts"
 import { running } from "../src/runtime/process.ts"
-import { conversation, finish, harness, MemoryStorage, text, waitFor, type HarnessOptions, withoutNote } from "./lib/harness.ts"
+import { StepTimeout, type TimeoutKey } from "../src/timeouts.ts"
+import {
+  conversation,
+  finish,
+  harness,
+  MemoryStorage,
+  notices,
+  text,
+  waitFor,
+  type HarnessOptions,
+  withoutNote,
+} from "./lib/harness.ts"
 
 type UserItem = string | { readonly id: string; readonly text: string }
 
@@ -112,6 +125,9 @@ interface ScriptExtra {
   readonly forkError?: { readonly code: number; readonly message: string }
   readonly rewindError?: { readonly code: number; readonly message: string }
   readonly load?: { readonly error: string; readonly errorOnce?: boolean }
+  readonly hang?: readonly string[]
+  readonly hangFirst?: readonly string[]
+  readonly rewindThenHang?: boolean | "drift"
 }
 
 /** A row this plugin wrote for a session, as the suite reads it back. */
@@ -153,15 +169,34 @@ function occurrences(text: string, needle: string): number {
   return text.split(needle).length - 1
 }
 
+/** The script every case starts with: one canned answer per turn, unless a case says otherwise. */
+function scriptFor(turns: number, extra: ScriptExtra = {}) {
+  return {
+    loadLeak: true,
+    turns: Array.from({ length: turns }, (_, index) => [{ text: String.fromCharCode(97 + index) }]),
+    ...extra,
+  }
+}
+
 function scripted(turns: number, extra: ScriptExtra = {}, options: HarnessOptions = {}) {
-  return harness(
-    {
-      loadLeak: true,
-      turns: Array.from({ length: turns }, (_, index) => [{ text: String.fromCharCode(97 + index) }]),
-      ...extra,
-    },
-    options,
-  )
+  return harness(scriptFor(turns, extra), options)
+}
+
+/** Rewrites what the next child of this harness reads, for a case that changes the script mid-way. */
+function rescript(h: ReturnType<typeof harness>, turns: number, extra: ScriptExtra = {}): void {
+  writeFileSync(join(h.dir, "script.json"), JSON.stringify(scriptFor(turns, extra)), "utf8")
+}
+
+/** One session's stored row, copied so a later write cannot alter what a case compares. */
+function rowOf(h: ReturnType<typeof harness>, sessionID = "session-1"): StoredRow | undefined {
+  const value = h.storage.values.get(`session/${sessionID}`)
+  // SAFETY: this plugin wrote the row; `MemoryStorage` holds it as unknown (§3.1).
+  return value === undefined ? undefined : (structuredClone(value) as StoredRow)
+}
+
+/** The warning notices the plugin sent, without the bridge's own lines. */
+function warnings(h: ReturnType<typeof harness>) {
+  return notices(h).filter((entry) => entry.level === "warning")
 }
 
 /**
@@ -1534,4 +1569,400 @@ describe("native branch", () => {
     expect(text(parts)).toBe("c")
     await h.dispose()
   })
+})
+
+/** Room for a request that is not hung, however loaded the machine is. */
+const ROOM = 60_000
+
+/** Per-step limits a case can queue and change between phases; the last value of a step repeats. */
+function queueLimits() {
+  const queues = new Map<TimeoutKey, number[]>()
+  return {
+    limit: (step: TimeoutKey) => {
+      const queue = queues.get(step)
+      return queue === undefined ? undefined : queue.length > 1 ? queue.shift() : queue[0]
+    },
+    set: (step: TimeoutKey, ...values: number[]) => queues.set(step, [...values]),
+    clear: () => queues.clear(),
+  }
+}
+
+/** Storage that counts reads, so a case can tell the turn reached its restore. */
+class CountingStorage extends MemoryStorage {
+  gets = 0
+  override get(key: Parameters<MemoryStorage["get"]>[0]): ReturnType<MemoryStorage["get"]> {
+    this.gets += 1
+    return super.get(key)
+  }
+}
+
+/** The events this harness logged under one name. */
+function logged(h: ReturnType<typeof harness>, event: string) {
+  return h.events.filter((entry) => entry.event === event)
+}
+
+/** Two delivered turns on session-1 and the row they stored. */
+async function twoSaid(h: ReturnType<typeof harness>): Promise<StoredRow> {
+  await say(h, "session-1", "one")
+  await say(h, "session-1", "one", "two")
+  return rowOf(h)!
+}
+
+/** A harness whose step limits a case can queue and change between phases. */
+function limitedHarness(options: Omit<HarnessOptions, "limit"> = {}) {
+  const limits = queueLimits()
+  const h = harness(
+    { loadLeak: true, turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]] },
+    { ...options, limit: limits.limit },
+  )
+  return { h, limits }
+}
+
+/** The replacement message sent after an undo of `m2`. */
+async function editedAfterUndo(h: ReturnType<typeof harness>) {
+  return await say(h, "session-1", "one", { id: "m2b", text: "two edited" })
+}
+
+/** Stages an undo of `m2` and sends the replacement message that carries it. */
+async function stagedUndoMessage(h: ReturnType<typeof harness>) {
+  h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+  return await editedAfterUndo(h)
+}
+
+/** The new session a rebuilt turn opened and the seed it sent from the shortened history. */
+function expectRebuiltSeed(h: ReturnType<typeof harness>) {
+  expect(received(h, "session/new")).toHaveLength(2)
+  expect(h.prompts()).toHaveLength(3)
+  const seed = h.prompts().at(-1)!
+  expect(seed).toContain("<user>\none\n</user>")
+  expect(seed).toContain("<user>\ntwo edited\n</user>")
+  expect(seed).not.toContain("<user>\ntwo\n</user>")
+}
+
+/** The one warning saying the session was rebuilt. */
+function expectWarnedOnce(h: ReturnType<typeof harness>) {
+  expect(warnings(h)).toHaveLength(1)
+  expect(warnings(h)[0]?.message).toContain("rebuilt")
+}
+
+/** What a rebuilt turn leaves: the notice, the warning and a row naming the new session. */
+function expectRebuilt(h: ReturnType<typeof harness>, before: StoredRow, parts: Awaited<ReturnType<typeof say>>) {
+  expect(text(parts)).toContain("was restarted")
+  expect(text(parts)).toEndWith("c")
+  expectWarnedOnce(h)
+  expect(rowOf(h)!.vibeSessionId).not.toBe(before.vibeSessionId)
+}
+
+/** A fork whose first named step hung, and the parent row before it. */
+async function hungFork(step: "session/fork" | "session/close") {
+  const h = scripted(3, { hangFirst: [step] }, { timeouts: { history: 500 } })
+  const before = await twoSaid(h)
+  await requestFork(h, { type: "through", messageID: "m2" })
+  return { h, before }
+}
+
+/** The common tail of a retried fork: the parent unchanged, one restart, then the child continues. */
+async function expectForkRetried(h: ReturnType<typeof harness>, before: StoredRow) {
+  expect(rowOf(h)).toEqual(before)
+  expect(logged(h, "step.restart")).toHaveLength(1)
+  expect(warnings(h)).toHaveLength(0)
+  return await say(h, "session-2", "one", "two", "three")
+}
+
+describe("a frozen undo or fork", () => {
+  test.each<readonly [string, ScriptExtra, number]>([
+    ["before applying", { hangFirst: ["_rewind/to"] }, 2],
+    ["after applying", { rewindThenHang: true }, 1],
+  ])("an undo that hung %s is finished from the saved session", async (_, script, sends) => {
+    const h = scripted(3, script, { timeouts: { history: 500 } })
+    const before = await twoSaid(h)
+
+    await h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+
+    const rewinds = received(h, "_rewind/to")
+    expect(rewinds).toHaveLength(sends)
+    expect(rewinds[0]?.hung).toBe(true)
+    if (sends === 2) expect(rewinds[1]?.messageId).toBe("u2")
+    const after = rowOf(h)!
+    expect(after.vibeSessionId).toBe(before.vibeSessionId)
+    expect(after.seen?.count).toBe(1)
+    expect(after.messages).toBe(1)
+    expect(after.journal).toEqual([{ id: "u1", covers: 1 }])
+    expect(logged(h, "step.restart")).toHaveLength(1)
+    expect(logged(h, "session.rewound")).toHaveLength(1)
+    expect(warnings(h)).toHaveLength(0)
+
+    const parts = await editedAfterUndo(h)
+    editedInPlace(h, parts)
+    await h.dispose()
+  }, 30_000)
+
+  test("a fork that hung is made again from the parent and leaves the parent's row unchanged", async () => {
+    const { h, before } = await hungFork("session/fork")
+    const forks = received(h, "session/fork")
+    expect(forks).toHaveLength(2)
+    expect(forks[0]?.hung).toBe(true)
+    expect(forks[1]?.messageId).toBe("u2")
+    const parts = await expectForkRetried(h, before)
+    noFreshSession(h)
+    expect(withoutNote(h.prompts().at(-1))).not.toContain("one")
+    expect(forks[1]?.sessionId).toBe(rowOf(h, "session-2")?.vibeSessionId)
+    expect(text(parts)).toBe("c")
+    await h.dispose()
+  }, 30_000)
+
+  test("a fork whose close hung is forked again from the parent", async () => {
+    const { h, before } = await hungFork("session/close")
+    const closes = received(h, "session/close")
+    expect(received(h, "session/fork")).toHaveLength(2)
+    expect(closes).toHaveLength(2)
+    expect(closes[0]?.hung).toBe(true)
+    const parts = await expectForkRetried(h, before)
+    noFreshSession(h)
+    expect(received(h, "session/fork")[1]?.sessionId).toBe(rowOf(h, "session-2")?.vibeSessionId)
+    expect(text(parts)).toBe("c")
+    await h.dispose()
+  }, 30_000)
+
+  test("a hung load during an undo is retried once and the undo still applies", async () => {
+    const h = scripted(3, { hangFirst: ["session/load"] }, { timeouts: { load: 500 } })
+    const before = await twoSaid(h)
+
+    await h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+
+    const loads = received(h, "session/load")
+    expect(loads).toHaveLength(2)
+    expect(loads[0]?.hung).toBe(true)
+    expect(received(h, "_rewind/to")).toHaveLength(1)
+    const restarts = logged(h, "step.restart")
+    expect(restarts).toHaveLength(1)
+    expect(restarts[0]?.data).toMatchObject({ step: "load" })
+    const after = rowOf(h)!
+    expect(after.vibeSessionId).toBe(before.vibeSessionId)
+    expect(after.seen?.count).toBe(1)
+    expect(after.messages).toBe(1)
+    expect(logged(h, "session.rewound")).toHaveLength(1)
+    expect(warnings(h)).toHaveLength(0)
+    await h.dispose()
+  }, 30_000)
+
+  test("an undo that reaches its limit twice rebuilds once, with one prompt and one warning", async () => {
+    const h = scripted(4, { hang: ["_rewind/to"] }, { timeouts: { history: 500 } })
+    const before = await twoSaid(h)
+
+    await revertTo(h, "m2")
+
+    expect(received(h, "_rewind/to")).toHaveLength(2)
+    expect(rowOf(h)).toEqual(before)
+    expect(logged(h, "session.rewound")).toHaveLength(0)
+
+    const parts = await editedAfterUndo(h)
+    expectRebuiltSeed(h)
+    expectRebuilt(h, before, parts)
+
+    // The rebuilt session carries on as the conversation it seeded, with no second warning.
+    const later = await say(h, "session-1", "one", { id: "m2b", text: "two edited" }, "three")
+    expect(text(later)).toBe("d")
+    expect(received(h, "session/new")).toHaveLength(2)
+    expect(warnings(h)).toHaveLength(1)
+    await h.dispose()
+  }, 30_000)
+
+  test("an undo whose saved replay matches neither side is rebuilt with one warning", async () => {
+    const h = scripted(3, { rewindThenHang: "drift" }, { timeouts: { history: 500 } })
+    const before = await twoSaid(h)
+
+    await h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+
+    expect(received(h, "_rewind/to")).toHaveLength(1)
+    expect(rowOf(h)).toEqual(before)
+    expect(logged(h, "session.rewound")).toHaveLength(0)
+
+    const parts = await editedAfterUndo(h)
+    expectRebuiltSeed(h)
+    expectRebuilt(h, before, parts)
+    await h.dispose()
+  }, 30_000)
+
+  test("a fork that reaches its limit twice seeds the child with one warning", async () => {
+    const h = scripted(3, { hang: ["session/fork"] }, { timeouts: { history: 500 } })
+    const before = await twoSaid(h)
+
+    await requestFork(h, { type: "through", messageID: "m2" })
+
+    expect(received(h, "session/fork")).toHaveLength(2)
+    expect(rowOf(h)).toEqual(before)
+    expect(received(h, "session/new")).toHaveLength(1)
+
+    const parts = await say(h, "session-2", "one", "two", "three")
+    expect(received(h, "session/new")).toHaveLength(2)
+    expect(h.prompts()).toHaveLength(3)
+    expect(text(parts)).toEndWith("c")
+    expectWarnedOnce(h)
+    expect(h.prompts().at(-1)).toContain("<user>\none\n</user>")
+    expect(h.prompts().at(-1)).toContain("<user>\nthree\n</user>")
+    await h.dispose()
+  }, 30_000)
+
+  test("an undo at a message's start uses that message's restart", async () => {
+    const h = scripted(3, { hangFirst: ["_rewind/to"] }, { timeouts: { history: 500 } })
+    await twoSaid(h)
+    const parts = await stagedUndoMessage(h)
+
+    expect(received(h, "_rewind/to")).toHaveLength(2)
+    expect(logged(h, "step.restart")).toHaveLength(1)
+    expect(received(h, "session/new")).toHaveLength(1)
+    expect(warnings(h)).toHaveLength(0)
+    editedInPlace(h, parts)
+    await h.dispose()
+  }, 30_000)
+
+  test("an undo that still fails at a message's start is rebuilt in that message, with one prompt", async () => {
+    const h = scripted(3, { hang: ["_rewind/to"] }, { timeouts: { history: 500 } })
+    const before = await twoSaid(h)
+    const parts = await stagedUndoMessage(h)
+
+    expect(received(h, "_rewind/to")).toHaveLength(2)
+    expect(logged(h, "step.restart")).toHaveLength(1)
+    expectRebuiltSeed(h)
+    expectRebuilt(h, before, parts)
+    await h.dispose()
+  }, 30_000)
+
+  test("a later limit after the undo used the message's restart fails the message unsent", async () => {
+    const { h, limits } = limitedHarness()
+    const before = await twoSaid(h)
+    limits.set("history", 500)
+    limits.set("settings", 500)
+    rescript(h, 3, { hangFirst: ["_rewind/to"], hang: ["session/set_config_option"] })
+    h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+    h.sessions.observeContext("session-1", ctx("one", { id: "m2b", text: "two edited" }))
+
+    const result = await h.settle({
+      prompt: journal("one", { id: "m2b", text: "two edited" }),
+      sessionID: "session-1",
+    })
+
+    if (!(result.error instanceof StepTimeout)) throw new Error("expected a settings StepTimeout")
+    expect(result.error.step).toBe("settings")
+    expect(result.error.message).toContain("changing a setting took longer than 0.5 s")
+    expect(result.error.message).toContain("after rewinding or forking the conversation took longer than 0.5 s")
+    expect(result.error.message).toContain('"timeouts.settings"')
+    expect(h.prompts()).toHaveLength(2)
+    expect(received(h, "session/new")).toHaveLength(1)
+    expect(logged(h, "session.rewound")).toHaveLength(1)
+    expect(warnings(h)).toHaveLength(0)
+    const after = rowOf(h)!
+    expect(after.vibeSessionId).toBe(before.vibeSessionId)
+    expect(after.seen?.count).toBe(1)
+    await waitFor(() => (running() === 0 ? true : undefined))
+    await h.dispose()
+  }, 30_000)
+
+  test("Stop ends a turn that is waiting for its fork, with no prompt and no child", async () => {
+    const barrier = holdSecondSpawn()
+    const storage = new CountingStorage()
+    const h = harness(
+      { loadLeak: true, turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]] },
+      { forms: barrier.forms, storage },
+    )
+    await twoSaid(h)
+    const forked = h.sessions.forked({
+      sessionID: "session-2",
+      parentID: "session-1",
+      boundary: { type: "through", messageID: "m2" },
+    })
+    await waitFor(() => (barrier.holds() ? true : undefined))
+    const reads = storage.gets
+    const abort = new AbortController()
+    const turn = h.settle({
+      prompt: conversation("one", "two", "three"),
+      sessionID: "session-2",
+      signal: abort.signal,
+    })
+    await waitFor(() => (storage.gets > reads ? true : undefined))
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    abort.abort()
+    const early = await Promise.race([
+      turn.then(() => true),
+      new Promise<false>((resolve) => setTimeout(() => resolve(false), 1_500)),
+    ])
+    barrier.release()
+    const settled = await turn
+    await forked
+
+    expect(early).toBe(true)
+    expect(settled.error).toBeUndefined()
+    expect(finish(settled.parts)?.finishReason.unified).toBe("stop")
+    expect(h.prompts()).toHaveLength(2)
+    expect(received(h, "session/new")).toHaveLength(1)
+    await h.dispose()
+  }, 30_000)
+
+  test("a new session that hangs after a failed undo keeps the old row and still owes the undo", async () => {
+    const { h, limits } = limitedHarness({ storage: new MemoryStorage() })
+    const before = await twoSaid(h)
+
+    limits.set("history", 500)
+    rescript(h, 3, { hang: ["_rewind/to"] })
+    await revertTo(h, "m2")
+    expect(received(h, "_rewind/to")).toHaveLength(2)
+    expect(rowOf(h)).toEqual(before)
+
+    limits.clear()
+    limits.set("start", ROOM, 500, ROOM, 500)
+    rescript(h, 3, { hang: ["session/new"] })
+    h.sessions.observeContext("session-1", ctx("one", { id: "m2b", text: "two edited" }))
+    const failed = await h.settle({
+      prompt: journal("one", { id: "m2b", text: "two edited" }),
+      sessionID: "session-1",
+    })
+    if (!(failed.error instanceof StepTimeout)) throw new Error("expected a start StepTimeout")
+    expect(failed.error.step).toBe("start")
+    expect(failed.error.message).toContain("starting Vibe took longer than 0.5 s, twice")
+    expect(failed.error.message).toContain('"timeouts.start"')
+    expect(h.prompts()).toHaveLength(2)
+    expect(rowOf(h)).toEqual(before)
+    expect(received(h, "session/new").filter((entry) => entry.hung !== true)).toHaveLength(1)
+
+    // With a runtime that answers again, the owed undo is rebuilt and warned once.
+    limits.clear()
+    rescript(h, 3)
+    const parts = await editedAfterUndo(h)
+    expect(text(parts)).toContain("was restarted")
+    expect(text(parts)).toEndWith("c")
+    expectWarnedOnce(h)
+    expect(rowOf(h)!.vibeSessionId).not.toBe(before.vibeSessionId)
+    expect(h.prompts()).toHaveLength(3)
+    await h.dispose()
+    expect(running()).toBe(0)
+  }, 30_000)
+
+  test.each(["stop", "disposal"])("%s during a hung undo starts no second child", async (how) => {
+    let ending: Promise<void> | undefined
+    const h: ReturnType<typeof harness> = harness(
+      { loadLeak: true, turns: [[{ text: "a" }], [{ text: "b" }], [{ text: "c" }]], hang: ["_rewind/to"] },
+      {
+        timeouts: { history: 500 },
+        onNote: (event) => {
+          if (event !== "step.restart") return
+          ending = how === "stop" ? h.sessions.stop("session-1", "deleted") : h.sessions.dispose()
+        },
+      },
+    )
+    await say(h, "session-1", "one")
+    await say(h, "session-1", "one", "two")
+    const undo = h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+    await undo
+    await ending
+
+    // The child the first attempt spawned is the last one: the second attempt was never made.
+    expect(h.entries("start")).toHaveLength(2)
+    expect(received(h, "_rewind/to")).toHaveLength(1)
+    expect(received(h, "session/load")).toHaveLength(1)
+    expect(h.events.filter((entry) => entry.event === "session.rewound")).toHaveLength(0)
+    expect(warnings(h)).toHaveLength(0)
+    expect(await waitFor(() => (running() === 0 ? true : undefined))).toBe(true)
+    await h.dispose()
+  }, 30_000)
 })

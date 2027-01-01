@@ -643,6 +643,17 @@ interface Script {
    */
   readonly hang?: readonly string[]
   readonly hangOnce?: readonly string[]
+  /**
+   * Hang the first matching request in the whole state directory, whichever child serves it: a
+   * request retried in a replacement child answers.
+   */
+  readonly hangFirst?: readonly string[]
+  /**
+   * `_rewind/to` applies the cut and then never answers, as a runtime that finished the undo and
+   * froze before replying. `"drift"` also drops the entry before the target, so a replay
+   * afterwards matches neither the state before the undo nor the cut that was asked for.
+   */
+  readonly rewindThenHang?: boolean | "drift"
   /** How long each named method waits before it is handled. */
   readonly delayMs?: Readonly<Record<string, number>>
   /**
@@ -899,6 +910,14 @@ const childIndex = script.hangOnce === undefined ? 0 : counter("hang-child")
 function hung(method: string | undefined, value: string): boolean {
   const named = [...(script.hang ?? []), ...(childIndex === 0 ? (script.hangOnce ?? []) : [])]
   return named.some((entry) => entry === method || entry === `${method}=${value}`)
+}
+
+/** Whether this is the first request named in `hangFirst`, whichever child serves it. */
+function hungFirst(method: string | undefined, value: string): boolean {
+  const named = script.hangFirst ?? []
+  if (!named.some((entry) => entry === method || entry === `${method}=${value}`)) return false
+  const slot = `${method}=${value}`.replaceAll(/[^A-Za-z0-9_-]/g, "_")
+  return counter(`hang-first-${slot}`) === 0
 }
 
 /** The next 0-based value of one counter in the state directory. */
@@ -1472,7 +1491,7 @@ async function handle(line: string): Promise<void> {
   // message is answered; the logged prompt keeps it in the harness's prompt list.
   const hangValue =
     method === "session/prompt" ? (commandLine(promptText(params.prompt)) ?? "") : String(params.value)
-  if (hung(method, hangValue)) {
+  if (hung(method, hangValue) || hungFirst(method, hangValue)) {
     log(
       method === "session/prompt"
         ? { ev: "recv", method, sessionId: params.sessionId, prompt: params.prompt, value: hangValue, hung: true }
@@ -1672,8 +1691,14 @@ async function handle(line: string): Promise<void> {
         return
       }
       const removed = entries[at]!
-      replaceJournal(sessionId, entries.slice(0, at))
-      log({ ev: "recv", method, sessionId, messageId, restoreFiles: params.restoreFiles })
+      const cut = script.rewindThenHang === "drift" ? entries.slice(0, Math.max(0, at - 1)) : entries.slice(0, at)
+      replaceJournal(sessionId, cut)
+      log(
+        script.rewindThenHang
+          ? { ev: "recv", method, sessionId, messageId, restoreFiles: params.restoreFiles, hung: true }
+          : { ev: "recv", method, sessionId, messageId, restoreFiles: params.restoreFiles },
+      )
+      if (script.rewindThenHang) return
       send({
         id,
         result: { messageContent: removed.text, restoreErrors: [], restoredPaths: [] },

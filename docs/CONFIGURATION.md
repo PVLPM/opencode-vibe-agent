@@ -117,8 +117,11 @@ retry, and a checkpoint whose mirror reached the limit is not mirrored again unt
 reached again, the message is not sent and fails with an error that names the step and the setting. The saved Vibe
 session is kept. A `/compact` that OpenCode's compaction hook sends answers with the plugin's fallback summary instead,
 and the next turn loads the saved session in a new process. A discovery that reaches its limit keeps the models already
-listed. The load an undo or fork needs is not tried again; a limit there ends like one Vibe refuses: the conversation
-continues in a new Vibe session with the history OpenCode shows.
+listed. An undo or fork that reaches a `start`, `load` or `history` limit is tried once more in a new process: the saved
+session is read again, an undo is kept if it already happened and sent again if not, and a fork is made again from its
+parent. A second limit, or a saved session that matches neither, rebuilds the conversation in a new Vibe session from
+the history OpenCode shows on the next prompt, with one warning. An undo at the start of a message shares that
+message's one retry.
 
 Time the computer spends asleep does not count. A reply has no limit.
 

@@ -208,15 +208,16 @@ running.
 - A `session/prompt` other than `/compact` is not bounded. `_account/read` keeps its own 10 s (§5).
 - A step that is not answered in time may still be running, so the child is ended. A timed-out `session/load` is never
   read as a session Vibe will not open, so no replacement session is started for it and the stored row keeps its Vibe
-  session id. An undo is the exception: any step that reaches its limit there fails it, and the next turn starts a new
-  session with the history OpenCode shows.
+  session id. An undo or a fork that reaches a `start`, `load` or `history` limit is handled as *Fork and undo*
+  describes (§3.4).
 - A `start`, `load`, `settings` or `compact` limit reached while a message is prepared restarts once: the child is
   ended and the same message, which Vibe has not received, is prepared again in a new one. A message has one such
-  restart, whichever step timed out. A second limit fails it with an error that names the step and its setting. A
-  timed-out mirror is not sent again by that restart and its checkpoint is not mirrored again in this process (§3.3).
-  The restart is separate from the seed of *Reopening a session*, which a message also has at most once.
+  restart, whichever step timed out; an undo drained at the start of the message shares it (§3.4). A second limit
+  fails the message with an error that names the step and its setting. A timed-out mirror is not sent again by that
+  restart and its checkpoint is not mirrored again in this process (§3.3). The restart is separate from the seed of
+  *Reopening a session*, which a message also has at most once.
 - The restart waits for the teardown. A child that cannot be confirmed gone is not replaced (§3.5), and a stopped or
-  closed session or a plugin shutting down gets no second attempt.
+  closed session or a plugin shutting down gets no second attempt, for a message, an undo or a fork.
 - A Vibe session created for that message has received no prompt, so it is forgotten with its child and another is
   created. Why the earlier child was ended is kept, so a load Vibe refuses afterwards is read as it would have been.
 - A prestarted spare's `start` clock runs from when it was started. A turn waiting on a spare whose handshake times out
@@ -396,6 +397,28 @@ Undos are applied in order:
 - One that cannot be placed or fails drops the others, and the turn seeds the visible history.
 - While an undo is owed, the Vibe session still holds the undone messages. It is neither compacted nor forked
   (`session.fork.skipped`).
+
+A frozen undo or fork:
+
+- An undo or a fork gets one restart when a `start`, `load` or `history` step of it times out; an undo drained at the
+  start of a message shares that message's one restart (§3.1). Stop, a closed conversation and plugin shutdown are
+  read again before the second attempt, and no child starts past any of them.
+- After an undo's restart the saved session is read again and compared with the cut the first attempt asked for. When
+  the target is absent, the entry count equals the cut and the earlier ids are unchanged, the cut applied: it is
+  accepted with the usual bookkeeping and no second `_rewind/to` is sent. When the target is still present and the
+  replay is unchanged, it did not apply: `_rewind/to` is sent once more. Anything else, and a parent replay that
+  changed while a fork was retried, is neither.
+- A timeout before `_rewind/to` was sent just sends it again. A fork that times out in any step, including
+  `session/close`, is made again from the parent, which the first fork did not change; an unused copy may stay in
+  Vibe's storage. The parent's row is unchanged.
+- A second timeout, or a saved session that matches neither, leaves the next prompt to rebuild: it starts one new Vibe
+  session from the history OpenCode shows and sends the message once, with one warning that says the session was
+  rebuilt. A failed fork seeds the child the same way, keeping the parent as it was. A Vibe refusal or an undo that
+  cannot be placed stays quiet as before.
+- A rebuild opens the new Vibe session before the stored row is replaced, so a `session/new` that fails leaves the
+  row naming the old session and the undo owed.
+- A turn waiting on its fork can be stopped: it ends as stopped, with no prompt and no child. The fork work may finish
+  in the background.
 
 #### The seed
 

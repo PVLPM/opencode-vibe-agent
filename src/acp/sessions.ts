@@ -239,6 +239,14 @@ interface RevertTarget {
   readonly context?: ContextSnapshot
 }
 
+/** What an undo had cut when its first attempt sent `_rewind/to` (§3.4). */
+interface RewindCut {
+  readonly ids: ReadonlyArray<string | undefined>
+  readonly messageId: string
+  readonly kept: ReadonlyArray<number>
+  readonly count: number
+}
+
 interface Launcher {
   readonly binary: string | undefined
   readonly args?: readonly string[]
@@ -687,8 +695,6 @@ interface Live {
    * completed restart.
    */
   restartFailed?: true
-  /** Set once this message used its one restart after a step timed out (§3.1). */
-  restarted: boolean
   /** The last cumulative counters seen while this turn's prompt was in flight. */
   usage?: Counts
   /**
@@ -1276,10 +1282,22 @@ function unfinished(park: Park): string {
   )
 }
 
+/** The one restart a message or a branch operation may spend after a step timed out (§3.1). */
+interface Restarts {
+  /** The timeout that spent it; set means the next timeout fails instead of restarting. */
+  first?: StepTimeout
+}
+
 /** What one turn sends: the seed of a new session, or the inputs not yet delivered. */
 interface Plan {
   readonly seedSession: boolean
   readonly restart: boolean
+  /**
+   * A seed this turn sends for an undo or fork that reached its limit twice or whose saved
+   * session matched neither side (§3.4). The old row stays until the new session opens,
+   * and the prompt that leaves carries the one warning saying the session was rebuilt.
+   */
+  readonly rebuild?: boolean
   /**
    * The seed of a new session, rendered when it is sent: the instruction strip depends on
    * a trust status only the `session/new` answer carries (§3.2), so it cannot be decided
@@ -1983,6 +2001,12 @@ export class Sessions {
   /** A fork still resolving when its child's first request arrives. */
   private readonly forking = new Map<string, Promise<void>>()
   /**
+   * Sessions owed the one warning a rebuilt session earns (§3.4): an undo or fork whose
+   * retry timed out or whose saved replay matched neither side. Written on the prompt that
+   * sends the seed, so a failed start sends no warning early.
+   */
+  private readonly rebuilt = new Set<string>()
+  /**
    * OpenCode reverted this session and the next request must not be treated as
    * an extension of what Vibe already holds. The event is recorded here before
    * any journal read, so a prompt that arrives while the native attempt is
@@ -2672,6 +2696,7 @@ export class Sessions {
     this.contexts.delete(sessionID)
     this.pendingForks.delete(sessionID)
     this.forking.delete(sessionID)
+    this.rebuilt.delete(sessionID)
     this.revertPending.delete(sessionID)
     this.revertFallback.delete(sessionID)
     this.stagedReverts.delete(sessionID)
@@ -2751,66 +2776,101 @@ export class Sessions {
           this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "no journal edge" })
           return
         }
-        const client = await this.ensureClient(parent)
-        if (!client.capabilities.fork) {
-          this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "runtime has no fork" })
-          return
+        let first: StepTimeout | undefined
+        /** The parent journal ids this fork was first asked for; a fork does not change them. */
+        let before: ReadonlyArray<string | undefined> | undefined
+        for (;;) {
+          // Stop, a closed conversation and shutdown are read again before the second
+          // attempt, and no child starts past any of them (§3.1).
+          if (this.disposed || this.closed.has(input.parentID) || this.closed.has(input.sessionID)) return
+          try {
+            if (this.revertPending.has(input.parentID)) {
+              this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "undo not applied" })
+              return
+            }
+            const client = await this.ensureClient(parent)
+            if (!client.capabilities.fork) {
+              this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "runtime has no fork" })
+              return
+            }
+            const reopened = await this.refreshReplay(parent, client)
+            const ids: Array<string | undefined> | undefined = parent.replayedIds
+            const covers: number[] | undefined = parent.covers
+            if (ids === undefined || covers === undefined || ids.length !== covers.length) {
+              this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "replay does not match coverage" })
+              return
+            }
+            const messageId = ids[at]
+            if (messageId === undefined) {
+              this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "no journal id" })
+              return
+            }
+            if (before !== undefined && !sameIds(before, ids)) {
+              this.rebuilt.add(input.sessionID)
+              this.note("session.fork.failed", {
+                sessionID: input.sessionID,
+                reason: "the saved parent session changed while the fork was retried",
+              })
+              return
+            }
+            before ??= [...ids]
+            const forked = await reopened.forkSession(
+              "history",
+              parent.vibeSessionId,
+              parent.cwd,
+              messageId,
+              this.bridge?.servers(input.parentID) ?? [],
+            )
+            // The fork is opened on the parent's connection. Release it there so the
+            // child's own `vibe-acp` can load the durable journal; skipping this is
+            // "Session is already open" on the child's first turn. A close that reaches
+            // its limit is retried like any timed-out fork step (§3.4).
+            try {
+              await reopened.closeSession("history", forked.sessionId)
+            } catch (error) {
+              if (error instanceof StepTimeout) throw error
+              this.note("session.fork.close-failed", { sessionID: input.sessionID, reason: sanitize(error, 300) })
+              return
+            }
+            const kept: number[] = covers.slice(0, at + 1)
+            const count = kept.reduce((sum: number, width: number) => sum + width, 0)
+            if (count > snapshot.users.length) return
+            const seen = seenOf(snapshot.users.slice(0, count).map((message) => message.key))
+            // The catch-up entries the fork copies may have carried another provider's answer,
+            // and the child inherits them: its own history holds those answers, so recording
+            // them as delivered keeps it continuing the forked session instead of judging them
+            // unseen and seeding over it. The ones the fork left behind are not carried (§3.4).
+            const foreign = foreignWithin(
+              parent.foreign,
+              await this.visibleHistory(parent),
+              snapshot.users[count]?.id,
+            )
+            this.pendingForks.set(input.sessionID, {
+              vibeSessionId: forked.sessionId,
+              seen,
+              covers: kept,
+              messages: kept.length,
+              foreign,
+              cwd: parent.cwd,
+            })
+            this.note("session.forked", {
+              sessionID: input.sessionID,
+              parentID: input.parentID,
+              vibeSessionId: forked.sessionId,
+              boundary: input.boundary.type,
+            })
+            return
+          } catch (error) {
+            if (!(error instanceof StepTimeout) || !BRANCH_STEPS.has(error.step)) throw error
+            if (first !== undefined) {
+              this.rebuilt.add(input.sessionID)
+              this.note("session.fork.failed", { sessionID: input.sessionID, reason: sanitize(error, 300) })
+              return
+            }
+            first = error
+            this.note("step.restart", { sessionID: input.parentID, step: error.step, seconds: error.seconds })
+          }
         }
-        const reopened = await this.refreshReplay(parent, client)
-        const ids = parent.replayedIds
-        const covers = parent.covers
-        if (ids === undefined || covers === undefined || ids.length !== covers.length) {
-          this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "replay does not match coverage" })
-          return
-        }
-        const messageId = ids[at]
-        if (messageId === undefined) {
-          this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "no journal id" })
-          return
-        }
-        const forked = await reopened.forkSession(
-          "history",
-          parent.vibeSessionId,
-          parent.cwd,
-          messageId,
-          this.bridge?.servers(input.parentID) ?? [],
-        )
-        // The fork is opened on the parent's connection. Release it there so the
-        // child's own `vibe-acp` can load the durable journal; skipping this is
-        // "Session is already open" on the child's first turn.
-        try {
-          await reopened.closeSession("history", forked.sessionId)
-        } catch (error) {
-          this.note("session.fork.close-failed", { sessionID: input.sessionID, reason: sanitize(error, 300) })
-          return
-        }
-        const kept = covers.slice(0, at + 1)
-        const count = kept.reduce((sum, width) => sum + width, 0)
-        if (count > snapshot.users.length) return
-        const seen = seenOf(snapshot.users.slice(0, count).map((message) => message.key))
-        // The catch-up entries the fork copies may have carried another provider's answer,
-        // and the child inherits them: its own history holds those answers, so recording
-        // them as delivered keeps it continuing the forked session instead of judging them
-        // unseen and seeding over it. The ones the fork left behind are not carried (§3.4).
-        const foreign = foreignWithin(
-          parent.foreign,
-          await this.visibleHistory(parent),
-          snapshot.users[count]?.id,
-        )
-        this.pendingForks.set(input.sessionID, {
-          vibeSessionId: forked.sessionId,
-          seen,
-          covers: kept,
-          messages: kept.length,
-          foreign,
-          cwd: parent.cwd,
-        })
-        this.note("session.forked", {
-          sessionID: input.sessionID,
-          parentID: input.parentID,
-          vibeSessionId: forked.sessionId,
-          boundary: input.boundary.type,
-        })
       } catch (error) {
         // A native fork is an optimization over the seed, never a new failure
         // surface: the child's first turn still distinguishes its own errors.
@@ -2916,9 +2976,10 @@ export class Sessions {
    * position would land on the journal the missing one left. Settles the revert
    * mark once every target found cut; a failure leaves it set (with the fallback)
    * so the next prompt seeds the visible history. A revert staged while the drain
-   * runs waits for its own commit or the next prompt.
+   * runs waits for its own commit or the next prompt. `restarts` is the message's
+   * shared restart when a prompt drained these (§3.1); each undo gets its own otherwise.
    */
-  private async drainRewinds(entry: Entry): Promise<void> {
+  private async drainRewinds(entry: Entry, restarts?: Restarts): Promise<void> {
     const sessionID = entry.sessionID
     let applied = false
     while (!this.revertFallback.has(sessionID)) {
@@ -2928,7 +2989,9 @@ export class Sessions {
         if (applied) this.settleRevert(sessionID, this.revertPending.get(sessionID))
         return
       }
-      if (await this.applyRevert(entry, target.to, target.context)) applied = true
+      if (await this.applyRevert(entry, target.to, target.context, restarts ?? {})) applied = true
+      // A stopped or closed session has nothing left to seed; anything else falls back.
+      else if (this.disposed || this.closed.has(sessionID)) return
       else this.revertFallback.add(sessionID)
     }
     this.rewindTargets.delete(sessionID)
@@ -2939,14 +3002,18 @@ export class Sessions {
    * session queue; a prompt that finds waiting reverts calls it through the same
    * drain, because that turn already holds the queue. Answers whether the journal
    * was cut and recorded; an early return or a failure leaves the revert mark set
-   * so the next prompt seeds the visible history instead.
+   * so the next prompt seeds the visible history instead. A timeout in start, load
+   * or history spends the one restart, after which the saved session is compared
+   * with the cut the first attempt asked for (§3.4).
    */
   private async applyRevert(
     entry: Entry,
     to: string,
     contextSnapshot?: ContextSnapshot,
+    restarts: Restarts = {},
   ): Promise<boolean> {
     const sessionID = entry.sessionID
+    let cut: RewindCut | undefined
     try {
       if (entry.live !== undefined || this.disposed || this.closed.has(sessionID)) return false
       // The boundary is read before the child is retired or the journal replayed: an
@@ -2959,74 +3026,120 @@ export class Sessions {
       if (entry.vibeSessionId === undefined) return false
       const at = this.branchAt(entry, index, "rewind")
       if (at === undefined) return false
-      const client = await this.ensureClient(entry)
-      const reopened = await this.refreshReplay(entry, client)
-      const ids = entry.replayedIds
-      const covers = entry.covers
-      if (ids === undefined || covers === undefined || ids.length !== covers.length) return false
-      const messageId = ids[at]
-      if (messageId === undefined) return false
-      await reopened.rewindTo("history", entry.vibeSessionId, messageId, false)
-      // The rewind may have removed the entry that carried the block, so the next prompt
-      // sends it again; this happens before the bookkeeping below can fail or return.
-      this.forgetSystem(entry, "rewound")
-      // The entries before the removed one stay: they are the OpenCode messages before the
-      // entry that contains `to`. A packed entry — the notice a host stores in front of each
-      // user message, a catch-up carrying several turns — goes as a whole, so its messages
-      // ahead of the boundary are no longer in Vibe and the next prompt sends them again;
-      // that is why the count only has to stay at or below the boundary.
-      const kept = covers.slice(0, at)
-      const count = kept.reduce((sum, width) => sum + width, 0)
-      // The rewind edge only answers for the entry that contains the boundary, and that
-      // entry starts at or before it: `count <= index`, always.
-      entry.seen = seenOf(snapshot.users.slice(0, count).map((message) => message.key))
-      // The checkpoint a `/compact` answered described the history before this rewind, so
-      // neither the served summary nor its marker describes what the host shows now.
-      entry.compactedSeen = undefined
-      entry.compacted = undefined
-      entry.covers = kept
-      entry.messages = kept.length
-      // The replay above already opened the shortened session on this child;
-      // keeping its options lets the next turn reuse that one wrapper instead
-      // of loading the same id a second time (which Vibe would subscribe again).
-      entry.pinned = undefined
-      entry.checkedModel = undefined
-      entry.unverified = undefined
-      entry.replayed = undefined
-      // The entries before the removed one are still Vibe's, with the ids the replay
-      // just gave them, so the row keeps naming them (§3.4).
-      entry.replayedIds = ids.slice(0, at)
-      // A removed entry may have carried another provider's answer in its catch-up, and
-      // that answer left the journal with it while OpenCode still shows it. The ids the
-      // retained prefix keeps are the delivered ones; the rest go, so the next prompt
-      // renders them again instead of reading them as already sent (§3.4).
-      const rewound = await this.visibleHistory(entry)
-      const edge = snapshot.users[count]?.id
-      // The first OpenCode message the cut left out is the edge in the history. A cut that
-      // removed the entry starting at the boundary took that message with it, and the last
-      // message it kept then names the same edge.
-      const anchor = rewound.some((message) => message.id === edge) ? edge : snapshot.users[count - 1]?.id
-      const foreign = foreignWithin(entry.foreign, rewound, anchor)
-      entry.foreign = foreign.length === 0 ? undefined : foreign
-      const stored = await this.persist(entry, entry.seen, entry.messages)
-      if (stored !== undefined) {
-        this.note("session.rewind.persist-failed", { sessionID, reason: stored.message })
-        return false
+      for (;;) {
+        // Stop, a closed conversation and shutdown are read again before the second
+        // attempt, and no child starts past any of them (§3.1).
+        if (this.disposed || this.closed.has(sessionID)) return false
+        try {
+          const client = await this.ensureClient(entry)
+          const reopened = await this.refreshReplay(entry, client)
+          if (cut === undefined) {
+            const ids = entry.replayedIds
+            const covers = entry.covers
+            if (ids === undefined || covers === undefined || ids.length !== covers.length) return false
+            const messageId = ids[at]
+            if (messageId === undefined) return false
+            const kept = covers.slice(0, at)
+            const count = kept.reduce((sum, width) => sum + width, 0)
+            cut = { ids: [...ids], messageId, kept, count }
+          } else {
+            const verdict = rewindVerdict(cut.ids, entry.replayedIds ?? [], cut.messageId, at)
+            if (verdict === "neither") {
+              this.rebuilt.add(sessionID)
+              this.note("session.rewind.failed", {
+                sessionID,
+                reason: "the saved session matched neither the undo nor the state before it",
+              })
+              return false
+            }
+            if (verdict === "applied") return await this.finishRewind(entry, snapshot, to, at, cut)
+          }
+          await reopened.rewindTo("history", entry.vibeSessionId, cut.messageId, false)
+          return await this.finishRewind(entry, snapshot, to, at, cut)
+        } catch (error) {
+          if (!(error instanceof StepTimeout) || !BRANCH_STEPS.has(error.step)) throw error
+          if (restarts.first !== undefined) {
+            this.rebuilt.add(sessionID)
+            this.note("session.rewind.failed", { sessionID, reason: sanitize(error, 300) })
+            return false
+          }
+          restarts.first = error
+          this.note("step.restart", { sessionID, step: error.step, seconds: error.seconds })
+        }
       }
-      // The journal is now genuinely shorter, so the next request is a new
-      // prompt even when its text is identical to the one OpenCode restored.
-      this.note("session.rewound", {
-        sessionID,
-        vibeSessionId: entry.vibeSessionId,
-        boundary: to,
-      })
-      return true
     } catch (error) {
       // The flag stays set: the next turn forces the lineage seed rather
       // than judging a shorter history as already delivered.
       this.note("session.rewind.failed", { sessionID, reason: sanitize(error, 300) })
       return false
     }
+  }
+
+  /**
+   * The bookkeeping an applied undo leaves behind, whether the first `_rewind/to`
+   * answered or the saved replay showed the cut after a restart (§3.4).
+   */
+  private async finishRewind(
+    entry: Entry,
+    snapshot: ContextSnapshot,
+    to: string,
+    at: number,
+    cut: RewindCut,
+  ): Promise<boolean> {
+    const sessionID = entry.sessionID
+    // The rewind may have removed the entry that carried the block, so the next prompt
+    // sends it again; this happens before the bookkeeping below can fail or return.
+    this.forgetSystem(entry, "rewound")
+    // The entries before the removed one stay: they are the OpenCode messages before the
+    // entry that contains `to`. A packed entry — the notice a host stores in front of each
+    // user message, a catch-up carrying several turns — goes as a whole, so its messages
+    // ahead of the boundary are no longer in Vibe and the next prompt sends them again;
+    // that is why the count only has to stay at or below the boundary.
+    //
+    // The rewind edge only answers for the entry that contains the boundary, and that
+    // entry starts at or before it: `count <= index`, always.
+    entry.seen = seenOf(snapshot.users.slice(0, cut.count).map((message) => message.key))
+    // The checkpoint a `/compact` answered described the history before this rewind, so
+    // neither the served summary nor its marker describes what the host shows now.
+    entry.compactedSeen = undefined
+    entry.compacted = undefined
+    entry.covers = [...cut.kept]
+    entry.messages = cut.kept.length
+    // The replay above already opened the shortened session on this child;
+    // keeping its options lets the next turn reuse that one wrapper instead
+    // of loading the same id a second time (which Vibe would subscribe again).
+    entry.pinned = undefined
+    entry.checkedModel = undefined
+    entry.unverified = undefined
+    entry.replayed = undefined
+    // The entries before the removed one are still Vibe's, with the ids the replay
+    // just gave them, so the row keeps naming them (§3.4).
+    entry.replayedIds = cut.ids.slice(0, at)
+    // A removed entry may have carried another provider's answer in its catch-up, and
+    // that answer left the journal with it while OpenCode still shows it. The ids the
+    // retained prefix keeps are the delivered ones; the rest go, so the next prompt
+    // renders them again instead of reading them as already sent (§3.4).
+    const rewound = await this.visibleHistory(entry)
+    const edge = snapshot.users[cut.count]?.id
+    // The first OpenCode message the cut left out is the edge in the history. A cut that
+    // removed the entry starting at the boundary took that message with it, and the last
+    // message it kept then names the same edge.
+    const anchor = rewound.some((message) => message.id === edge) ? edge : snapshot.users[cut.count - 1]?.id
+    const foreign = foreignWithin(entry.foreign, rewound, anchor)
+    entry.foreign = foreign.length === 0 ? undefined : foreign
+    const stored = await this.persist(entry, entry.seen, entry.messages)
+    if (stored !== undefined) {
+      this.note("session.rewind.persist-failed", { sessionID, reason: stored.message })
+      return false
+    }
+    // The journal is now genuinely shorter, so the next request is a new
+    // prompt even when its text is identical to the one OpenCode restored.
+    this.note("session.rewound", {
+      sessionID,
+      vibeSessionId: entry.vibeSessionId,
+      boundary: to,
+    })
+    return true
   }
 
   /**
@@ -3083,6 +3196,7 @@ export class Sessions {
     this.contexts.clear()
     this.pendingForks.clear()
     this.forking.clear()
+    this.rebuilt.clear()
     this.revertPending.clear()
     this.revertFallback.clear()
     this.stagedReverts.clear()
@@ -3160,7 +3274,12 @@ export class Sessions {
     // before this turn plans a seed from the child's otherwise empty history.
     if (entry.vibeSessionId === undefined && hasForkNotice(input.prompt)) {
       const until = Date.now() + FORK_NOTICE_GRACE_MS
-      while (Date.now() < until && !this.forking.has(sessionID) && !this.pendingForks.has(sessionID)) {
+      while (
+        !input.signal.aborted &&
+        Date.now() < until &&
+        !this.forking.has(sessionID) &&
+        !this.pendingForks.has(sessionID)
+      ) {
         await new Promise<void>((resolve) => {
           const timer = setTimeout(resolve, 25)
           timer.unref?.()
@@ -3170,9 +3289,14 @@ export class Sessions {
     // A fork that completed before this child's first request replaces the
     // seeded copy: the forked Vibe session already holds the history through the
     // boundary, so only the visible keys up to it count as delivered. If the
-    // event is still resolving, wait for it instead of racing into a seed.
+    // event is still resolving, wait for it instead of racing into a seed, and
+    // let Stop end the turn without waiting the fork out (§3.1).
     const forking = this.forking.get(sessionID)
-    if (forking !== undefined) await forking
+    if (forking !== undefined) await untilAborted(forking, input.signal)
+    if (input.signal.aborted) {
+      input.emit({ type: "finish", reason: "stop", raw: "aborted before start" })
+      return
+    }
     const pending = this.pendingForks.get(sessionID)
     if (pending !== undefined) {
       this.pendingForks.delete(sessionID)
@@ -3286,7 +3410,9 @@ export class Sessions {
       if (waiting === undefined) this.rewindTargets.set(sessionID, [staged])
       else waiting.push(staged)
     }
-    await this.drainRewinds(entry)
+    // An undo drained here shares this message's one restart (§3.1).
+    const restarts: Restarts = {}
+    await this.drainRewinds(entry, restarts)
     // The drain settles the mark when every waiting revert cut; a failure keeps it
     // (and the fallback set) so the plan seeds the visible history.
     const unverified = entry.unverified !== undefined
@@ -3387,6 +3513,7 @@ export class Sessions {
     const plan: Plan = {
       seedSession,
       restart,
+      rebuild: seedSession && this.rebuilt.has(sessionID),
       seed: () =>
         transcript(
           input.prompt,
@@ -3434,7 +3561,6 @@ export class Sessions {
       fibers: new Set(),
       delivered: false,
       detached: false,
-      restarted: false,
       step: new Set(),
     }
     // A turn that carries no notification ids has no `wakes` at all, rather than an empty one.
@@ -3443,7 +3569,7 @@ export class Sessions {
     // This request starts a turn of its own: an earlier failure nobody asked about is past.
     entry.failed = undefined
     try {
-      await this.start(entry, live, input, plan)
+      await this.start(entry, live, input, plan, restarts)
       // The fallback consumed the revert; a failure above keeps the flag so the
       // next request still refuses to read the shorter history as delivered. A
       // restart that threw under a fence keeps it too: its stored row survived the
@@ -4061,7 +4187,7 @@ export class Sessions {
     }
   }
 
-  private async start(entry: Entry, live: Live, input: RunInput, planned: Plan): Promise<void> {
+  private async start(entry: Entry, live: Live, input: RunInput, planned: Plan, restarts: Restarts): Promise<void> {
     // What this turn sends, and the one thing that can still change it: a saved session
     // Vibe will not reopen, which `prepared` replaces with a seed.
     let plan = planned
@@ -4080,7 +4206,9 @@ export class Sessions {
       // the signal was already aborted: `turn` settles the revert mark that forced
       // it only once `start` returns, so an aborted turn that owed a restart must
       // perform it before the fence check below stops the turn without a spawn.
-      if (plan.restart) await this.restartForTurn(live, entry)
+      // A rebuild after a failed undo keeps the stored row until the new session
+      // opens, so a failed open leaves the old row and the undo owed (§3.4).
+      if (plan.restart) await this.restartForTurn(live, entry, "lineage", plan.rebuild === true)
       // The abort may have arrived while that lineage teardown held the turn: an
       // aborted turn never spawns, so the wait is followed by a fresh check.
       if (live.fenced.value) throw cancelled()
@@ -4088,7 +4216,7 @@ export class Sessions {
       // its bridge has no tools for good: the session moves to a new one. The plugin ends this
       // child itself, as the idle clock does, so a load Vibe refuses recovers on a seed (§4.6).
       if (entry.bridgeLost === true) await this.retire(entry, "graceful", true)
-      const ready = await this.prepared(entry, live, input, plan)
+      const ready = await this.prepared(entry, live, input, plan, restarts)
       const { client, opened, options } = ready
       plan = ready.plan
       this.attested(entry, options, input)
@@ -4222,6 +4350,10 @@ export class Sessions {
       if (entry.unannounced && plan.seedSession) {
         entry.unannounced = undefined
         live.emit({ type: "text", text: NOTICE })
+      }
+      if (planned.rebuild === true && plan.seedSession) {
+        this.rebuilt.delete(entry.sessionID)
+        this.options.notify?.("warning", rebuiltNotice())
       }
       const pending = this.dispatch(client, entry, opened.sessionId, content(text, images), live)
       // Dispatched from here on: the prompt is out, but only Vibe's evidence — or its
@@ -4381,6 +4513,8 @@ export class Sessions {
       if (failure instanceof Error) failure = this.explained(failure, entry)
     }
     this.note("turn.ended", { sessionID: entry.sessionID, fenced: live.fenced.value })
+    // A rebuild whose new session never opened keeps the undo owed for another turn (§3.4).
+    if (failure !== undefined && planned.rebuild === true && !live.delivered) live.restartFailed = true
     // The stream this turn was given has ended once the sink moved off it: what is thrown
     // below reaches nobody, so the continuation gets it (§4.6). A fence stays silent.
     const lost = live.violation ?? (live.fenced.value ? undefined : failure)
@@ -4404,13 +4538,13 @@ export class Sessions {
     live: Live,
     input: RunInput,
     planned: Plan,
+    restarts: Restarts,
   ): Promise<{ client: AcpClient; opened: SessionResponse; options: ReadonlyArray<ConfigOption>; plan: Plan }> {
     let plan = planned
     /** The Vibe session this message found; absent once it has to make one. */
     let saved = entry.vibeSessionId
     /** Why the last child was ended, which ending one over a timeout must not replace. */
     let idled = entry.idleRetired
-    let first: StepTimeout | undefined
     for (;;) {
       try {
         let client = await this.connection(entry, live)
@@ -4484,9 +4618,8 @@ export class Sessions {
         const closing = this.retire(entry, "immediate")
         entry.idleRetired = idled
         if (live.fenced.value) throw cancelled()
-        if (live.restarted) throw gaveUp(first ?? error, error)
-        live.restarted = true
-        first = error
+        if (restarts.first !== undefined) throw gaveUp(restarts.first, error)
+        restarts.first = error
         this.note("step.restart", { sessionID: entry.sessionID, step: error.step, seconds: error.seconds })
         await closing
         await this.reap(entry)
@@ -5149,20 +5282,29 @@ export class Sessions {
    * retired, so the seeded session starts on a child that has seen nothing (§3.4). A
    * `reopen` reason is the same drop for a Vibe session the runtime will not load again:
    * the seeded session starts over from the history OpenCode still shows (§3.1).
+   * `keepRow` leaves the stored row naming the old Vibe session until `session/new`
+   * opens the replacement, so a start that never opens it leaves the row and the undo
+   * owed (§3.4).
    */
-  private async restart(entry: Entry, reason: "lineage" | "reopen" = "lineage"): Promise<void> {
+  private async restart(
+    entry: Entry,
+    reason: "lineage" | "reopen" = "lineage",
+    keepRow = false,
+  ): Promise<void> {
     this.note("session.restarted", { sessionID: entry.sessionID, reason })
     // A reopen carries its own warning, which covers any restart still unannounced.
     entry.unannounced = reason === "lineage" && (entry.unannounced === true || (entry.seen?.count ?? 0) > 0)
     this.dropSession(entry)
-    try {
-      await this.write(entry, undefined)
-    } catch (error) {
-      throw new Error(
-        `vibe-agent: the dropped session mapping could not be removed ` +
-          `(${sanitize(error, 300)}), so the next turn would reopen the old Vibe session`,
-        { cause: error },
-      )
+    if (!keepRow) {
+      try {
+        await this.write(entry, undefined)
+      } catch (error) {
+        throw new Error(
+          `vibe-agent: the dropped session mapping could not be removed ` +
+            `(${sanitize(error, 300)}), so the next turn would reopen the old Vibe session`,
+          { cause: error },
+        )
+      }
     }
     await this.retire(entry, "graceful")
   }
@@ -5172,9 +5314,14 @@ export class Sessions {
    * mapping was cleared; a fenced turn swallows it, so the failure stays on `live`
    * for `turn` to keep the revert mark until a later turn restarts.
    */
-  private async restartForTurn(live: Live, entry: Entry, reason: "lineage" | "reopen" = "lineage"): Promise<void> {
+  private async restartForTurn(
+    live: Live,
+    entry: Entry,
+    reason: "lineage" | "reopen" = "lineage",
+    keepRow = false,
+  ): Promise<void> {
     try {
-      await this.restart(entry, reason)
+      await this.restart(entry, reason, keepRow)
     } catch (error) {
       live.restartFailed = true
       throw error
@@ -7711,15 +7858,68 @@ const RESTARTED_STEPS: Partial<Record<StepKey, string>> = {
   compact: "compacting the conversation",
 }
 
+/** The steps whose timeout restarts an undo or a fork once (§3.1, §3.4). */
+const BRANCH_STEPS: ReadonlySet<StepKey> = new Set<StepKey>(["start", "load", "history"])
+
+/** How one step reads in the error a second limit fails a message with (§3.1). */
+const STEP_TAKEN: Readonly<Partial<Record<StepKey, string>>> = {
+  ...RESTARTED_STEPS,
+  history: "rewinding or forking the conversation",
+}
+
 /** What a message fails with once its one restart also reached a limit. */
 function gaveUp(first: StepTimeout, second: StepTimeout): StepTimeout {
-  const took = (timeout: StepTimeout) => `${RESTARTED_STEPS[timeout.step]} took longer than ${timeout.seconds} s`
+  const took = (timeout: StepTimeout) =>
+    `${STEP_TAKEN[timeout.step] ?? timeout.step} took longer than ${timeout.seconds} s`
   const said = first.step === second.step ? `${took(second)}, twice` : `${took(second)}, after ${took(first)}`
   return new StepTimeout(
     second.step,
     second.seconds * 1000,
     `vibe-agent: ${said}, so your message was not sent. Send it again, or change "timeouts.${second.step}" in ` +
       "vibe-agent.json.",
+  )
+}
+
+/** What the replay of a saved session says about the cut an interrupted undo asked for (§3.4). */
+type RewindVerdict = "applied" | "not applied" | "neither"
+
+/** Whether two replays list the same journal ids at every position. */
+function sameIds(left: ReadonlyArray<string | undefined>, right: ReadonlyArray<string | undefined>): boolean {
+  return left.length === right.length && left.every((id, index) => id === right[index])
+}
+
+/** Whether the saved replay shows the undo's cut, the state before it, or neither. */
+function rewindVerdict(
+  before: ReadonlyArray<string | undefined>,
+  after: ReadonlyArray<string | undefined>,
+  target: string,
+  at: number,
+): RewindVerdict {
+  // The target is the entry at `at`, so a shorter replay equal to the prefix before it is the cut.
+  if (after.length === at && sameIds(before.slice(0, at), after) && !after.includes(target)) return "applied"
+  if (sameIds(before, after) && after[at] === target) return "not applied"
+  return "neither"
+}
+
+/** Resolves when `work` does or `signal` aborts; a Stop ends a turn waiting on a fork (§3.1). */
+function untilAborted(work: Promise<void>, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve()
+  return new Promise<void>((resolve) => {
+    const done = () => {
+      signal.removeEventListener("abort", done)
+      resolve()
+    }
+    signal.addEventListener("abort", done, { once: true })
+    void work.then(done, done)
+  })
+}
+
+/** What the one warning a rebuilt session sends says (§3.4). */
+function rebuiltNotice(): string {
+  return (
+    "The Vibe session stopped responding while the conversation was being rewound or forked, and its saved " +
+    "session could not be reused, so the conversation was rebuilt in a new Vibe session from the history " +
+    "OpenCode shows. The messages are intact; Vibe's own tool, approval and cache state starts over."
   )
 }
 

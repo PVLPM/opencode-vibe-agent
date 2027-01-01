@@ -123,7 +123,8 @@ run the same work twice.
 
 The plugin uses Vibe's own rewind and fork when it can. When it can't, it starts a new Vibe session with the visible
 conversation as text and shows a notice. The next turn then costs more, because nothing is cached. OpenCode restores files on
-undo either way.
+undo either way. If Vibe stops responding during an undo or fork, the plugin tries once more; if that also fails, the
+next message starts a new Vibe session and warns that the conversation was rebuilt.
 
 ## Titles and compaction
 
