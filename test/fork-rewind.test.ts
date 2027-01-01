@@ -20,6 +20,7 @@ import {
   text,
   waitFor,
   type HarnessOptions,
+  type Settled,
   withoutNote,
 } from "./lib/harness.ts"
 
@@ -1963,6 +1964,155 @@ describe("a frozen undo or fork", () => {
     expect(h.events.filter((entry) => entry.event === "session.rewound")).toHaveLength(0)
     expect(warnings(h)).toHaveLength(0)
     expect(await waitFor(() => (running() === 0 ? true : undefined))).toBe(true)
+    await h.dispose()
+  }, 30_000)
+
+  /** A staged undo of `m2` whose first attempt hangs at `hung`, with Stop pressed while it hangs. */
+  async function stoppedHungUndo(
+    script: ScriptExtra = { hangFirst: ["_rewind/to"] },
+    hung = "_rewind/to",
+    timeouts: Partial<Record<TimeoutKey, number>> = {},
+  ) {
+    const h = scripted(3, script, { timeouts: { history: 500, ...timeouts } })
+    const before = await twoSaid(h)
+    h.sessions.revertStaged({ sessionID: "session-1", to: "m2" })
+    h.sessions.observeContext("session-1", ctx("one", { id: "m2b", text: "two edited" }))
+    const abort = new AbortController()
+    const turn = h.settle({
+      prompt: journal("one", { id: "m2b", text: "two edited" }),
+      sessionID: "session-1",
+      signal: abort.signal,
+    })
+    await waitFor(() => received(h, hung)[0])
+    abort.abort()
+    return { h, before, settled: await turn }
+  }
+
+  /** The stopped turn after one hung `_rewind/to`: no error, stopped before a start. */
+  function expectStoppedUndo(h: ReturnType<typeof harness>, settled: Settled) {
+    expect(settled.error).toBeUndefined()
+    expect(finish(settled.parts)?.finishReason).toEqual({ unified: "stop", raw: "aborted before start" })
+    expect(received(h, "_rewind/to")).toHaveLength(1)
+  }
+
+  /** The next prompt after a stopped undo settled it in place, with no warning. */
+  function expectUndoFinished(
+    h: ReturnType<typeof harness>,
+    before: StoredRow,
+    parts: Awaited<ReturnType<typeof say>>,
+  ) {
+    expect(rowOf(h)?.vibeSessionId).toBe(before.vibeSessionId)
+    expect(logged(h, "session.rewound")).toHaveLength(1)
+    expect(warnings(h)).toHaveLength(0)
+    editedInPlace(h, parts)
+  }
+
+  test("Stop during a hung undo leaves it owed and the next prompt tries it once more", async () => {
+    const { h, before, settled } = await stoppedHungUndo()
+    expectStoppedUndo(h, settled)
+    expect(h.entries("start")).toHaveLength(2)
+    expect(received(h, "session/load")).toHaveLength(1)
+    expect(h.prompts()).toHaveLength(2)
+    expect(rowOf(h)).toEqual(before)
+    expect(logged(h, "session.rewound")).toHaveLength(0)
+
+    const parts = await editedAfterUndo(h)
+    const sent = received(h, "_rewind/to")
+    expect(sent).toHaveLength(2)
+    expect(sent[0]?.hung).toBe(true)
+    expect(sent[1]?.messageId).toBe("u2")
+    expect(h.prompts()).toHaveLength(3)
+    expectUndoFinished(h, before, parts)
+    await h.dispose()
+  }, 30_000)
+
+  test("Stop during an undo Vibe already applied accepts the cut on the next prompt", async () => {
+    const { h, before, settled } = await stoppedHungUndo({ rewindThenHang: true })
+    expectStoppedUndo(h, settled)
+    expect(h.entries("start")).toHaveLength(2)
+    expect(h.prompts()).toHaveLength(2)
+    expect(rowOf(h)).toEqual(before)
+
+    const parts = await editedAfterUndo(h)
+    expect(received(h, "_rewind/to")).toHaveLength(1)
+    expectUndoFinished(h, before, parts)
+    await h.dispose()
+  }, 30_000)
+
+  test("the commit of the staged undo arriving after its Stop does not apply it twice", async () => {
+    const { h, before, settled } = await stoppedHungUndo()
+    expectStoppedUndo(h, settled)
+
+    await h.sessions.reverted({ sessionID: "session-1", to: "m2" })
+    expect(received(h, "_rewind/to")).toHaveLength(1)
+    expect(received(h, "session/load")).toHaveLength(1)
+    expect(h.prompts()).toHaveLength(2)
+    expect(rowOf(h)).toEqual(before)
+
+    const parts = await editedAfterUndo(h)
+    const sent = received(h, "_rewind/to")
+    expect(sent).toHaveLength(2)
+    expect(sent[1]?.messageId).toBe("u2")
+    expectUndoFinished(h, before, parts)
+    await h.dispose()
+  }, 30_000)
+
+  test("a second undo committed after that Stop applies after the undo it stopped", async () => {
+    const { h, settled } = await stoppedHungUndo()
+    expectStoppedUndo(h, settled)
+
+    await h.sessions.reverted({ sessionID: "session-1", to: "m1" })
+
+    const sent = received(h, "_rewind/to")
+    expect(sent).toHaveLength(3)
+    expect(sent[1]?.messageId).toBe("u2")
+    expect(sent[2]?.messageId).toBe("u1")
+    expect(logged(h, "session.rewound")).toHaveLength(2)
+    expect(rowOf(h)?.seen?.count).toBe(0)
+    expect(rowOf(h)?.messages).toBe(0)
+    expect(h.prompts()).toHaveLength(2)
+    expect(warnings(h)).toHaveLength(0)
+    await h.dispose()
+  }, 30_000)
+
+  test("a staged undo the host clears before it reached Vibe leaves the session as it was", async () => {
+    const { h, settled } = await stoppedHungUndo(
+      { hangFirst: ["session/load"] },
+      "session/load",
+      { load: 500 },
+    )
+    expect(finish(settled.parts)?.finishReason.raw).toBe("aborted before start")
+    expect(received(h, "_rewind/to")).toHaveLength(0)
+
+    h.sessions.revertCleared("session-1")
+    const parts = await say(h, "session-1", "one", "two", "three")
+
+    expect(received(h, "_rewind/to")).toHaveLength(0)
+    expect(logged(h, "session.rewound")).toHaveLength(0)
+    expect(text(parts)).toBe("c")
+    expect(h.prompts().at(-1)).toBe("<user>\nthree\n</user>")
+    noFreshSession(h)
+    expect(warnings(h)).toHaveLength(0)
+    await h.dispose()
+  }, 30_000)
+
+  test("a staged undo the host clears after Vibe may have applied it rebuilds", async () => {
+    const { h, before, settled } = await stoppedHungUndo({ rewindThenHang: true })
+    expect(finish(settled.parts)?.finishReason.raw).toBe("aborted before start")
+
+    h.sessions.revertCleared("session-1")
+    const parts = await say(h, "session-1", "one", "two", "three")
+
+    expect(received(h, "_rewind/to")).toHaveLength(1)
+    expect(logged(h, "session.rewound")).toHaveLength(0)
+    expect(received(h, "session/new")).toHaveLength(2)
+    expectWarnedOnce(h)
+    expect(text(parts)).toContain("was restarted")
+    expect(text(parts)).toEndWith("c")
+    expect(h.prompts().at(-1)).toContain("<user>\none\n</user>")
+    expect(h.prompts().at(-1)).toContain("<user>\ntwo\n</user>")
+    expect(h.prompts().at(-1)).toContain("<user>\nthree\n</user>")
+    expect(rowOf(h)?.vibeSessionId).not.toBe(before.vibeSessionId)
     await h.dispose()
   }, 30_000)
 })

@@ -394,6 +394,8 @@ Undos are applied in order:
   session. A turn with a parked call (§4.6) uses the seed instead.
 - Waiting undos run oldest to newest, committed ones before a staged one, each against the history it was staged on.
 - A prompt that arrives with an undo still staged applies it. The commit that follows for the same undo does nothing.
+- A staged undo the host clears cancels the target that waits for it. When `_rewind/to` was already sent, Vibe may
+  hold the cut while the host restored its history, so the next prompt rebuilds from the visible history instead.
 - One that cannot be placed or fails drops the others, and the turn seeds the visible history.
 - While an undo is owed, the Vibe session still holds the undone messages. It is neither compacted nor forked
   (`session.fork.skipped`).
@@ -417,6 +419,9 @@ A frozen undo or fork:
   cannot be placed stays quiet as before.
 - A rebuild opens the new Vibe session before the stored row is replaced, so a `session/new` that fails leaves the
   row naming the old session and the undo owed.
+- Stop during an undo's first attempt ends the message as stopped, with no prompt and no second attempt. The undo
+  keeps its place with the cut that attempt asked for and is not turned into a rebuild: the next prompt drains it with
+  its own restart, accepts the cut from the saved replay, sends `_rewind/to` once more, or rebuilds then.
 - A turn waiting on its fork can be stopped: it ends as stopped, with no prompt and no child. The fork work may finish
   in the background.
 

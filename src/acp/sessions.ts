@@ -233,12 +233,6 @@ interface ContextSnapshot {
   readonly places: ReadonlyMap<string, ContextPlace>
 }
 
-/** One staged or committed revert still waiting to be applied, with its boundary snapshot. */
-interface RevertTarget {
-  readonly to: string
-  readonly context?: ContextSnapshot
-}
-
 /** What an undo had cut when its first attempt sent `_rewind/to` (§3.4). */
 interface RewindCut {
   readonly ids: ReadonlyArray<string | undefined>
@@ -246,6 +240,20 @@ interface RewindCut {
   readonly kept: ReadonlyArray<number>
   readonly count: number
 }
+
+/** One staged or committed revert still waiting to be applied, with its boundary snapshot. */
+interface RevertTarget {
+  readonly to: string
+  readonly context?: ContextSnapshot
+  /** What a first attempt cut before Stop ended its turn; the next drain compares the replay against it (§3.4). */
+  readonly cut?: RewindCut
+}
+
+/** How one attempt to apply an undo ended (§3.4). */
+type RewindResult =
+  | { readonly outcome: "applied" }
+  | { readonly outcome: "failed" }
+  | { readonly outcome: "stopped"; readonly cut: RewindCut | undefined }
 
 interface Launcher {
   readonly binary: string | undefined
@@ -2893,17 +2901,43 @@ export class Sessions {
    */
   revertStaged(input: { readonly sessionID: string; readonly to: string }): void {
     const context = this.contexts.get(input.sessionID)
-    this.consumedReverts.delete(input.sessionID)
+    // Only a new revert to the same message supersedes the record that a prompt already
+    // applied one to it; the late commit of a different staged undo stays recognised.
+    if (this.consumedReverts.get(input.sessionID) === input.to) this.consumedReverts.delete(input.sessionID)
     this.stagedReverts.set(input.sessionID, {
       to: input.to,
       ...(context === undefined ? {} : { context }),
     })
   }
 
-  /** The host cleared a staged revert, so no prompt may treat it as committed. */
+  /**
+   * The host cleared a staged revert, so no prompt may treat it as committed. A target a
+   * prompt already took into its queue for that revert is dropped with it; if `_rewind/to`
+   * was already sent, Vibe may hold the cut while the host restored its history, so the
+   * next prompt rebuilds from the visible history instead (§3.4).
+   */
   revertCleared(sessionID: string): void {
+    const staged = this.stagedReverts.get(sessionID)
     this.stagedReverts.delete(sessionID)
-    this.consumedReverts.delete(sessionID)
+    const consumed = this.consumedReverts.get(sessionID)
+    // The cleared revert is the staged one, or the one a prompt already consumed when none
+    // is staged; an older waiting target behind a new staged revert is not it.
+    const cleared = staged?.to ?? consumed
+    if (cleared === undefined) return
+    if (consumed === cleared) this.consumedReverts.delete(sessionID)
+    const waiting = this.rewindTargets.get(sessionID)
+    const index = waiting?.findIndex((target) => target.to === cleared) ?? -1
+    if (waiting === undefined || index < 0) return
+    const [target] = waiting.splice(index, 1)
+    if (target?.cut !== undefined) {
+      this.rewindTargets.delete(sessionID)
+      this.rebuilt.add(sessionID)
+      return
+    }
+    if (waiting.length === 0) {
+      this.rewindTargets.delete(sessionID)
+      if (!this.revertFallback.has(sessionID)) this.settleRevert(sessionID, this.revertPending.get(sessionID))
+    }
   }
 
   /**
@@ -2920,8 +2954,10 @@ export class Sessions {
     // The commit of a staged revert a prompt already dealt with owes nothing: the
     // journal was cut, or the flag that prompt set is still there and seeds.
     const consumed = this.consumedReverts.get(sessionID)
-    this.consumedReverts.delete(sessionID)
-    if (consumed === input.to) return
+    if (consumed === input.to) {
+      this.consumedReverts.delete(sessionID)
+      return
+    }
     // Recorded before any await: a prompt that arrives while the journal is
     // being read must not be judged against the old delivered count.
     this.revertPending.set(sessionID, Symbol())
@@ -2952,7 +2988,9 @@ export class Sessions {
     // Host events arrive one at a time for every session, so only an idle session's
     // rewind is awaited: behind a turn it would hold all of them until that turn ends.
     const busy = this.queues.has(sessionID)
-    const work = this.serialised(sessionID, () => this.drainRewinds(entry)).catch((error: unknown) => {
+    const work = this.serialised(sessionID, async () => {
+      await this.drainRewinds(entry)
+    }).catch((error: unknown) => {
       this.note("session.rewind.failed", { sessionID, reason: sanitize(error, 300) })
     })
     if (!busy) await work
@@ -2978,8 +3016,11 @@ export class Sessions {
    * so the next prompt seeds the visible history. A revert staged while the drain
    * runs waits for its own commit or the next prompt. `restarts` is the message's
    * shared restart when a prompt drained these (§3.1); each undo gets its own otherwise.
+   * Answers whether a message's Stop ended the drain: the target it stopped is put
+   * back at the front with the cut its first attempt asked for, and the turn ends as
+   * stopped instead of planning (§3.4).
    */
-  private async drainRewinds(entry: Entry, restarts?: Restarts): Promise<void> {
+  private async drainRewinds(entry: Entry, restarts?: Restarts, signal?: AbortSignal): Promise<boolean> {
     const sessionID = entry.sessionID
     let applied = false
     while (!this.revertFallback.has(sessionID)) {
@@ -2987,14 +3028,28 @@ export class Sessions {
       if (target === undefined) {
         this.rewindTargets.delete(sessionID)
         if (applied) this.settleRevert(sessionID, this.revertPending.get(sessionID))
-        return
+        return false
       }
-      if (await this.applyRevert(entry, target.to, target.context, restarts ?? {})) applied = true
+      const result = await this.applyRevert(entry, target, restarts ?? {}, signal)
+      if (result.outcome === "applied") {
+        applied = true
+        continue
+      }
+      if (result.outcome === "stopped") {
+        if (!this.disposed && !this.closed.has(sessionID)) {
+          const waiting = this.rewindTargets.get(sessionID)
+          const restored: RevertTarget = result.cut === undefined ? target : { ...target, cut: result.cut }
+          if (waiting === undefined) this.rewindTargets.set(sessionID, [restored])
+          else waiting.unshift(restored)
+        }
+        return true
+      }
       // A stopped or closed session has nothing left to seed; anything else falls back.
-      else if (this.disposed || this.closed.has(sessionID)) return
-      else this.revertFallback.add(sessionID)
+      if (this.disposed || this.closed.has(sessionID)) return false
+      this.revertFallback.add(sessionID)
     }
     this.rewindTargets.delete(sessionID)
+    return false
   }
 
   /**
@@ -3004,41 +3059,49 @@ export class Sessions {
    * was cut and recorded; an early return or a failure leaves the revert mark set
    * so the next prompt seeds the visible history instead. A timeout in start, load
    * or history spends the one restart, after which the saved session is compared
-   * with the cut the first attempt asked for (§3.4).
+   * with the cut the first attempt asked for (§3.4). A Stop carried by the message
+   * is read before the second attempt: it ends as stopped with the cut, without a
+   * rebuild, so the target stays owed for the next prompt (§3.4).
    */
   private async applyRevert(
     entry: Entry,
-    to: string,
-    contextSnapshot?: ContextSnapshot,
+    target: RevertTarget,
     restarts: Restarts = {},
-  ): Promise<boolean> {
+    signal?: AbortSignal,
+  ): Promise<RewindResult> {
     const sessionID = entry.sessionID
-    let cut: RewindCut | undefined
+    const { to } = target
+    let cut: RewindCut | undefined = target.cut
     try {
-      if (entry.live !== undefined || this.disposed || this.closed.has(sessionID)) return false
+      if (this.disposed || this.closed.has(sessionID)) return { outcome: "failed" }
+      if (entry.live !== undefined) return { outcome: "failed" }
+      if (signal?.aborted) return { outcome: "stopped", cut }
       // The boundary is read before the child is retired or the journal replayed: an
       // event no journal entry can name must not cost either.
-      const snapshot = contextSnapshot ?? this.contexts.get(sessionID)
-      if (snapshot === undefined) return false
+      const snapshot = target.context ?? this.contexts.get(sessionID)
+      if (snapshot === undefined) return { outcome: "failed" }
       const index = contextIndex(snapshot, to, "rewind")
-      if (index === undefined) return false
+      if (index === undefined) return { outcome: "failed" }
       await this.restore(entry)
-      if (entry.vibeSessionId === undefined) return false
+      if (entry.vibeSessionId === undefined) return { outcome: "failed" }
       const at = this.branchAt(entry, index, "rewind")
-      if (at === undefined) return false
+      if (at === undefined) return { outcome: "failed" }
       for (;;) {
         // Stop, a closed conversation and shutdown are read again before the second
         // attempt, and no child starts past any of them (§3.1).
-        if (this.disposed || this.closed.has(sessionID)) return false
+        if (this.disposed || this.closed.has(sessionID)) return { outcome: "failed" }
+        if (signal?.aborted) return { outcome: "stopped", cut }
         try {
           const client = await this.ensureClient(entry)
           const reopened = await this.refreshReplay(entry, client)
           if (cut === undefined) {
             const ids = entry.replayedIds
             const covers = entry.covers
-            if (ids === undefined || covers === undefined || ids.length !== covers.length) return false
+            if (ids === undefined || covers === undefined || ids.length !== covers.length) {
+              return { outcome: "failed" }
+            }
             const messageId = ids[at]
-            if (messageId === undefined) return false
+            if (messageId === undefined) return { outcome: "failed" }
             const kept = covers.slice(0, at)
             const count = kept.reduce((sum, width) => sum + width, 0)
             cut = { ids: [...ids], messageId, kept, count }
@@ -3050,18 +3113,24 @@ export class Sessions {
                 sessionID,
                 reason: "the saved session matched neither the undo nor the state before it",
               })
-              return false
+              return { outcome: "failed" }
             }
-            if (verdict === "applied") return await this.finishRewind(entry, snapshot, to, at, cut)
+            if (verdict === "applied") {
+              const applied = await this.finishRewind(entry, snapshot, to, at, cut)
+              return { outcome: applied ? "applied" : "failed" }
+            }
           }
           await reopened.rewindTo("history", entry.vibeSessionId, cut.messageId, false)
-          return await this.finishRewind(entry, snapshot, to, at, cut)
+          const applied = await this.finishRewind(entry, snapshot, to, at, cut)
+          return { outcome: applied ? "applied" : "failed" }
         } catch (error) {
           if (!(error instanceof StepTimeout) || !BRANCH_STEPS.has(error.step)) throw error
+          if (this.disposed || this.closed.has(sessionID)) return { outcome: "failed" }
+          if (signal?.aborted) return { outcome: "stopped", cut }
           if (restarts.first !== undefined) {
             this.rebuilt.add(sessionID)
             this.note("session.rewind.failed", { sessionID, reason: sanitize(error, 300) })
-            return false
+            return { outcome: "failed" }
           }
           restarts.first = error
           this.note("step.restart", { sessionID, step: error.step, seconds: error.seconds })
@@ -3071,7 +3140,7 @@ export class Sessions {
       // The flag stays set: the next turn forces the lineage seed rather
       // than judging a shorter history as already delivered.
       this.note("session.rewind.failed", { sessionID, reason: sanitize(error, 300) })
-      return false
+      return { outcome: "failed" }
     }
   }
 
@@ -3410,9 +3479,14 @@ export class Sessions {
       if (waiting === undefined) this.rewindTargets.set(sessionID, [staged])
       else waiting.push(staged)
     }
-    // An undo drained here shares this message's one restart (§3.1).
+    // An undo drained here shares this message's one restart (§3.1). A Stop while it
+    // waits ends the message here: the undo is still owed, and the mark it keeps must
+    // not make a stopped turn run its lineage restart (§3.4).
     const restarts: Restarts = {}
-    await this.drainRewinds(entry, restarts)
+    if (await this.drainRewinds(entry, restarts, input.signal)) {
+      input.emit({ type: "finish", reason: "stop", raw: "aborted before start" })
+      return
+    }
     // The drain settles the mark when every waiting revert cut; a failure keeps it
     // (and the fallback set) so the plan seeds the visible history.
     const unverified = entry.unverified !== undefined

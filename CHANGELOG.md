@@ -21,8 +21,8 @@ All notable changes to this project are documented here. The format follows
   reaches a limit is tried once more in a new process: an undo that already happened is accepted from the saved
   session, and a fork is made again from its parent. A second limit, or a saved session that matches neither, rebuilds
   the conversation in a new Vibe session from the history OpenCode shows on the next prompt, with one warning. A turn
-  waiting on a fork can now be stopped. Set the limits in `timeouts` in `vibe-agent.json`; a change applies without a
-  restart.
+  waiting on a fork can now be stopped, and Stop during a hung undo leaves the undo owed for the next prompt. Set the
+  limits in `timeouts` in `vibe-agent.json`; a change applies without a restart.
 
 ### Fixed
 
