@@ -23,6 +23,7 @@ import { client as acpClient, ndJsonStream, PROTOCOL_VERSION } from "@agentclien
 import { CLIENT_INFO } from "../config.ts"
 import { Tail, sanitize, sanitizePreservingPaths } from "../redact.ts"
 import { spawn, stop, type SpawnSeam, type Teardown } from "../runtime/process.ts"
+import { bounded, StepTimeout, type SlowStep, type StepKey } from "../timeouts.ts"
 import type { McpServerEntry } from "./bridge.ts"
 import { sleep } from "./forms.ts"
 
@@ -101,6 +102,10 @@ export interface AcpClientInput {
   readonly seam?: SpawnSeam
   /** The instance that owns this child; `process.stopAll(owner)` stops only its own. */
   readonly owner?: symbol
+  /** A step's limit in milliseconds, asked as each one starts; `undefined` is none (§3.1). */
+  readonly limit?: (step: StepKey) => number | undefined
+  /** Hears of a step that used more than half of its limit. */
+  readonly onSlow?: (step: SlowStep) => void
 }
 
 /** The parts of `session/request_permission` this adapter reads. */
@@ -186,6 +191,8 @@ export class AcpClient {
   private handshaking = false
   /** Whether the handshake in flight was answered by the runtime with a refusal. */
   private refused = false
+  /** Set once the owner ends this client: no handshake may start a child after that. */
+  private ending = false
   /** What this client was started with; a replacement child is started the same way. */
   private readonly input: AcpClientInput
 
@@ -347,7 +354,11 @@ export class AcpClient {
    * that refusal is answered by a child of its own, without the capability, with the tree it
    * replaced proven gone first (§3.5).
    */
-  async initialize(): Promise<RuntimeCapabilities> {
+  async initialize(step: StepKey): Promise<RuntimeCapabilities> {
+    return this.within(step, () => this.handshake())
+  }
+
+  private async handshake(): Promise<RuntimeCapabilities> {
     this.handshaking = true
     this.refused = false
     let answer: unknown
@@ -454,6 +465,7 @@ export class AcpClient {
         ),
       )
     }
+    if (this.ending) throw new Error("vibe-acp was ended while its handshake was being retried")
     this.connect()
   }
 
@@ -479,8 +491,8 @@ export class AcpClient {
     return this.runtime
   }
 
-  async newSession(cwd: string, mcpServers: readonly McpServerEntry[] = []): Promise<SessionResponse> {
-    return this.request("session/new", { cwd, mcpServers })
+  async newSession(step: StepKey, cwd: string, mcpServers: readonly McpServerEntry[] = []): Promise<SessionResponse> {
+    return this.within(step, () => this.request("session/new", { cwd, mcpServers }))
   }
 
   /**
@@ -489,8 +501,13 @@ export class AcpClient {
    * suppress updates while it is in flight. The same `mcpServers` are declared
    * again, so a reloaded session gets the host tools back too.
    */
-  async loadSession(sessionId: string, cwd: string, mcpServers: readonly McpServerEntry[] = []): Promise<SessionResponse> {
-    return this.request("session/load", { sessionId, cwd, mcpServers })
+  async loadSession(
+    step: StepKey,
+    sessionId: string,
+    cwd: string,
+    mcpServers: readonly McpServerEntry[] = [],
+  ): Promise<SessionResponse> {
+    return this.within(step, () => this.request("session/load", { sessionId, cwd, mcpServers }))
   }
 
   /**
@@ -511,19 +528,14 @@ export class AcpClient {
    * it to another child releases it here with `closeSession` first.
    */
   async forkSession(
+    step: StepKey,
     sessionId: string,
     cwd: string,
     messageId?: string,
     mcpServers: readonly McpServerEntry[] = [],
   ): Promise<SessionResponse> {
-    if (messageId === undefined) return this.request("session/fork", { sessionId, cwd, mcpServers })
-    return this.request("session/fork", {
-      sessionId,
-      cwd,
-      messageId,
-      _meta: { messageId },
-      mcpServers,
-    })
+    const boundary = messageId === undefined ? undefined : { messageId, _meta: { messageId } }
+    return this.within(step, () => this.request("session/fork", { sessionId, cwd, ...boundary, mcpServers }))
   }
 
   /**
@@ -535,8 +547,8 @@ export class AcpClient {
    * restores it itself; doing both would apply two different checkpoints to one
    * tree (vibe/acp/agent.py:1709 reads it, and restores nothing when it is false).
    */
-  async rewindTo(sessionId: string, messageId: string, restoreFiles = false): Promise<RewindResponse> {
-    return this.request("_rewind/to", { sessionId, messageId, restoreFiles })
+  async rewindTo(step: StepKey, sessionId: string, messageId: string, restoreFiles = false): Promise<RewindResponse> {
+    return this.within(step, () => this.request("_rewind/to", { sessionId, messageId, restoreFiles }))
   }
 
   /**
@@ -545,8 +557,8 @@ export class AcpClient {
    * session's own `vibe-acp` then loads it by id. Vibe reports "Session is
    * already open" if that release is skipped.
    */
-  async closeSession(sessionId: string): Promise<void> {
-    await this.request("session/close", { sessionId })
+  async closeSession(step: StepKey, sessionId: string): Promise<void> {
+    await this.within(step, () => this.request("session/close", { sessionId }))
   }
 
   /**
@@ -556,11 +568,16 @@ export class AcpClient {
    * thrown at once (ARCHITECTURE §3.2).
    */
   async setConfigOption(
+    step: StepKey,
     sessionId: string,
     configId: string,
     value: string,
     wait: ConfigWait = {},
   ): Promise<SetConfigResponse> {
+    return this.within(step, () => this.save(sessionId, configId, value, wait))
+  }
+
+  private async save(sessionId: string, configId: string, value: string, wait: ConfigWait): Promise<SetConfigResponse> {
     const signal = wait.signal ?? new AbortController().signal
     for (let attempt = 0; ; attempt++) {
       try {
@@ -615,6 +632,7 @@ export class AcpClient {
    * respawns and `session/load`s.
    */
   terminate(): void {
+    this.ending = true
     if (this.tree.job) {
       this.tree.job.terminate()
       return
@@ -630,12 +648,30 @@ export class AcpClient {
 
   /** Closes the connection and the child's whole tree. Bounded by `stop`. */
   async close(): Promise<Teardown> {
+    this.ending = true
     try {
       this.tree.connection.close()
     } catch {
       // Already closed.
     }
     return stop(this.tree.child)
+  }
+
+  /**
+   * One step held to its limit, whatever requests it makes (§3.1). A step that is not answered
+   * in time may still be running in the child, so the child is ended and its owner told at once;
+   * a handshake's owner hears of it from the failure itself.
+   */
+  private async within<T>(step: StepKey, work: () => Promise<T>): Promise<T> {
+    try {
+      return await bounded(step, this.input.limit?.(step), work(), undefined, this.input.onSlow)
+    } catch (error) {
+      if (error instanceof StepTimeout) {
+        this.terminate()
+        if (!this.handshaking) this.exitHandler?.()
+      }
+      throw error
+    }
   }
 
   private async request<Response = unknown, Params = unknown>(method: string, params: Params): Promise<Response> {

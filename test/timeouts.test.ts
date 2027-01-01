@@ -116,4 +116,30 @@ describe("the limits in force", () => {
     t.ms("load")
     expect(said).toHaveLength(2)
   })
+
+  test("the broken-file warning names the file", () => {
+    const said: string[] = []
+    new Timeouts(
+      () => parseSettings("{"),
+      (message) => said.push(message),
+      "/home/x/vibe-agent.json",
+    ).ms("load")
+    expect(said[0]).toStartWith("vibe-agent: /home/x/vibe-agent.json is broken, so the last good timeouts stay in force")
+  })
+
+  test("a wrong entry added later is warned once, and what was there at the start is not repeated", () => {
+    let file = '{"timeouts":{"start":"x"},"nope":1}'
+    const said: string[] = []
+    const t = new Timeouts(
+      () => parseSettings(file),
+      (message) => said.push(message),
+      "vibe-agent.json",
+    )
+    t.ms("load")
+    expect(said).toEqual([])
+    file = '{"timeouts":{"start":"x","lod":1},"other":2}'
+    t.ms("load")
+    t.ms("load")
+    expect(said).toEqual(['vibe-agent: vibe-agent.json is partly ignored: unknown key "timeouts.lod" is ignored'])
+  })
 })

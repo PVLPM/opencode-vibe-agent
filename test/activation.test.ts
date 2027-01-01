@@ -290,10 +290,10 @@ const DISCOVERED = [{ id: "deepseek-v4-1-flash-1017", name: "DeepSeek V4.1 Flash
  * A scripted discovery fixture: the fake advertises `DISCOVERED`, with the first one current.
  * `args` is what activation hands the runtime, so discovery runs the fake as its child.
  */
-function discoveryFixture() {
+function discoveryFixture(extra: { readonly hang?: readonly string[] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "vibe-activation-discovery-"))
   const script = join(dir, "script.json")
-  writeFileSync(script, JSON.stringify({ models: DISCOVERED, initialModels: [DISCOVERED[0]!.id] }), "utf8")
+  writeFileSync(script, JSON.stringify({ models: DISCOVERED, initialModels: [DISCOVERED[0]!.id], ...extra }), "utf8")
   const log = join(dir, "fake.jsonl")
   writeFileSync(log, "", "utf8")
   return { stateDir: dir, args: [AGENT, script, log, dir] }
@@ -431,6 +431,29 @@ describe("the catalogue a cold activation discovers", () => {
       expect(child.VIBE_HOME).toBe("set")
     } finally {
       if (inherited !== undefined) process.env.VIBE_HOME = inherited
+      rmSync(settingsFile, { force: true })
+      rmSync(fixture.stateDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("the time limits of the settings file", () => {
+  test("a discovery past `timeouts.discovery` is reported, and the activation stands", async () => {
+    const fixture = discoveryFixture({ hang: ["session/new"] })
+    writeFileSync(settingsFile, JSON.stringify({ timeouts: { discovery: 1 } }), "utf8")
+    const rig = providerRig()
+    const failed = () =>
+      written.some((line) => line.includes("discovery.failed") && line.includes("timeouts.discovery")) || undefined
+
+    try {
+      const { exit } = await activateUntil(
+        { binary: process.execPath, args: fixture.args, prestart: false, hostTools: null },
+        rig.domain,
+        failed,
+      )
+      expect(exit._tag).toBe("Success")
+      expect(failed()).toBe(true)
+    } finally {
       rmSync(settingsFile, { force: true })
       rmSync(fixture.stateDir, { recursive: true, force: true })
     }

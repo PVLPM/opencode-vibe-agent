@@ -41,6 +41,7 @@ import { sanitize } from "../redact.ts"
 import type { NoticeOptions } from "../notify.ts"
 import type { NoticeLevel } from "../notices.ts"
 import { cleanTitle } from "../title.ts"
+import { StepTimeout, type StepKey } from "../timeouts.ts"
 import { extendSummary, type CompactMessage } from "./compaction.ts"
 import { settles, stopAll, type SpawnSeam, type Teardown } from "../runtime/process.ts"
 import {
@@ -271,6 +272,8 @@ export interface SessionOptions {
   }) => boolean | Promise<boolean>
   /** Decision trace: used by tests and by the packaged gates, never for secrets. */
   readonly note?: (event: string, data?: Record<string, unknown>) => void
+  /** A step's limit in milliseconds, asked as each one starts; absent bounds none (§3.1). */
+  readonly limit?: (step: StepKey) => number | undefined
   /**
    * What a refusal a user has to act on is reported through as well as thrown: the one
    * sender that keeps the log line and the toast together (ARCHITECTURE §3.11).
@@ -2752,6 +2755,7 @@ export class Sessions {
           return
         }
         const forked = await reopened.forkSession(
+          "history",
           parent.vibeSessionId,
           parent.cwd,
           messageId,
@@ -2761,7 +2765,7 @@ export class Sessions {
         // child's own `vibe-acp` can load the durable journal; skipping this is
         // "Session is already open" on the child's first turn.
         try {
-          await reopened.closeSession(forked.sessionId)
+          await reopened.closeSession("history", forked.sessionId)
         } catch (error) {
           this.note("session.fork.close-failed", { sessionID: input.sessionID, reason: sanitize(error, 300) })
           return
@@ -2948,7 +2952,7 @@ export class Sessions {
       if (ids === undefined || covers === undefined || ids.length !== covers.length) return false
       const messageId = ids[at]
       if (messageId === undefined) return false
-      await reopened.rewindTo(entry.vibeSessionId, messageId, false)
+      await reopened.rewindTo("history", entry.vibeSessionId, messageId, false)
       // The rewind may have removed the entry that carried the block, so the next prompt
       // sends it again; this happens before the bookkeeping below can fail or return.
       this.forgetSystem(entry, "rewound")
@@ -4074,7 +4078,7 @@ export class Sessions {
         const reopen = error instanceof ReopenRefused ? error : undefined
         const cause = reopen?.cause ?? (entry.idleRetired === true ? "idle" : undefined)
         if (reopening === undefined || entry.unverified !== undefined || cause === undefined) throw error
-        if (live.fenced.value) throw error
+        if (live.fenced.value || error instanceof StepTimeout) throw error
         const reason = reopen?.reason ?? sanitize(error, 300)
         this.note("session.reopen.failed", { sessionID: entry.sessionID, reason })
         this.options.notify?.("warning", replacedNotice(reopening, reason, cause))
@@ -4567,6 +4571,8 @@ export class Sessions {
       onRetrying: (notice) => this.retrying(entry, notice),
       onPermission: (request) => this.permission(entry, request),
       onElicitation: (request, signal) => this.elicitation(entry, request, signal),
+      limit: this.options.limit,
+      onSlow: (slow) => this.note("step.slow", { ...slow }),
     })
     entry.child = client
     this.note("child.started", { sessionID: entry.sessionID })
@@ -4579,7 +4585,7 @@ export class Sessions {
     const forms = await this.formSurface(entry.sessionID)
     client.advertiseElicitation(forms !== undefined)
     try {
-      await client.initialize()
+      await client.initialize("start")
     } catch (error) {
       await this.retire(entry, "immediate")
       throw error
@@ -4677,6 +4683,8 @@ export class Sessions {
         containment: launcher.containment ?? this.options.containment,
         owner: this.owner,
         seam: launcher.seam,
+        limit: this.options.limit,
+        onSlow: (slow) => this.note("step.slow", { ...slow }),
         onUpdate: (notification) => {
           const target = spare?.target
           if (target !== undefined) this.update(target, notification.sessionId, notification.update)
@@ -4712,7 +4720,7 @@ export class Sessions {
         .formSurface(undefined)
         .then(async (found) => {
           client.advertiseElicitation(found !== undefined)
-          await client.initialize()
+          await client.initialize("start")
           if (found !== undefined && !client.elicitationOn()) {
             this.note("elicitation.refused", { cwd: place })
             return undefined
@@ -4771,7 +4779,7 @@ export class Sessions {
     entry.replayedIds = []
     entry.replayId = undefined
     try {
-      const loaded = await client.loadSession(entry.vibeSessionId, entry.cwd, this.bridge?.servers(entry.sessionID) ?? [])
+      const loaded = await client.loadSession("load", entry.vibeSessionId, entry.cwd, this.bridge?.servers(entry.sessionID) ?? [])
       this.trust(entry, loaded)
       entry.options = loaded.configOptions ?? []
       entry.messages = entry.replayed?.length ?? 0
@@ -4995,7 +5003,7 @@ export class Sessions {
       // The host-tool bridge is declared here when the option is on; otherwise
       // the wire is exactly what it always was: `mcpServers: []`.
       const servers = this.bridge?.servers(entry.sessionID) ?? []
-      const created = await client.newSession(entry.cwd, servers)
+      const created = await client.newSession("start", entry.cwd, servers)
       this.trust(entry, created)
       entry.vibeSessionId = created.sessionId
       // A new session has consumed nothing and accepted nothing: those are known
@@ -5020,7 +5028,7 @@ export class Sessions {
     // into this snapshot: nothing here is a write this child has made (§3.2).
     entry.pinned = undefined
     try {
-      const loaded = await client.loadSession(sessionId, entry.cwd, this.bridge?.servers(entry.sessionID) ?? [])
+      const loaded = await client.loadSession("load", sessionId, entry.cwd, this.bridge?.servers(entry.sessionID) ?? [])
       // The latest answer is the word, whether or not it reports anything: a load that
       // carries no `_meta` clears a status an earlier answer gave (§3.2).
       this.trust(entry, loaded)
@@ -5034,6 +5042,8 @@ export class Sessions {
       return { ...loaded, sessionId }
     } catch (error) {
       if (live?.fenced.value === true) throw cancelled()
+      // A slow load says nothing about the saved session, which is kept (§3.1).
+      if (error instanceof StepTimeout) throw error
       throw loadFailure(sessionId, error)
     } finally {
       entry.loading = false
@@ -5203,7 +5213,7 @@ export class Sessions {
     if (live.fenced.value) throw cancelled()
     let response
     try {
-      response = await client.setConfigOption(entry.vibeSessionId ?? "", configId, value, {
+      response = await client.setConfigOption("settings", entry.vibeSessionId ?? "", configId, value, {
         signal,
         stopped: () => live.fenced.value,
         onRetry: (attempt, delayMs) =>
@@ -5211,6 +5221,7 @@ export class Sessions {
       })
     } catch (error) {
       if (live.fenced.value) throw cancelled()
+      if (error instanceof StepTimeout) throw error
       throw new Refused(
         `vibe-agent: Vibe rejected the ${configId} option "${value}", so the request is refused ` +
           `(${sanitize(error, 300)})`,

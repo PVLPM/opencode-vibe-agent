@@ -637,6 +637,14 @@ interface Script {
   readonly mcpDescriptorCache?: boolean
   readonly stallInitializeMs?: number
   /**
+   * Requests never answered: a method name, or `session/set_config_option=<value>` for one
+   * value. `hangOnce` is the same for the first child of the state directory only.
+   */
+  readonly hang?: readonly string[]
+  readonly hangOnce?: readonly string[]
+  /** How long each named method waits before it is handled. */
+  readonly delayMs?: Readonly<Record<string, number>>
+  /**
    * Delay spawning the MCP servers a `session/new` or `session/load` declares until this
    * many ms after that reply, as Vibe's background discovery can run after the session
    * opens. A number applies to both; an object names them separately (`new`, `load`).
@@ -870,6 +878,14 @@ function replaceJournal(sessionId: string, entries: ReadonlyArray<JournalEntry>)
  */
 function journal(sessionId: string): ReadonlyArray<Step> {
   return journalEntries(sessionId).map((entry) => ({ accept: entry.text, messageId: entry.messageId }))
+}
+
+/** Which child of this state directory this is, counted only for a script that needs it. */
+const childIndex = script.hangOnce === undefined ? 0 : counter("hang-child")
+
+function hung(method: string | undefined, value: string): boolean {
+  const named = [...(script.hang ?? []), ...(childIndex === 0 ? (script.hangOnce ?? []) : [])]
+  return named.some((entry) => entry === method || entry === `${method}=${value}`)
 }
 
 /** The next 0-based value of one counter in the state directory. */
@@ -1438,6 +1454,13 @@ async function handle(line: string): Promise<void> {
     else waiter.resolve(message.result)
     return
   }
+
+  if (hung(method, String(params.value))) {
+    log({ ev: "recv", method, value: params.value, hung: true })
+    return
+  }
+  const wait = script.delayMs?.[method ?? ""]
+  if (wait !== undefined) await delay(wait)
 
   switch (method) {
     case "initialize": {

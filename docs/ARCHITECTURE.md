@@ -192,6 +192,28 @@ running.
 - If the refusal outlasts the retries, it is reported unchanged and the request is fully undone: marker, counts and
   notification ids.
 
+#### Step limits
+
+- Every request that sets a session up names its step, and the step is held to the `timeouts` limit of that name (§3.12):
+
+  | Step | Requests |
+  | --- | --- |
+  | `start` | `initialize`, with its retry without elicitation; `session/new` |
+  | `load` | `session/load`, also when an undo or a fork needs it |
+  | `settings` | one `session/set_config_option`, with all its save retries |
+  | `history` | `_rewind/to`, `session/fork`, `session/close` |
+  | `discovery` | everything one model discovery sends, under a single limit (§3.7) |
+
+- `session/prompt`, `/compact` included, is not bounded. `_account/read` keeps its own 10 s (§5).
+- A step that is not answered in time may still be running, so the child is ended. The turn fails with an error that
+  names the step and its setting. A timed-out `session/load` is never read as a session Vibe will not open, so no
+  replacement session is started and the stored row keeps its Vibe session id.
+- A prestarted spare's `start` clock runs from when it was started. A turn that takes over a spare whose handshake
+  timed out spawns a child of its own.
+- The clock counts only time the computer is awake: it ticks once a second, and one tick counts for at most two.
+- A step that used more than half of its limit logs `step.slow` with the step, the time and the limit, among the
+  diagnostics `VIBE_AGENT_DEBUG` turns on (§3.11).
+
 ### 3.2 Turns
 
 #### Model, level and mode
@@ -660,6 +682,10 @@ Accepted values:
 - An unknown key or a value that does not fit is ignored. One warning lists every ignored entry, and the rest of the
   file applies. `thinkingByModel` and `env` are refused whole when one entry is wrong; in `timeouts` only the wrong entry
   is ignored.
+- `timeouts` is also read again before each step, so an edit applies to the next one without a reload, and a step already
+  waiting keeps its limit. A wrong entry added while OpenCode runs is warned about once. While the file cannot be read or
+  is not a JSON object, the last good values stay in force and one warning names the file. A deleted file means the
+  defaults.
 - `env` applies to every `vibe-acp` the activation starts, in the order §3.1 gives. On Windows a name replaces the
   host's whatever its case. Finding `vibe-acp` uses the host's environment only; finding `node` for the bridge uses the
   merged one.

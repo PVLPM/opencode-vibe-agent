@@ -17,6 +17,7 @@ import { AcpClient, levelId, type ConfigOption } from "./acp/client.ts"
 import type { Limits } from "./model/limits.ts"
 import type { SpawnSeam, Teardown } from "./runtime/process.ts"
 import { createScratch, message, rmWithRetry } from "./temp.ts"
+import { bounded, StepTimeout, type SlowStep, type StepKey } from "./timeouts.ts"
 
 export interface CatalogModel {
   readonly id: string
@@ -84,6 +85,10 @@ export interface DiscoverInput {
   readonly containment?: "job" | "taskkill"
   /** Teardown: a starting discovery child is closed instead of awaited. */
   readonly signal?: AbortSignal
+  /** The `discovery` limit in milliseconds, one for every request made here (§3.1). */
+  readonly limit?: (step: StepKey) => number | undefined
+  /** Hears of a discovery that used more than half of its limit. */
+  readonly onSlow?: (step: SlowStep) => void
   /**
    * How the scratch directory is discarded; the real one removes it. Injectable so
    * a removal that throws can be exercised, exactly as `seam` injects containment. A
@@ -228,74 +233,91 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
   // because the runtime writes before it answers. A host that stops discovery first is the one
   // exit that cannot hold: `onAbort` closes this connection, and a teardown must not wait.
   let restoreTo: { readonly sessionId: string; readonly model: string } | undefined
-  try {
-    if (input.signal?.aborted) throw new DiscoveryRefused("vibe-agent: discovery was stopped")
-    const capabilities = await client.initialize()
-    const opened = await client.newSession(cwd)
-    let options = opened.configOptions ?? []
-    let models = selectValues(options, "model")
-    const original = currentModel(options)
-    // The first advertisement can predate the remote catalog; one write loads it. Because that
-    // write is durable it repeats the model the session is already on, so the user's pick is not
-    // discovery's to change. A runtime that advertises no current value leaves nothing to repeat,
-    // and the first advertised value loads the catalogue then: no catalogue costs the provider.
-    const load = original ?? models[0]
-    const loaded = load === undefined ? undefined : await client.setConfigOption(opened.sessionId, "model", load, wait)
-    if (loaded) {
-      options = loaded.configOptions ?? options
-      const refreshed = selectValues(options, "model")
-      if (refreshed.length > 0) models = refreshed
-    }
+  const unrestored = (reason: string) =>
+    `vibe-agent: the discovery session could not be returned to ${restoreTo?.model} (${reason}).`
+  const read = async (): Promise<Discovery> => {
+    try {
+      if (input.signal?.aborted) throw new DiscoveryRefused("vibe-agent: discovery was stopped")
+      const capabilities = await client.initialize("discovery")
+      const opened = await client.newSession("discovery", cwd)
+      let options = opened.configOptions ?? []
+      let models = selectValues(options, "model")
+      const original = currentModel(options)
+      // The first advertisement can predate the remote catalog; one write loads it. Because that
+      // write is durable it repeats the model the session is already on, so the user's pick is not
+      // discovery's to change. A runtime that advertises no current value leaves nothing to repeat,
+      // and the first advertised value loads the catalogue then: no catalogue costs the provider.
+      const load = original ?? models[0]
+      const loaded =
+        load === undefined
+          ? undefined
+          : await client.setConfigOption("discovery", opened.sessionId, "model", load, wait)
+      if (loaded) {
+        options = loaded.configOptions ?? options
+        const refreshed = selectValues(options, "model")
+        if (refreshed.length > 0) models = refreshed
+      }
 
-    const catalog: CatalogModel[] = []
-    let current = options
-    for (const id of models) {
-      // A model entry that carries its own levels answers without being selected;
-      // switching is what is left for a runtime that names them nowhere else.
-      const levels = levelsOf(current, id)
-      if (levels === undefined && id !== currentModel(current)) {
-        if (original !== undefined) restoreTo ??= { sessionId: opened.sessionId, model: original }
-        const response = await client.setConfigOption(opened.sessionId, "model", id, wait)
-        current = response.configOptions ?? current
+      const catalog: CatalogModel[] = []
+      let current = options
+      for (const id of models) {
+        // A model entry that carries its own levels answers without being selected;
+        // switching is what is left for a runtime that names them nowhere else.
+        const levels = levelsOf(current, id)
+        if (levels === undefined && id !== currentModel(current)) {
+          if (original !== undefined) restoreTo ??= { sessionId: opened.sessionId, model: original }
+          const response = await client.setConfigOption("discovery", opened.sessionId, "model", id, wait)
+          current = response.configOptions ?? current
+        }
+        const name = optionValueName(current, "model", id) ?? id
+        const context = input.limits?.context(id)
+        const vision = input.limits?.vision(id)
+        // An absent window or image answer stays absent, so `context` is only there when
+        // the catalogue established it.
+        const entry: CatalogEntry = {
+          id,
+          name,
+          thinking: levels ?? selectValues(current, levelId(current)),
+        }
+        if (context !== undefined) entry.context = context
+        if (vision !== undefined) entry.vision = vision
+        catalog.push(entry)
       }
-      const name = optionValueName(current, "model", id) ?? id
-      const context = input.limits?.context(id)
-      const vision = input.limits?.vision(id)
-      // An absent window or image answer stays absent, so `context` is only there when
-      // the catalogue established it.
-      const entry: CatalogEntry = {
-        id,
-        name,
-        thinking: levels ?? selectValues(current, levelId(current)),
+      // The catalogue leaves only through the close below: a `throw` in the `finally` ends
+      // this call, so an unproven teardown can never hand one back.
+      return { models: catalog, image: capabilities.image }
+    } finally {
+      if (restoreTo !== undefined) {
+        try {
+          await client.setConfigOption("discovery", restoreTo.sessionId, "model", restoreTo.model, wait)
+        } catch (error) {
+          // The catalogue, when there is one, was established before this: a refused restore costs
+          // one line for the caller, never the catalogue (§2.4). A failed discovery carries the
+          // sentence on that failure instead.
+          restore = unrestored(message(error))
+        }
       }
-      if (context !== undefined) entry.context = context
-      if (vision !== undefined) entry.vision = vision
-      catalog.push(entry)
     }
-    // The catalogue leaves only through the close below: a `throw` in the `finally` ends
-    // this call, so an unproven teardown can never hand one back.
-    found = { models: catalog, image: capabilities.image }
+  }
+  try {
+    // One limit for the whole of it. The client is given none, so no request has its own.
+    found = await bounded("discovery", input.limit?.("discovery"), read(), undefined, input.onSlow)
   } catch (error) {
     failure = error
-  } finally {
-    if (restoreTo !== undefined) {
-      try {
-        await client.setConfigOption(restoreTo.sessionId, "model", restoreTo.model, wait)
-      } catch (error) {
-        // The catalogue, when there is one, was established before this: a refused restore costs
-        // one line for the caller, never the catalogue (§2.4). A failed discovery carries the
-        // sentence on that failure instead.
-        restore = `vibe-agent: the discovery session could not be returned to ${restoreTo.model} (${message(error)}).`
-      }
+    // A runtime that stopped answering cannot be asked to restore the model either.
+    if (error instanceof StepTimeout) {
+      client.terminate()
+      if (restoreTo !== undefined) restore = unrestored("discovery reached its limit")
     }
-    // The listener outlives the restore, which has no deadline of its own.
+  } finally {
+    // The listener outlives the restore, which a discovery without a limit can wait on for good.
     input.signal?.removeEventListener("abort", onAbort)
     const cleanup = await closed(client, input.containment ?? "job")
     // A throw here is the only path the catalogue's own note cannot take, so a restore the runtime
     // refused rides in the refusal it would be lost behind.
     if (cleanup !== undefined) throw withCleanup(failure, withRestore(cleanup, restore))
   }
-  // `found` is set only where the try reached its end; every other exit left its own error in
+  // `found` is set only where the read reached its end; every other exit left its own error in
   // `failure`, with a restore the runtime refused in front of its reason.
   if (found === undefined) throw withRestore(failure, restore)
   return restore === undefined ? found : { ...found, restore }

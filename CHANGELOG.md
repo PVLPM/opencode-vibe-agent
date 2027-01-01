@@ -10,6 +10,10 @@ All notable changes to this project are documented here. The format follows
 
 - **Reconnect Vibe after changing credentials ([#120](https://github.com/PVLPM/opencode-vibe-agent/issues/120)).**
   Run `/vibe-reconnect` in an idle OpenCode conversation to resume it in a fresh Vibe process on the next turn.
+- **Time limits on Vibe's setup steps.** Starting Vibe, loading a session, changing a setting, an undo or fork and model
+  discovery no longer wait forever. A step that reaches its limit ends that Vibe process and fails with an error naming
+  the setting. The saved session is kept. Set the limits in `timeouts` in `vibe-agent.json`; a change applies without a
+  restart.
 
 ### Fixed
 

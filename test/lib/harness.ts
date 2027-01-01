@@ -32,6 +32,7 @@ import { toolEnv, type SessionKind } from "../../src/config.ts"
 import type { SpawnSeam } from "../../src/runtime/process.ts"
 import type { NoticeLevel } from "../../src/notices.ts"
 import type { NoticeOptions } from "../../src/notify.ts"
+import type { TimeoutKey } from "../../src/timeouts.ts"
 
 export const AGENT = join(import.meta.dir, "..", "fake", "agent.ts")
 
@@ -172,6 +173,8 @@ export async function disposeAbandoned(): Promise<void> {
 }
 
 export interface HarnessOptions {
+  /** The step limits in milliseconds; a step left out has none. */
+  readonly timeouts?: Partial<Record<TimeoutKey, number>>
   /** Told each log event as it is written, so a case can act at that moment. */
   readonly onNote?: (event: string) => void
   /** The assertion the session runs; defaults to allow. */
@@ -369,6 +372,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
       ...(options.contain === undefined ? {} : { seam: { contain: options.contain } }),
     },
     store: storage,
+    limit: (step) => options.timeouts?.[step],
     assert: options.assert ?? allowing(assertions),
     directory: options.directory ?? (async () => cwd),
     history: options.history ?? (async () => []),
