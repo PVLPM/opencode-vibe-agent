@@ -207,12 +207,13 @@ running.
 - `session/prompt`, `/compact` included, is not bounded. `_account/read` keeps its own 10 s (§5).
 - A step that is not answered in time may still be running, so the child is ended. The turn fails with an error that
   names the step and its setting. A timed-out `session/load` is never read as a session Vibe will not open, so no
-  replacement session is started and the stored row keeps its Vibe session id.
+  replacement session is started and the stored row keeps its Vibe session id. An undo is the exception: a load or a
+  rewind that times out there fails it, and the next turn starts a new session with the history OpenCode shows.
 - A prestarted spare's `start` clock runs from when it was started. A turn that takes over a spare whose handshake
   timed out spawns a child of its own.
 - The clock counts only time the computer is awake: it ticks once a second, and one tick counts for at most two.
-- A step that used more than half of its limit logs `step.slow` with the step, the time and the limit, among the
-  diagnostics `VIBE_AGENT_DEBUG` turns on (§3.11).
+- A step that used more than half of its limit writes `step.slow` with the step, the time and the limit in
+  milliseconds to the log file (§3.11). `VIBE_AGENT_DEBUG` is not needed, and no surface shows it.
 
 ### 3.2 Turns
 

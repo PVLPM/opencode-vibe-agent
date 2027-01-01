@@ -175,6 +175,8 @@ export async function disposeAbandoned(): Promise<void> {
 export interface HarnessOptions {
   /** The step limits in milliseconds; a step left out has none. */
   readonly timeouts?: Partial<Record<TimeoutKey, number>>
+  /** The limit of each request as it is asked, for a case one limit per step cannot express. */
+  readonly limit?: (step: TimeoutKey) => number | undefined
   /** Told each log event as it is written, so a case can act at that moment. */
   readonly onNote?: (event: string) => void
   /** The assertion the session runs; defaults to allow. */
@@ -372,7 +374,8 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
       ...(options.contain === undefined ? {} : { seam: { contain: options.contain } }),
     },
     store: storage,
-    limit: (step) => options.timeouts?.[step],
+    limit: options.limit ?? ((step) => options.timeouts?.[step]),
+    onSlow: (slow) => events.push({ event: "step.slow", data: { ...slow } }),
     assert: options.assert ?? allowing(assertions),
     directory: options.directory ?? (async () => cwd),
     history: options.history ?? (async () => []),

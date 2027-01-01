@@ -346,8 +346,9 @@ export default Plugin.define({
             return true
           }),
         ).catch(() => false)
-      // A slow discovery is a diagnostic like the ones sessions write (§3.11).
-      const onSlow = env.VIBE_AGENT_DEBUG ? (slow: SlowStep) => log.debug("step.slow", { ...slow }) : undefined
+      // A slow step is a line a report is read from, whatever `VIBE_AGENT_DEBUG` says, and no
+      // surface's business: sessions, the spare and discovery all write it here (§3.1, §3.11).
+      const onSlow = (slow: SlowStep) => log.line(`[vibe-agent] step.slow ${JSON.stringify(slow)}`)
       const sessions = new Sessions({
         // A surface shows the figure from this, and asks `cost` for what it missed (§3.6).
         onCost: (sessionID, usd) => costs.publish(sessionID, usd),
@@ -376,6 +377,7 @@ export default Plugin.define({
         // activation capped at 200 of them.
         ...(env.VIBE_AGENT_DEBUG ? { note: (event, data) => log.debug(event, data) } : {}),
         limit,
+        onSlow,
         directory,
         history,
         onTitle: adoptTitle,

@@ -290,7 +290,9 @@ const DISCOVERED = [{ id: "deepseek-v4-1-flash-1017", name: "DeepSeek V4.1 Flash
  * A scripted discovery fixture: the fake advertises `DISCOVERED`, with the first one current.
  * `args` is what activation hands the runtime, so discovery runs the fake as its child.
  */
-function discoveryFixture(extra: { readonly hang?: readonly string[] } = {}) {
+function discoveryFixture(
+  extra: { readonly hang?: readonly string[]; readonly delayMs?: Readonly<Record<string, number>> } = {},
+) {
   const dir = mkdtempSync(join(tmpdir(), "vibe-activation-discovery-"))
   const script = join(dir, "script.json")
   writeFileSync(script, JSON.stringify({ models: DISCOVERED, initialModels: [DISCOVERED[0]!.id], ...extra }), "utf8")
@@ -458,6 +460,31 @@ describe("the time limits of the settings file", () => {
       rmSync(fixture.stateDir, { recursive: true, force: true })
     }
   })
+
+  test("a slow step of discovery and of the spare is logged without `VIBE_AGENT_DEBUG`, and nowhere else", async () => {
+    const debug = process.env.VIBE_AGENT_DEBUG
+    delete process.env.VIBE_AGENT_DEBUG
+    // Past half of the limit, with room under it for a loaded machine to boot a child.
+    const fixture = discoveryFixture({ delayMs: { initialize: 5_500 } })
+    writeFileSync(settingsFile, JSON.stringify({ timeouts: { discovery: 10, start: 10 } }), "utf8")
+    const rig = providerRig()
+    const slow = (step: string) =>
+      written.find((line) => new RegExp(`step\\.slow \\{"step":"${step}","ms":\\d+,"limit":10000\\}$`).test(line))
+
+    try {
+      const { exit, lines } = await activateUntil(
+        { binary: process.execPath, args: fixture.args, prestart: true, hostTools: null },
+        rig.domain,
+        () => (slow("discovery") !== undefined && slow("start") !== undefined) || undefined,
+      )
+      expect(exit._tag).toBe("Success")
+      expect(lines.filter((line) => line.startsWith("[vibe-agent] step.slow "))).toHaveLength(2)
+    } finally {
+      if (debug !== undefined) process.env.VIBE_AGENT_DEBUG = debug
+      rmSync(settingsFile, { force: true })
+      rmSync(fixture.stateDir, { recursive: true, force: true })
+    }
+  }, 30_000)
 })
 
 describe("a publish that fails part way", () => {

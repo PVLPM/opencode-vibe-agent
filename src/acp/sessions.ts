@@ -41,7 +41,7 @@ import { sanitize } from "../redact.ts"
 import type { NoticeOptions } from "../notify.ts"
 import type { NoticeLevel } from "../notices.ts"
 import { cleanTitle } from "../title.ts"
-import { StepTimeout, type StepKey } from "../timeouts.ts"
+import { StepTimeout, type SlowStep, type StepKey } from "../timeouts.ts"
 import { extendSummary, type CompactMessage } from "./compaction.ts"
 import { settles, stopAll, type SpawnSeam, type Teardown } from "../runtime/process.ts"
 import {
@@ -274,6 +274,8 @@ export interface SessionOptions {
   readonly note?: (event: string, data?: Record<string, unknown>) => void
   /** A step's limit in milliseconds, asked as each one starts; absent bounds none (§3.1). */
   readonly limit?: (step: StepKey) => number | undefined
+  /** Hears of a step that used more than half of its limit, from every child started here. */
+  readonly onSlow?: (step: SlowStep) => void
   /**
    * What a refusal a user has to act on is reported through as well as thrown: the one
    * sender that keeps the log line and the toast together (ARCHITECTURE §3.11).
@@ -4572,7 +4574,7 @@ export class Sessions {
       onPermission: (request) => this.permission(entry, request),
       onElicitation: (request, signal) => this.elicitation(entry, request, signal),
       limit: this.options.limit,
-      onSlow: (slow) => this.note("step.slow", { ...slow }),
+      onSlow: this.options.onSlow,
     })
     entry.child = client
     this.note("child.started", { sessionID: entry.sessionID })
@@ -4684,7 +4686,7 @@ export class Sessions {
         owner: this.owner,
         seam: launcher.seam,
         limit: this.options.limit,
-        onSlow: (slow) => this.note("step.slow", { ...slow }),
+        onSlow: this.options.onSlow,
         onUpdate: (notification) => {
           const target = spare?.target
           if (target !== undefined) this.update(target, notification.sessionId, notification.update)

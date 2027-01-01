@@ -85,7 +85,8 @@ export function bounded<T>(
   let over = false
   const count = () => {
     const now = clock.now()
-    spent += Math.min(now - last, 2 * every)
+    // A clock set back gives a negative difference, which would push the limit out.
+    spent += Math.max(0, Math.min(now - last, 2 * every))
     last = now
     return spent
   }

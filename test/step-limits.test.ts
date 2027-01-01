@@ -4,7 +4,7 @@
 // Every hang here is unconditional, so the one case that depends on a limit being reached
 // reaches it however loaded the machine is.
 
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -16,7 +16,9 @@ import { bounded, StepTimeout, type Clock, type StepKey } from "../src/timeouts.
 import {
   AGENT,
   conversation,
+  finish,
   harness,
+  settleTurn,
   text,
   userPrompt,
   waitFor,
@@ -70,6 +72,19 @@ describe("a bounded step", () => {
     const message = expect.stringContaining('"timeouts.load" in vibe-agent.json')
     expect(state).toMatchObject([{ status: "rejected", reason: { name: "StepTimeout", step: "load", seconds: 5, message } }])
     expect(clock.stopped).toBe(true)
+  })
+
+  test("a clock set back does not lengthen the limit", async () => {
+    const clock = manualClock()
+    const state = watch(bounded("load", 5_000, new Promise(() => {}), clock))
+    clock.tick()
+    clock.tick(-3_600)
+    for (let i = 0; i < 3; i++) clock.tick()
+    await flush()
+    expect(state).toHaveLength(0)
+    clock.tick()
+    await flush()
+    expect(state).toMatchObject([{ status: "rejected", reason: { name: "StepTimeout" } }])
   })
 
   test("an answer ends the clock, and a late one after the limit changes nothing", async () => {
@@ -132,14 +147,23 @@ function scripted(hang: string[], options: HarnessOptions, script: Scripted = {}
   return harness({ hang, turns: [[{ text: "one" }], [{ text: "two" }]], ...script }, options)
 }
 
+/** Room for a request that is not hung, however loaded the machine is. */
+const ROOM = 60_000
+
+/** Limits for the requests of one step in the order they are asked, the last one repeating. */
+function asked(step: StepKey, first: number, ...rest: number[]) {
+  const queue = [first, ...rest]
+  return (key: string) => (key !== step ? undefined : queue.length > 1 ? queue.shift() : queue[0])
+}
+
 describe("each request of a turn is bounded by its step", () => {
   test.each([
-    ["initialize", "start", 500],
-    // The handshake shares this key and is not hung, so the limit leaves room for a child to boot.
-    ["session/new", "start", 3_000],
-    ["session/set_config_option", "settings", 500],
-  ] as const)("%s by %s", async (method, step, limit) => {
-    const h = scripted([method], { timeouts: { [step]: limit } })
+    ["initialize", "start", [500]],
+    // The handshake shares this key and is not hung, so only the second request is held tight.
+    ["session/new", "start", [ROOM, 500]],
+    ["session/set_config_option", "settings", [500]],
+  ] as const)("%s by %s", async (method, step, [first, ...rest]) => {
+    const h = scripted([method], { limit: asked(step, first, ...rest) })
     const result = await h.settle({ prompt: userPrompt("one") })
     await endedBy(h, result, step)
     expect(h.prompts()).toHaveLength(0)
@@ -214,7 +238,7 @@ describe("each request of a turn is bounded by its step", () => {
   test("the turn after a timeout runs in a new child", async () => {
     const h = harness(
       { hangOnce: ["session/set_config_option"], turns: [[{ text: "two" }]] },
-      { timeouts: { settings: 1_000 } },
+      { limit: asked("settings", 500, ROOM) },
     )
     const first = await h.settle({ prompt: userPrompt("one") })
     expect(first.error).toBeInstanceOf(StepTimeout)
@@ -226,22 +250,41 @@ describe("each request of a turn is bounded by its step", () => {
   })
 
   test("a spare that timed out is replaced by the turn's own child", async () => {
-    const h = harness({ hangOnce: ["initialize"], turns: [[{ text: "one" }]] }, { timeouts: { start: 3_000 } })
+    const h = harness({ hangOnce: ["initialize"], turns: [[{ text: "one" }]] }, { limit: asked("start", 500, ROOM) })
     h.sessions.warm(h.cwd)
     const result = await h.settle({ prompt: userPrompt("one") })
     expect(result.error).toBeUndefined()
     expect(text(result.parts)).toBe("one")
+    expect(h.entries("start").length).toBeGreaterThanOrEqual(2)
     await h.dispose()
   })
 
+  test.each(["Stop", "disposal"])("%s while a step hangs ends the turn as cancelled", async (how) => {
+    const h = scripted(["session/set_config_option"], { timeouts: { settings: 2_000 } })
+    const stop = new AbortController()
+    const turn = settleTurn(h.sessions, { prompt: userPrompt("one"), signal: stop.signal })
+    await waitFor(() => h.entries("recv").find((entry) => entry.method === "session/set_config_option"))
+    if (how === "Stop") stop.abort()
+    else await h.sessions.dispose()
+    const result = await turn
+    expect(result.error).toBeUndefined()
+    expect(finish(result.parts)?.finishReason.raw).toBe("cancelled")
+    // Past the limit the hung request was held to.
+    await new Promise((resolve) => setTimeout(resolve, 2_500))
+    expect(JSON.stringify([h.events, h.notified])).not.toContain("timeouts.settings")
+    expect(h.prompts()).toHaveLength(0)
+    expect(running()).toBe(0)
+    await h.dispose()
+  }, 30_000)
+
   test("a step that used more than half its limit is logged", async () => {
-    const h = scripted([], { timeouts: { settings: 1_500 } }, { delayMs: { "session/set_config_option": 900 } })
+    const h = scripted([], { timeouts: { settings: 3_500 } }, { delayMs: { "session/set_config_option": 2_000 } })
     expect((await h.settle({ prompt: userPrompt("one") })).error).toBeUndefined()
     const slow = h.events.filter((entry) => entry.event === "step.slow")
     expect(slow.length).toBeGreaterThan(0)
-    expect(slow[0]?.data).toMatchObject({ step: "settings", limit: 1_500 })
+    expect(slow[0]?.data).toMatchObject({ step: "settings", limit: 3_500 })
     await h.dispose()
-  })
+  }, 30_000)
 })
 
 /** Two delivered turns, so there is a journal entry for a branch to cut at. */
@@ -262,12 +305,13 @@ const fork = (h: Harness) =>
 
 describe("each request of an undo or a fork is bounded by its step", () => {
   test.each([
-    ["_rewind/to", "history", rewind, "session.rewind.failed"],
-    ["session/load", "load", rewind, "session.rewind.failed"],
-    ["session/fork", "history", fork, "session.fork.failed"],
-    ["session/close", "history", fork, "session.fork.close-failed"],
-  ] as const)("%s by %s", async (method, step, branch, event) => {
-    const h = scripted([method], { timeouts: { [step]: 500 } })
+    ["_rewind/to", "history", [500], rewind, "session.rewind.failed"],
+    ["session/load", "load", [500], rewind, "session.rewind.failed"],
+    ["session/fork", "history", [500], fork, "session.fork.failed"],
+    // The fork before the close shares its key and is not hung.
+    ["session/close", "history", [ROOM, 500], fork, "session.fork.close-failed"],
+  ] as const)("%s by %s", async (method, step, [first, ...rest], branch, event) => {
+    const h = scripted([method], { limit: asked(step, first, ...rest) })
     await twoTurns(h)
     await branch(h)
     const failed = await waitFor(() => h.events.find((entry) => entry.event === event))
@@ -316,13 +360,25 @@ describe("discovery is one step, whatever it asks", () => {
       { id: "m1", name: "One", thinking: ["low"] },
       { id: "m2", name: "Two", thinking: ["low"] },
     ]
-    const { error, log } = await discovery(
-      { models, initialModels: ["m1"], hang: ["session/set_config_option=m2"] },
-      2_000,
-    )
-    expect(log).toContain('"value":"m2"')
-    expect(error).toBeInstanceOf(StepTimeout)
-    expect(String(error)).toContain("could not be returned to m1")
-    expect(running()).toBe(0)
-  })
+    const writes = spyOn(AcpClient.prototype, "setConfigOption")
+    try {
+      const { error, log } = await discovery(
+        { models, initialModels: ["m1"], hang: ["session/set_config_option=m2"] },
+        8_000,
+      )
+      expect(log).toContain('"value":"m2"')
+      expect(error).toBeInstanceOf(StepTimeout)
+      expect(error).toHaveProperty(
+        "message",
+        "vibe-agent: the discovery session could not be returned to m1 (discovery reached its limit). " +
+          'vibe-agent: Vibe did not finish the "discovery" step within 8 s, so its process was ended. ' +
+          'Set "timeouts.discovery" in vibe-agent.json to change the limit.',
+      )
+      // The load of the catalogue and the switch that hung: no restore was tried on a dead child.
+      expect(writes.mock.calls.map((call) => call[3])).toEqual(["m1", "m2"])
+      expect(running()).toBe(0)
+    } finally {
+      writes.mockRestore()
+    }
+  }, 30_000)
 })

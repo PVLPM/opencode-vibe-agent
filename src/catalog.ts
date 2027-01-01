@@ -235,6 +235,8 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
   let restoreTo: { readonly sessionId: string; readonly model: string } | undefined
   const unrestored = (reason: string) =>
     `vibe-agent: the discovery session could not be returned to ${restoreTo?.model} (${reason}).`
+  // Set once the limit is reached: what is left of the read runs against a child being ended.
+  let expired = false
   const read = async (): Promise<Discovery> => {
     try {
       if (input.signal?.aborted) throw new DiscoveryRefused("vibe-agent: discovery was stopped")
@@ -287,14 +289,15 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
       // this call, so an unproven teardown can never hand one back.
       return { models: catalog, image: capabilities.image }
     } finally {
-      if (restoreTo !== undefined) {
+      if (restoreTo !== undefined && !expired) {
         try {
           await client.setConfigOption("discovery", restoreTo.sessionId, "model", restoreTo.model, wait)
         } catch (error) {
           // The catalogue, when there is one, was established before this: a refused restore costs
           // one line for the caller, never the catalogue (§2.4). A failed discovery carries the
           // sentence on that failure instead.
-          restore = unrestored(message(error))
+          // A restore cut off by the limit keeps the sentence that says so.
+          if (!expired) restore = unrestored(message(error))
         }
       }
     }
@@ -306,6 +309,7 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
     failure = error
     // A runtime that stopped answering cannot be asked to restore the model either.
     if (error instanceof StepTimeout) {
+      expired = true
       client.terminate()
       if (restoreTo !== undefined) restore = unrestored("discovery reached its limit")
     }
