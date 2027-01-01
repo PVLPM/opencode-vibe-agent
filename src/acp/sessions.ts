@@ -41,7 +41,15 @@ import { sanitize } from "../redact.ts"
 import type { NoticeOptions } from "../notify.ts"
 import type { NoticeLevel } from "../notices.ts"
 import { cleanTitle } from "../title.ts"
-import { StepTimeout, type SlowStep, type StepKey, type TimeoutKey } from "../timeouts.ts"
+import {
+  awakeBetween,
+  HOST_CLOCK,
+  StepTimeout,
+  type Clock,
+  type SlowStep,
+  type StepKey,
+  type TimeoutKey,
+} from "../timeouts.ts"
 import { extendSummary, type CompactMessage } from "./compaction.ts"
 import { settles, stopAll, type SpawnSeam, type Teardown } from "../runtime/process.ts"
 import {
@@ -290,6 +298,8 @@ export interface SessionOptions {
   readonly note?: (event: string, data?: Record<string, unknown>) => void
   /** A step's or the reply's limit in milliseconds, asked as each one starts; absent bounds none (§3.1). */
   readonly limit?: (step: TimeoutKey) => number | undefined
+  /** The clock the reply limit reads and ticks on (§3.1); absent is the host's. */
+  readonly clock?: Clock
   /** Hears of a step that used more than half of its limit, from every child started here. */
   readonly onSlow?: (step: SlowStep) => void
   /**
@@ -707,8 +717,8 @@ interface Live {
    */
   restartFailed?: true
   /**
-   * When the current silence from Vibe began, as a `Date.now()` value: the moment this turn's
-   * prompt left or the last update arrived, moved while a call or ask pauses it (§3.1). Read
+   * When the current silence from Vibe began, on the session's clock: the moment this turn's
+   * prompt left or the last message arrived, moved while a call or ask pauses it (§3.1). Read
    * through `quiet`.
    */
   quietSince?: number
@@ -718,8 +728,8 @@ interface Live {
   quietLast?: number
   /** The `reply` limit this turn was armed with, in milliseconds; absent is no limit. */
   quietLimit?: number
-  /** The repeating clock that ends a silent reply; cleared on every way the turn ends. */
-  quietTimer?: ReturnType<typeof setInterval>
+  /** Stops the repeating clock that ends a silent reply; cleared on every way the turn ends. */
+  quietStop?: () => void
   /** The unanswered calls and asks that pause the silence clock. */
   holds?: Set<QuietHold>
   /** The last cumulative counters seen while this turn's prompt was in flight. */
@@ -2121,8 +2131,10 @@ export class Sessions {
    */
   private spareWanted = false
   private readonly options: SessionOptions
+  private readonly clock: Clock
   constructor(options: SessionOptions) {
     this.options = options
+    this.clock = options.clock ?? HOST_CLOCK
     if (options.hostTools !== undefined) {
       if (!options.bridge) throw new Error("vibe-agent: `hostTools` is set but no bridge runtime was provided")
       this.bridge = new Bridge(options.bridge, {
@@ -4468,6 +4480,9 @@ export class Sessions {
         settle,
         live.abandoned.then(() => ({ ok: false as const, error: cancelled() })),
       ])
+      // The prompt settled, whether it answered or failed: the silence clock has no turn left
+      // to end (§3.1).
+      this.stopQuiet(live)
       if (raced.ok) {
         response = raced.value
         // A prompt that answered was taken, whatever it reported: a turn with no
@@ -5711,13 +5726,14 @@ export class Sessions {
 
   /**
    * The silence clock of one live turn (ARCHITECTURE §3.1): the moment the current silence
-   * began and whether an unanswered call or ask pauses it. `Date.now() - since` is the silence
-   * counted so far: time asleep and time paused does not move it, and while paused `since` moves
-   * ahead with the wall clock so the difference stays frozen. Correct with `reply: 0` too.
+   * began and whether an unanswered call or ask pauses it. `clock.now() - since` is the silence
+   * counted so far: a running timer discounts time asleep, and while paused `since` moves ahead
+   * with the clock so the difference stays frozen. With `reply: 0` no timer runs, so time asleep
+   * is counted like any other silence.
    */
   private quiet(live: Live): { readonly since: number; readonly paused: boolean } {
     const paused = (live.holds?.size ?? 0) > 0
-    const now = Date.now()
+    const now = this.clock.now()
     const since = live.quietSince ?? now
     if (paused && live.quietPause !== undefined) return { since: since + (now - live.quietPause), paused }
     return { since, paused }
@@ -5725,7 +5741,7 @@ export class Sessions {
 
   /** Vibe showed it is alive: the reply's silence clock starts over at `now` (§3.1). */
   private touchQuiet(live: Live): void {
-    const now = Date.now()
+    const now = this.clock.now()
     live.quietSince = now
     live.quietLast = now
     if (live.holds !== undefined && live.holds.size > 0) live.quietPause = now
@@ -5736,7 +5752,7 @@ export class Sessions {
     const holds = (live.holds ??= new Set())
     if (holds.has(token)) return
     if (holds.size === 0 && live.quietSince !== undefined && live.quietPause === undefined) {
-      const now = Date.now()
+      const now = this.clock.now()
       live.quietPause = now
       live.quietLast = now
     }
@@ -5748,7 +5764,7 @@ export class Sessions {
     const holds = live.holds
     if (holds === undefined || !holds.delete(token) || holds.size > 0) return
     if (live.quietPause === undefined) return
-    const now = Date.now()
+    const now = this.clock.now()
     live.quietSince = (live.quietSince ?? now) + (now - live.quietPause)
     live.quietPause = undefined
     live.quietLast = now
@@ -5762,24 +5778,21 @@ export class Sessions {
 
   /** Starts the reply's silence clock and, when `reply` is set, its timer (§3.1). */
   private armQuiet(live: Live): void {
-    const now = Date.now()
+    const now = this.clock.now()
     live.quietSince = now
     live.quietLast = now
     if (live.holds !== undefined && live.holds.size > 0) live.quietPause = now
     const limit = this.options.limit?.("reply")
     if (limit === undefined || limit <= 0) return
     live.quietLimit = limit
-    // A clock is never a reason for the host to stay up, as with the idle clock (§3.1).
-    const timer = setInterval(() => this.tickQuiet(live), Math.min(1_000, limit))
-    timer.unref?.()
-    live.quietTimer = timer
+    // `HOST_CLOCK.every` leaves an unref'd timer: a clock is never a reason to stay up (§3.1).
+    live.quietStop = this.clock.every(Math.min(1_000, limit), () => this.tickQuiet(live))
   }
 
   /** Clears the reply's silence timer. Safe on a turn that has none. */
   private stopQuiet(live: Live): void {
-    if (live.quietTimer === undefined) return
-    clearInterval(live.quietTimer)
-    live.quietTimer = undefined
+    live.quietStop?.()
+    live.quietStop = undefined
   }
 
   /** One tick of the reply's silence clock; past `reply` the turn is ended and the child retired (§3.1). */
@@ -5791,7 +5804,6 @@ export class Sessions {
       entry === undefined ||
       live.fenced.value ||
       live.finished.value ||
-      live.closing.value ||
       live.violation !== undefined ||
       this.disposed ||
       this.closed.has(live.sessionID)
@@ -5799,17 +5811,15 @@ export class Sessions {
       this.stopQuiet(live)
       return
     }
-    const now = Date.now()
     if (this.quiet(live).paused) {
-      live.quietLast = now
+      live.quietLast = this.clock.now()
       return
     }
     // One tick after the computer slept counts for at most two, as every step limit does (§3.1).
     const every = Math.min(1_000, limit)
-    const last = live.quietLast ?? now
-    const delta = Math.max(0, now - last)
-    const counted = Math.min(delta, 2 * every)
-    live.quietSince = (live.quietSince ?? now) + delta - counted
+    const last = live.quietLast ?? this.clock.now()
+    const { now, skipped } = awakeBetween(this.clock, last, 2 * every)
+    live.quietSince = (live.quietSince ?? now) + skipped
     live.quietLast = now
     if (now - live.quietSince < limit) return
     this.stopQuiet(live)
@@ -5831,14 +5841,12 @@ export class Sessions {
    */
   private retrying(entry: Entry, notice: RetryingNotification): void {
     const live = entry.live
-    // The rule the stream follows: a fenced, closing, finished, recovering or not-yet-delivered
-    // turn is not the one a notice from this session belongs to (§3.5). A steered turn is
-    // closing, and its retry is not something the user is waiting for any more; a recovering
-    // one has no turn of its own yet, so the notice can only be the abandoned turn's.
+    // The rule the stream follows: a fenced, finished, recovering or not-yet-delivered turn is
+    // not the one a notice from this session belongs to (§3.5). A recovering one has no turn
+    // of its own yet, so the notice can only be the abandoned turn's.
     if (
       live === undefined ||
       live.fenced.value ||
-      live.closing.value ||
       live.finished.value ||
       live.recovering === true ||
       !live.delivered
@@ -5846,8 +5854,12 @@ export class Sessions {
       return
     }
     if (entry.vibeSessionId !== undefined && notice.sessionId !== entry.vibeSessionId) return
-    // A retry notice is a message from Vibe for this turn: it restarts the silence clock (§3.1).
+    // A retry notice is a message from Vibe for this turn: it restarts the silence clock even
+    // while a steered turn is closing (§3.1).
     this.touchQuiet(live)
+    // A steered turn is closing, and its retry is not something the user is waiting for any
+    // more, so its notice is not shown.
+    if (live.closing.value) return
     // Only a string category and detail are the notice; anything else would print as junk.
     const category = valueOf(notice, "category")
     const detail = valueOf(notice, "detail")
@@ -5886,8 +5898,9 @@ export class Sessions {
       else this.note("turn.orphan_update", { sessionID: entry.sessionID, update: kind })
       return
     }
-    // Any update from Vibe for this turn restarts the reply's silence clock (§3.1).
-    if (live?.delivered === true && !live.fenced.value && !live.finished.value && !live.closing.value) {
+    // Any update from Vibe for this turn restarts the reply's silence clock (§3.1), even a
+    // steered turn's: the limit is what ends a turn Vibe never answers the cancel for.
+    if (live?.delivered === true && !live.fenced.value && !live.finished.value) {
       this.touchQuiet(live)
     }
     // The first notification that can only follow an accepted prompt is Vibe's own
@@ -6267,6 +6280,9 @@ export class Sessions {
   private async permission(entry: Entry, request: PermissionRequest): Promise<PermissionAnswer> {
     const live = entry.live
     if (!live || live.closing.value || live.fenced.value) return "cancelled"
+    // A permission request is a message from Vibe for this turn: it restarts the reply's
+    // silence clock, and the ask pauses it while the user decides (§3.1).
+    this.touchQuiet(live)
     const bare = { request, acpSessionId: entry.vibeSessionId ?? "", calls: live.calls }
     const bridge = this.bridge
     const mapping =
@@ -6369,77 +6385,80 @@ export class Sessions {
       return { action: "decline" }
     }
 
-    let form: { readonly id: string }
-    try {
-      form = await forms.create({ sessionID: entry.sessionID, ...mapped.form })
-    } catch (error) {
-      this.note("elicitation.create-failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
-      return { action: "decline" }
+    const live = entry.live
+    const hold: QuietHold = { kind: "question" }
+    if (live !== undefined) {
+      // A question from Vibe restarts the reply's silence clock and pauses it while its form
+      // is created and answered (§3.1).
+      this.touchQuiet(live)
+      this.holdQuiet(live, hold)
     }
-    const key = `${entry.sessionID}|${form.id}`
-    this.elicitations.set(key, { sessionID: entry.sessionID, formID: form.id, forms })
-    this.note("elicitation.created", { sessionID: entry.sessionID, formID: form.id })
-
-    const controller = new AbortController()
-    const forward = () => controller.abort()
-    signal.addEventListener("abort", forward, { once: true })
-    if (signal.aborted) forward()
-    const timer = setTimeout(
-      () => controller.abort(),
-      this.options.elicitationTimeoutMs ?? DEFAULT_ELICITATION_TIMEOUT_MS,
-    )
-    timer.unref?.()
     try {
-      // A question waiting for the user pauses the reply's silence clock (§3.1).
-      const live = entry.live
-      const hold: QuietHold = { kind: "question" }
-      if (live !== undefined) this.holdQuiet(live, hold)
-      let outcome: Awaited<ReturnType<FormBridge["wait"]>>
+      let form: { readonly id: string }
       try {
-        outcome = await forms.wait({
+        form = await forms.create({ sessionID: entry.sessionID, ...mapped.form })
+      } catch (error) {
+        this.note("elicitation.create-failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
+        return { action: "decline" }
+      }
+      const key = `${entry.sessionID}|${form.id}`
+      this.elicitations.set(key, { sessionID: entry.sessionID, formID: form.id, forms })
+      this.note("elicitation.created", { sessionID: entry.sessionID, formID: form.id })
+
+      const controller = new AbortController()
+      const forward = () => controller.abort()
+      signal.addEventListener("abort", forward, { once: true })
+      if (signal.aborted) forward()
+      const timer = setTimeout(
+        () => controller.abort(),
+        this.options.elicitationTimeoutMs ?? DEFAULT_ELICITATION_TIMEOUT_MS,
+      )
+      timer.unref?.()
+      try {
+        const outcome = await forms.wait({
           sessionID: entry.sessionID,
           formID: form.id,
           signal: controller.signal,
         })
-      } finally {
-        if (live !== undefined) this.releaseQuiet(live, hold)
-      }
-      if (outcome.status === "answered") {
-        const content = answerOf(mapped.form.fields, outcome.answer)
-        if (content === undefined) {
-          this.note("elicitation.incomplete", { sessionID: entry.sessionID, formID: form.id })
-          return { action: "decline" }
+        if (outcome.status === "answered") {
+          const content = answerOf(mapped.form.fields, outcome.answer)
+          if (content === undefined) {
+            this.note("elicitation.incomplete", { sessionID: entry.sessionID, formID: form.id })
+            return { action: "decline" }
+          }
+          this.note("elicitation.answered", { sessionID: entry.sessionID, formID: form.id })
+          return { action: "accept", content }
         }
-        this.note("elicitation.answered", { sessionID: entry.sessionID, formID: form.id })
-        return { action: "accept", content }
+        this.note("elicitation.ended", {
+          sessionID: entry.sessionID,
+          formID: form.id,
+          reason: outcome.status,
+        })
+        await forms
+          .cancel({
+            sessionID: entry.sessionID,
+            formID: form.id,
+            ...(outcome.status === "aborted" ? { message: "The question was cancelled." } : undefined),
+          })
+          .catch(() => undefined)
+        return { action: outcome.status === "failed" ? "decline" : "cancel" }
+      } catch (error) {
+        this.note("elicitation.wait-failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
+        await forms
+          .cancel({
+            sessionID: entry.sessionID,
+            formID: form.id,
+            message: "The question could not be read.",
+          })
+          .catch(() => undefined)
+        return { action: "decline" }
+      } finally {
+        clearTimeout(timer)
+        signal.removeEventListener("abort", forward)
+        this.elicitations.delete(key)
       }
-      this.note("elicitation.ended", {
-        sessionID: entry.sessionID,
-        formID: form.id,
-        reason: outcome.status,
-      })
-      await forms
-        .cancel({
-          sessionID: entry.sessionID,
-          formID: form.id,
-          ...(outcome.status === "aborted" ? { message: "The question was cancelled." } : undefined),
-        })
-        .catch(() => undefined)
-      return { action: outcome.status === "failed" ? "decline" : "cancel" }
-    } catch (error) {
-      this.note("elicitation.wait-failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
-      await forms
-        .cancel({
-          sessionID: entry.sessionID,
-          formID: form.id,
-          message: "The question could not be read.",
-        })
-        .catch(() => undefined)
-      return { action: "decline" }
     } finally {
-      clearTimeout(timer)
-      signal.removeEventListener("abort", forward)
-      this.elicitations.delete(key)
+      if (live !== undefined) this.releaseQuiet(live, hold)
     }
   }
 
@@ -6512,6 +6531,9 @@ export class Sessions {
     const entry = this.entries.get(sessionID)
     const live = entry?.live
     if (entry !== undefined) entry.caller = transport.id
+    // A bridged call is a message from Vibe for its turn: it restarts the reply's silence
+    // clock, and a call that parks pauses it until answered (§3.1).
+    if (live !== undefined) this.touchQuiet(live)
     const name = JSON.stringify(call.tool)
     if (this.bridge === undefined || !this.advertised(sessionID).some((tool) => tool.name === call.tool)) {
       this.refuseCall(
@@ -6732,8 +6754,8 @@ export class Sessions {
 
   /** The command of a call is now OpenCode's background job: only its completion is its result. */
   private detached(park: Park, shellID: string): void {
-    // A command already moved to the background does not pause the silence clock (§3.1).
-    this.unhold(park)
+    // A call of its own is answered below, which releases its hold on the silence clock; a
+    // listed call still waits for its result, so its hold stays until `complete` (§3.1).
     park.asking = false
     // Vibe was answered without it, so OpenCode's own message will report the result. The start is
     // news to Vibe, and it keeps the step that follows from being an empty one (§4.6). Once the
@@ -7842,6 +7864,9 @@ export class Sessions {
    * Nothing else is done to the turn either — the prompt's own `cancelled` answer ends it
    * through the settle path, which joins the fibers and keeps the child: no settle bound,
    * no retirement, no abandon.
+   *
+   * The reply limit still runs on a steered turn: a Vibe that never answers the cancel is
+   * ended by it like any other silence (§3.1).
    *
    * A turn Vibe has not taken yet is not cancelled: the runtime ignores `session/cancel`
    * while no turn is active (`vibe/acp/session.py:40-43`), so the cancel would be dropped

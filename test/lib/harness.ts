@@ -32,7 +32,7 @@ import { toolEnv, type SessionKind } from "../../src/config.ts"
 import type { SpawnSeam } from "../../src/runtime/process.ts"
 import type { NoticeLevel } from "../../src/notices.ts"
 import type { NoticeOptions } from "../../src/notify.ts"
-import type { TimeoutKey } from "../../src/timeouts.ts"
+import type { Clock, TimeoutKey } from "../../src/timeouts.ts"
 
 export const AGENT = join(import.meta.dir, "..", "fake", "agent.ts")
 
@@ -177,6 +177,8 @@ export interface HarnessOptions {
   readonly timeouts?: Partial<Record<TimeoutKey, number>>
   /** The limit of each request as it is asked, for a case one limit per step cannot express. */
   readonly limit?: (step: TimeoutKey) => number | undefined
+  /** The clock the reply limit reads and ticks on; absent is the host's. */
+  readonly clock?: Clock
   /** Told each log event as it is written, so a case can act at that moment. */
   readonly onNote?: (event: string) => void
   /** The assertion the session runs; defaults to allow. */
@@ -375,6 +377,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     },
     store: storage,
     limit: options.limit ?? ((step) => options.timeouts?.[step]),
+    ...(options.clock === undefined ? undefined : { clock: options.clock }),
     onSlow: (slow) => events.push({ event: "step.slow", data: { ...slow } }),
     assert: options.assert ?? allowing(assertions),
     directory: options.directory ?? (async () => cwd),

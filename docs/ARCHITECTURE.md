@@ -230,13 +230,15 @@ running.
 
 - `timeouts.reply` bounds silence from Vibe during a turn, not the turn's duration; `0` is off. The clock starts when
   the prompt leaves and is read through `quiet(live)`, which reports when the silence began and whether it is paused.
-- Any update from Vibe for the turn and `_session/retrying` restart the clock. An unanswered bridged call, a permission
-  ask and a question pause it; a command OpenCode moved to the background does not.
+- Any update from Vibe for the turn and `_session/retrying` restart the clock, even on a steered turn that is closing
+  (which shows no retry notice). A permission request, a question and a bridged call restart it when they arrive and
+  pause it while unanswered; a command OpenCode moved to the background pauses it only when it is a listed call whose
+  result the list still waits for. A steered turn whose cancel Vibe never answers is still ended by the limit.
 - Past the limit the child is ended and the turn fails with an error saying the message was not sent again. The prompt
-  is not sent again, nothing restarts or seeds, and the row keeps its Vibe session and `inflight` marker as after any
-  mid-turn child death. `/compact` is not covered.
-- The clock counts only time the computer is awake, as step limits do. Its timer does not keep the process alive and is
-  cleared on every end: finish, Stop, `session.deleted`, dispose and child exit.
+  is not sent again, nothing restarts or seeds, and the row keeps its Vibe session. The `inflight` marker stays only
+  when Vibe had not shown it took the message, so it is absent once output arrived. `/compact` is not covered.
+- The clock counts only time the computer is awake, as step limits do, through the same sleep-capped counter. Its timer
+  does not keep the process alive and is cleared on every end: finish, Stop, `session.deleted`, dispose and child exit.
 
 ### 3.2 Turns
 

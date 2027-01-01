@@ -10,6 +10,7 @@ import type { FormBridge, FormOutcome } from "../src/acp/forms.ts"
 import type { Assert } from "../src/acp/permission.ts"
 import { BRIDGE_PREFIX, STORAGE_SESSION } from "../src/config.ts"
 import { running } from "../src/runtime/process.ts"
+import type { Clock } from "../src/timeouts.ts"
 import {
   conversation,
   finish,
@@ -28,6 +29,15 @@ import {
 const SESSION = "session-1"
 const BRIDGED = `${BRIDGE_PREFIX}.subagent`
 const SUBAGENT_INPUT = { agent: "general", description: "probe", prompt: "do the thing" }
+const SHELL = {
+  type: "function" as const,
+  name: "shell",
+  description: "runs a command",
+  inputSchema: {
+    type: "object" as const,
+    properties: { command: {}, timeout: {}, background: {} },
+  },
+}
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
@@ -51,31 +61,78 @@ function answered(toolCallId: string): LanguageModelV3Prompt {
   return [...conversation("delegate this"), call, result]
 }
 
-/** A question form a test answers when it chooses. */
-interface HeldQuestion {
+/** How a question form behaves: instant, held at creation, or refusing to be created. */
+interface QuestionOptions {
+  readonly instant?: boolean
+  readonly waitCreate?: boolean
+  readonly failCreate?: boolean
+}
+
+/** A question form a test controls, answering at once or when the test chooses. */
+interface QuestionRig {
   readonly forms: FormBridge
   readonly created: string[]
   answer(): void
+  openCreate(): void
 }
 
-function heldQuestion(): HeldQuestion {
+function questionRig(o: QuestionOptions = {}): QuestionRig {
   const created: string[] = []
+  let openCreate = () => {}
+  const gate =
+    o.waitCreate === true
+      ? new Promise<void>((resolve) => {
+          openCreate = resolve
+        })
+      : Promise.resolve()
   let reply: (outcome: FormOutcome) => void = () => {}
+  const outcome: FormOutcome = { status: "answered", answer: { q0: "A" } }
   const forms: FormBridge = {
     usable: () => true,
     create: async () => {
+      await gate
+      if (o.failCreate === true) throw new Error("no form")
       const id = `q-${created.length + 1}`
       created.push(id)
       return { id }
     },
     wait: ({ signal }) =>
-      new Promise((resolve) => {
-        reply = resolve
-        signal.addEventListener("abort", () => resolve({ status: "aborted" }), { once: true })
-      }),
+      o.instant === true
+        ? Promise.resolve(outcome)
+        : new Promise((resolve) => {
+            reply = resolve
+            signal.addEventListener("abort", () => resolve({ status: "aborted" }), { once: true })
+          }),
     cancel: async () => {},
   }
-  return { forms, created, answer: () => reply({ status: "answered", answer: { q0: "A" } }) }
+  return { forms, created, answer: () => reply(outcome), openCreate: () => openCreate() }
+}
+
+/** A clock a case moves itself. */
+interface TestClock {
+  readonly clock: Clock
+  /** Moves the time by `ms` and runs the scheduled tick. */
+  advance(ms: number): void
+}
+
+function testClock(): TestClock {
+  let now = 0
+  let tick = () => {}
+  return {
+    clock: {
+      now: () => now,
+      every: (_ms, run) => {
+        tick = run
+        return () => {
+          tick = () => {}
+        }
+      },
+    },
+    advance: (ms) => {
+      now += ms
+      tick()
+    },
+  }
 }
 
 /** The failure a settled turn reported, as its message, if it failed. */
@@ -95,6 +152,74 @@ async function noLimitLater(h: Harness, ms: number): Promise<void> {
   await sleep(ms)
   expect(h.events.some((entry) => entry.event === "turn.silent")).toBe(false)
   expect(h.prompts()).toHaveLength(1)
+}
+
+/** Proves the prompt was sent once and none followed it. */
+async function onlyOnePrompt(h: Harness): Promise<void> {
+  await sleep(150)
+  expect(h.entries("recv").filter((entry) => entry.method === "session/prompt")).toHaveLength(1)
+}
+
+/** Waits `ms` and proves the turn has not settled and the limit has not fired. */
+async function stillWaiting(h: Harness, turn: Promise<Settled>, ms: number): Promise<void> {
+  let done = false
+  void turn.then(() => {
+    done = true
+  })
+  await sleep(ms)
+  expect(done).toBe(false)
+  expect(h.events.some((entry) => entry.event === "turn.silent")).toBe(false)
+}
+
+/** Waits until the fake Vibe has received a prompt. */
+async function promptSent(h: Harness): Promise<void> {
+  await waitFor(() => (h.entries("recv").some((entry) => entry.method === "session/prompt") ? true : undefined))
+}
+
+/** Answers a held question and proves the turn finished with its answer. */
+async function answerQuestion(rig: QuestionRig, turn: Promise<Settled>, h: Harness): Promise<void> {
+  rig.answer()
+  const result = await turn
+  expect(result.error).toBeUndefined()
+  expect(text(result.parts)).toBe("answered")
+  expect(h.prompts()).toHaveLength(1)
+}
+
+interface StoredRow {
+  readonly vibeSessionId?: string
+  readonly inflight?: unknown
+}
+
+/** The row the plugin stored for this session. */
+function storedRow(h: Harness): StoredRow | undefined {
+  // SAFETY: the only row under this key is the one the plugin wrote for this session.
+  return h.storage.values.get(STORAGE_SESSION + SESSION) as StoredRow | undefined
+}
+
+/** OpenCode's event that a host shell call now runs in the background. */
+function movedToBackground(h: Harness, toolCallId: string, shellID: string): void {
+  h.sessions.toolCalled({ sessionID: SESSION, toolCallId })
+  h.sessions.toolSettled({
+    sessionID: SESSION,
+    toolCallId,
+    content: [{ type: "text", text: `Command is running in the background (shell ID: ${shellID}).` }],
+    metadata: { shellID, status: "running", truncated: false },
+  })
+}
+
+/** The inbox item OpenCode admits when a background command ends. */
+function commandCompleted(h: Harness, shellID: string): void {
+  h.sessions.inboxEvent("session.inbox.enqueued", {
+    sessionID: SESSION,
+    inboxID: `msg_${shellID}`,
+    item: {
+      type: "synthetic",
+      payload: {
+        text: `<background-result kind="shell" id="${shellID}" state="completed" command="c">\ndone\n</background-result>`,
+        metadata: { source: "shell", shellID, jobID: shellID, state: "completed" },
+      },
+    },
+  })
 }
 
 /** The `subagent` arguments the delegated turn carries. */
@@ -126,47 +251,79 @@ describe("the reply limit", () => {
     const h = harness({ turns: [[{ afterMs: 5_000 }]], silent: true }, { timeouts: { reply: 1_000 } })
     try {
       const result = await h.settle({ prompt: userPrompt("go") })
-      expect(failure(result)).toBe(silent(1))
-      expect(h.prompts()).toHaveLength(1)
+      await failedSilently(result, h)
       expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
       expect(h.events.filter((entry) => entry.event === "child.started")).toHaveLength(1)
-      expect(await waitFor(() => (running() === 0 ? true : undefined))).toBe(true)
-      // SAFETY: the only row under this key is the one the plugin wrote for this session.
-      const row = h.storage.values.get(STORAGE_SESSION + SESSION) as
-        | { readonly vibeSessionId?: string; readonly inflight?: unknown }
-        | undefined
+      const row = storedRow(h)
       expect(row?.vibeSessionId).toBeString()
       expect(row?.inflight).toBeDefined()
+      await onlyOnePrompt(h)
+    } finally {
+      await h.dispose()
+    }
+  }, 15_000)
+
+  test("output before the silence settles without the inflight marker", async () => {
+    const h = harness({ turns: [[{ text: "partial" }, { afterMs: 5_000 }]] }, { timeouts: { reply: 1_000 } })
+    try {
+      const result = await h.settle({ prompt: userPrompt("go") })
+      await failedSilently(result, h)
+      const row = storedRow(h)
+      expect(row?.vibeSessionId).toBeString()
+      expect(row?.inflight).toBeUndefined()
+      await onlyOnePrompt(h)
     } finally {
       await h.dispose()
     }
   }, 15_000)
 
   interface RestartStep {
+    readonly afterMs?: number
     readonly text?: string
     readonly thought?: string
     readonly title?: string
     readonly usage?: { readonly promptTokens: number; readonly completionTokens: number }
     readonly retrying?: { readonly category: string; readonly detail: string }
+    readonly permission?: { readonly id: string; readonly tool: string; readonly input: { readonly code: string } }
+    readonly elicitation?: { readonly message?: string }
+    readonly mcpCall?: { readonly tool: string; readonly input: Readonly<Record<string, never>> }
   }
-  const restarts: ReadonlyArray<readonly [string, (index: number) => RestartStep]> = [
+  interface RestartCase {
+    readonly forms?: FormBridge
+    readonly step: (index: number) => RestartStep
+  }
+  const restarts: ReadonlyArray<readonly [string, RestartCase]> = [
     [
       "an update from Vibe",
-      (index) =>
-        [
-          { text: "a" },
-          { thought: "b" },
-          { title: "c" },
-          { usage: { promptTokens: 10, completionTokens: 2 } },
-        ][index % 4]!,
+      {
+        step: (index) =>
+          [
+            { text: "a" },
+            { thought: "b" },
+            { title: "c" },
+            { usage: { promptTokens: 10, completionTokens: 2 } },
+          ][index % 4]!,
+      },
     ],
-    ["a retry notice", (index) => ({ retrying: { category: "rate_limit", detail: `wait ${index}` } })],
+    ["a retry notice", { step: (index) => ({ retrying: { category: "rate_limit", detail: `wait ${index}` } }) }],
+    [
+      "a permission request",
+      { step: (index) => ({ permission: { id: `p${index}`, tool: "run_typescript", input: { code: "1" } } }) },
+    ],
+    ["a question", { forms: questionRig({ instant: true }).forms, step: () => ({ elicitation: {} }) }],
   ]
-  test.each(restarts)("%s restarts the clock", async (_label, pick) => {
-    const steps: unknown[] = []
-    for (let index = 0; index < 8; index += 1) steps.push({ afterMs: 150 }, pick(index))
+  test.each(restarts)("%s restarts the clock", async (_label, entry) => {
+    const steps: RestartStep[] = []
+    // Two seconds of signs of life, each inside the 0.8 s limit: past two full limits.
+    for (let index = 0; index < 8; index += 1) steps.push({ afterMs: 250 }, entry.step(index))
     steps.push({ text: "done" })
-    const h = harness({ turns: [steps] }, { timeouts: { reply: 1_000 } })
+    const h = harness(
+      { turns: [steps] },
+      {
+        timeouts: { reply: 800 },
+        ...(entry.forms === undefined ? undefined : { forms: entry.forms }),
+      },
+    )
     try {
       const result = await h.settle({ prompt: userPrompt("go") })
       expect(result.error).toBeUndefined()
@@ -177,6 +334,28 @@ describe("the reply limit", () => {
     }
   }, 15_000)
 
+  test("a bridged call from Vibe restarts the clock", async () => {
+    const rounds = 8
+    const steps: RestartStep[] = []
+    for (let index = 0; index < rounds; index += 1) {
+      // A `parallel` call with no list reaches the plugin and is refused at once, so each
+      // round is a bridged call from Vibe that neither parks nor waits.
+      steps.push({ afterMs: 250 }, { mcpCall: { tool: "parallel", input: {} } })
+    }
+    steps.push({ text: "done" })
+    const h = harness({ turns: [[{ text: "prime" }], steps] }, { timeouts: { reply: 800 } })
+    try {
+      expect((await h.settle({ prompt: userPrompt("prime") })).error).toBeUndefined()
+      await waitFor(() => (h.entries("mcp-tools").length > 0 ? true : undefined))
+      const result = await h.settle({ prompt: conversation("prime", "go") })
+      expect(result.error).toBeUndefined()
+      expect(text(result.parts)).toContain("done")
+      expect(h.entries("mcp-result")).toHaveLength(rounds)
+    } finally {
+      await h.dispose()
+    }
+  }, 20_000)
+
   test("an unanswered bridged call pauses the clock", async () => {
     const h = harness({ turns: [delegated({ text: "delegated" })] }, { timeouts: { reply: 800 } })
     try {
@@ -185,13 +364,7 @@ describe("the reply limit", () => {
         const id = h.events.find((entry) => entry.event === "park.injected")?.data?.toolCallId
         return id === undefined ? undefined : String(id)
       })
-      let done = false
-      void turn.done.then(() => {
-        done = true
-      })
-      await sleep(1_500)
-      expect(done).toBe(false)
-      expect(h.events.some((entry) => entry.event === "turn.silent")).toBe(false)
+      await stillWaiting(h, turn.done, 1_800)
       const next = await h.settle({ prompt: answered(parked) })
       await turn.done
       expect(next.error).toBeUndefined()
@@ -224,7 +397,7 @@ describe("the reply limit", () => {
         done = true
       })
       await waitFor(() => (seen.length > 0 ? true : undefined))
-      await sleep(1_500)
+      await sleep(1_800)
       expect(done).toBe(false)
       allow()
       const result = await turn
@@ -237,7 +410,7 @@ describe("the reply limit", () => {
   }, 20_000)
 
   test("a pending question pauses the clock", async () => {
-    const question = heldQuestion()
+    const question = questionRig()
     const h = harness(
       { turns: [[{ elicitation: {} }, { text: "answered" }]] },
       { timeouts: { reply: 800 }, forms: question.forms },
@@ -249,21 +422,54 @@ describe("the reply limit", () => {
         done = true
       })
       await waitFor(() => question.created[0])
-      await sleep(1_500)
+      await sleep(1_800)
       expect(done).toBe(false)
-      question.answer()
-      const result = await turn
-      expect(result.error).toBeUndefined()
-      expect(text(result.parts)).toBe("answered")
-      expect(h.prompts()).toHaveLength(1)
+      await answerQuestion(question, turn, h)
     } finally {
       await h.dispose()
     }
   }, 20_000)
 
+  test("a question holds the clock before its form exists", async () => {
+    const waiting = questionRig({ waitCreate: true })
+    const h = harness(
+      { turns: [[{ elicitation: {} }, { text: "answered" }]] },
+      { timeouts: { reply: 800 }, forms: waiting.forms },
+    )
+    try {
+      const turn = h.settle({ prompt: userPrompt("ask me") })
+      let done = false
+      void turn.then(() => {
+        done = true
+      })
+      await promptSent(h)
+      await sleep(1_800)
+      expect(done).toBe(false)
+      waiting.openCreate()
+      await waitFor(() => waiting.created[0])
+      await answerQuestion(waiting, turn, h)
+    } finally {
+      await h.dispose()
+    }
+  }, 20_000)
+
+  test("a question whose form cannot be created lets the clock run again", async () => {
+    const failed = questionRig({ failCreate: true })
+    const h = harness(
+      { turns: [[{ elicitation: {} }, { afterMs: 3_000 }]] },
+      { timeouts: { reply: 1_000 }, forms: failed.forms },
+    )
+    try {
+      const result = await h.settle({ prompt: userPrompt("ask me") })
+      await failedSilently(result, h)
+    } finally {
+      await h.dispose()
+    }
+  }, 15_000)
+
   test("a bridged call the bound left running does not pause the clock", async () => {
     const h = harness(
-      { turns: [delegated({ afterMs: 2_000 })] },
+      { turns: [delegated({ afterMs: 5_000 })] },
       { timeouts: { reply: 1_000 }, backgroundAfterMs: 100 },
     )
     try {
@@ -275,15 +481,6 @@ describe("the reply limit", () => {
   }, 15_000)
 
   test("a command already moved to the background does not pause the clock", async () => {
-    const shellTool = {
-      type: "function" as const,
-      name: "shell",
-      description: "runs a command",
-      inputSchema: {
-        type: "object" as const,
-        properties: { command: {}, timeout: {}, background: {} },
-      },
-    }
     const h = harness(
       {
         turns: [
@@ -291,7 +488,7 @@ describe("the reply limit", () => {
             { call: { id: "c1", tool: `${BRIDGE_PREFIX}.shell`, input: { command: "a" } } },
             { permission: { id: "c1" } },
             { mcpCall: { tool: "shell", input: { command: "a" } } },
-            { afterMs: 2_000 },
+            { afterMs: 5_000 },
           ],
         ],
       },
@@ -303,17 +500,113 @@ describe("the reply limit", () => {
       },
     )
     try {
-      const turn = h.driveLive({ prompt: userPrompt("run it"), tools: [shellTool] })
+      const turn = h.driveLive({ prompt: userPrompt("run it"), tools: [SHELL] })
       const call = await waitFor(() => toolCalls(turn.parts).find((part) => part.toolCallId.includes("-host-")))
-      h.sessions.toolCalled({ sessionID: SESSION, toolCallId: call.toolCallId })
-      h.sessions.toolSettled({
-        sessionID: SESSION,
-        toolCallId: call.toolCallId,
-        content: [{ type: "text", text: "Command is running in the background (shell ID: sh_1)." }],
-        metadata: { shellID: "sh_1", status: "running", truncated: false },
-      })
+      movedToBackground(h, call.toolCallId, "sh_1")
       const result = await turn.done
       await failedSilently(result, h)
+    } finally {
+      await h.dispose()
+    }
+  }, 15_000)
+
+  test("a list of two background commands keeps the clock paused until Vibe is answered", async () => {
+    const calls = [
+      { tool: "shell", input: { command: "a" } },
+      { tool: "shell", input: { command: "b" } },
+    ]
+    const h = harness(
+      {
+        turns: [
+          [
+            { call: { id: "list", tool: `${BRIDGE_PREFIX}.parallel`, input: { calls } } },
+            { permission: { id: "list" } },
+            { mcpCall: { tool: "parallel", input: { calls } } },
+          ],
+        ],
+      },
+      {
+        hostTools: [],
+        timeouts: { reply: 800 },
+        backgroundAfterMs: 30_000,
+        parallelGraceMs: 30_000,
+        toolEventWaitMs: 30_000,
+      },
+    )
+    try {
+      const turn = h.driveLive({ prompt: userPrompt("run both"), tools: [SHELL] })
+      const hostCalls = await waitFor(() =>
+        toolCalls(turn.parts).filter((part) => part.toolCallId.includes("-host-")).length === 2
+          ? toolCalls(turn.parts).filter((part) => part.toolCallId.includes("-host-"))
+          : undefined,
+      )
+      movedToBackground(h, hostCalls[0]!.toolCallId, "sh_A")
+      movedToBackground(h, hostCalls[1]!.toolCallId, "sh_B")
+      await stillWaiting(h, turn.done, 1_800)
+      commandCompleted(h, "sh_A")
+      commandCompleted(h, "sh_B")
+      const result = await turn.done
+      expect(result.error).toBeUndefined()
+      expect(h.prompts()).toHaveLength(1)
+      expect(h.entries("mcp-result")).toHaveLength(1)
+    } finally {
+      await h.dispose()
+    }
+  }, 20_000)
+
+  test("a steer does not disarm the limit, and the next message works", async () => {
+    const h = harness(
+      { turns: [[{ text: "working" }, { afterMs: 3_000 }], [{ text: "done" }]], onCancel: "hang" },
+      { timeouts: { reply: 1_000 } },
+    )
+    try {
+      const turn = h.settle({ prompt: userPrompt("go") })
+      await promptSent(h)
+      h.sessions.inboxEvent("session.inbox.enqueued", {
+        sessionID: SESSION,
+        inboxID: "in_1",
+        item: { type: "user", delivery: "steer", payload: {} },
+      })
+      await waitFor(() => h.entries("cancel")[0])
+      await waitFor(() => (h.events.some((entry) => entry.event === "turn.silent") ? true : undefined), 4_000)
+      const first = await turn
+      expect(failure(first)).toBe(silent(1))
+      expect(await waitFor(() => (running() === 0 ? true : undefined))).toBe(true)
+      const second = await h.settle({ prompt: conversation("go", "and this") })
+      expect(second.error).toBeUndefined()
+      expect(text(second.parts)).toContain("done")
+    } finally {
+      await h.dispose()
+    }
+  }, 20_000)
+
+  test("a long sleep does not trip the limit, and the silence after it does", async () => {
+    const clock = testClock()
+    const h = harness(
+      { turns: [[{ afterMs: 30_000 }]], silent: true },
+      { timeouts: { reply: 5_000 }, clock: clock.clock },
+    )
+    try {
+      const turn = h.settle({ prompt: userPrompt("go") })
+      await promptSent(h)
+      let done = false
+      void turn.then(() => {
+        done = true
+      })
+      // One hour asleep: the tick after it counts as two seconds of the five.
+      clock.advance(3_600_000)
+      expect(done).toBe(false)
+      expect(h.events.some((entry) => entry.event === "turn.silent")).toBe(false)
+      // Three more seconds of real silence reach the limit.
+      clock.advance(1_000)
+      clock.advance(1_000)
+      expect(done).toBe(false)
+      clock.advance(1_000)
+      await waitFor(() => (h.events.some((entry) => entry.event === "turn.silent") ? true : undefined), 1_000)
+      const result = await turn
+      expect(failure(result)).toBe(silent(5))
+      expect(await waitFor(() => (running() === 0 ? true : undefined))).toBe(true)
+      expect(h.prompts()).toHaveLength(1)
     } finally {
       await h.dispose()
     }

@@ -50,13 +50,33 @@ export interface Clock {
   every(ms: number, tick: () => void): () => void
 }
 
-const HOST_CLOCK: Clock = {
+export const HOST_CLOCK: Clock = {
   now: Date.now,
   every: (ms, tick) => {
     const timer = setInterval(tick, ms)
     timer.unref?.()
     return () => clearInterval(timer)
   },
+}
+
+/** One gap's awake time: the clock's reading and how much of the gap a limit counted or skipped. */
+interface Awake {
+  readonly now: number
+  readonly counted: number
+  readonly skipped: number
+}
+
+/**
+ * The time awake from `last` to `clock.now()` (§3.1): one gap counts for at most `cap`
+ * milliseconds, so the time asleep between two ticks is not a limit's. `skipped` is the rest
+ * of the gap; a clock set back gives none.
+ */
+export function awakeBetween(clock: Clock, last: number, cap: number): Awake {
+  const now = clock.now()
+  // A clock set back gives a negative difference, which would push the limit out.
+  const gap = Math.max(0, now - last)
+  const counted = Math.min(gap, cap)
+  return { now, counted, skipped: gap - counted }
 }
 
 /** A step that used more than half of its limit, in milliseconds. */
@@ -85,10 +105,9 @@ export function bounded<T>(
   let spent = 0
   let over = false
   const count = () => {
-    const now = clock.now()
-    // A clock set back gives a negative difference, which would push the limit out.
-    spent += Math.max(0, Math.min(now - last, 2 * every))
+    const { now, counted } = awakeBetween(clock, last, 2 * every)
     last = now
+    spent += counted
     return spent
   }
   return new Promise<T>((resolve, reject) => {
