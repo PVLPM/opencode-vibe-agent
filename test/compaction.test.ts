@@ -6,11 +6,15 @@
 // about what actually crossed the ACP wire.
 
 import { describe, expect, test } from "bun:test"
+import { writeFileSync } from "node:fs"
+import { join } from "node:path"
 import { Effect, Fiber } from "effect"
 import { compactSummary } from "../src/acp/compaction.ts"
 import { STORAGE_SESSION } from "../src/config.ts"
 import { NOTICE } from "../src/model/prompt.ts"
 import { COMPACTION_EMPTY_NOTICE, compactionAnswer } from "../src/plugin.ts"
+import { running } from "../src/runtime/process.ts"
+import { StepTimeout } from "../src/timeouts.ts"
 import { conversation, harness, parts, text, userPrompt, waitFor, type Harness, withoutNote } from "./lib/harness.ts"
 
 /** One request message as the `compaction` hook carries it: a role and its content. */
@@ -143,6 +147,7 @@ async function interrupted(h: Harness): Promise<HookEvent> {
 
 /** The row this plugin wrote for the session: what the case reads back out of it. */
 interface StoredRow {
+  readonly vibeSessionId?: string
   readonly seen?: { readonly count?: number }
   readonly messages?: number
 }
@@ -151,6 +156,28 @@ function stored(h: Harness): StoredRow | undefined {
   // SAFETY: the row is this plugin's own, written by `rowOf` through the same storage the
   // harness holds; every writer builds it from that shape.
   return h.storage.values.get(STORAGE_SESSION + "session-1") as StoredRow | undefined
+}
+
+/** Every `vibe-acp` this registry spawned, counted as it spawns rather than once it has booted. */
+const children = (h: Harness): number => {
+  let count = 0
+  for (const note of h.events) if (note.event === "child.started" || note.event === "child.warmed") count += 1
+  return count
+}
+
+const requests = (h: Harness, method: string) => h.entries("recv").filter(({ method: sent }) => sent === method)
+
+/** What a failed turn said, when its error was an `Error`. */
+const failure = (result: { error?: unknown }) => (result.error instanceof Error ? result.error.message : undefined)
+
+/** Tight limit for a request known to hang once the child has booted. */
+const TIGHT = 500
+/** Room for a request that is not hung, however loaded the machine is. */
+const ROOM = 60_000
+
+/** What the next child of this harness reads. */
+function rescript(h: Harness, script: unknown): void {
+  writeFileSync(join(h.dir, "script.json"), JSON.stringify(script), "utf8")
 }
 
 /**
@@ -471,6 +498,44 @@ describe("answering the compaction", () => {
     expect(h.events.some((entry) => entry.event === "session.compacted")).toBe(false)
     await h.dispose()
   })
+
+  test("a `/compact` past the `compact` limit answers as a failed compaction and keeps the session", async () => {
+    let compactions = 0
+    const h = harness(
+      { hangOnce: ["session/prompt=/compact"], turns: [[{ text: "a" }], [{ text: "b" }]] },
+      {
+        limit: (step) => {
+          if (step !== "compact") return undefined
+          compactions += 1
+          return compactions === 1 ? TIGHT : undefined
+        },
+      },
+    )
+    await h.drive({ prompt: userPrompt("one") })
+    const id = stored(h)?.vibeSessionId
+    expect(id).toBeString()
+
+    const event = await compacted(h, said("one"))
+    // The existing failed-compaction answer: the request's own fallback summary, and the timeout detail.
+    expect(event.result?.summary).toBe(compactSummary(said("one")))
+    expect(h.events.find((entry) => entry.event === "session.compact.failed")?.data?.reason).toBe(
+      'vibe-agent: Vibe did not finish the "compact" step within 0.5 s, so its process was ended. ' +
+        'Set "timeouts.compact" in vibe-agent.json to change the limit.',
+    )
+    expect(h.events.some((entry) => entry.event === "session.compacted")).toBe(false)
+    expect(stored(h)?.vibeSessionId).toBe(id!)
+    expect(await waitFor(() => (running() === 0 ? true : undefined))).toBe(true)
+
+    // The saved session is loaded in the new child, not replaced.
+    const next = await h.settle({ prompt: conversation(CHECKPOINT, "two") })
+    expect(next.error).toBeUndefined()
+    expect(text(next.parts)).toBe("b")
+    expect(children(h)).toBe(2)
+    expect(requests(h, "session/new")).toHaveLength(1)
+    expect(requests(h, "session/load")).toMatchObject([{ sessionId: id }])
+    expect(stored(h)?.vibeSessionId).toBe(id!)
+    await h.dispose()
+  }, 30_000)
   // Two ways a runtime can finish without a usable summary: it omits the completed update,
   // or sends one with no content. Both compact Vibe and both must not be compacted again.
   test.each([
@@ -668,6 +733,89 @@ describe("lineage after a host compaction", () => {
     expect(stored).not.toContain("trombone")
     await h.dispose()
   })
+})
+
+describe("a mirror over the compact limit", () => {
+  test("restarts once, skips the second /compact and sends the message once", async () => {
+    const h = harness(
+      { hang: ["session/prompt=/compact"], turns: [[{ text: "a" }], [{ text: "b" }]] },
+      { compaction: false, limit: (step) => (step === "compact" ? TIGHT : undefined) },
+    )
+    await h.drive({ prompt: userPrompt("one") })
+    // The hook records the checkpoint without compacting Vibe, so the next turn mirrors it.
+    await compacted(h, said("one"))
+    const id = stored(h)?.vibeSessionId
+
+    const result = await h.settle({ prompt: conversation(CHECKPOINT, "two") })
+    expect(result.error).toBeUndefined()
+    expect(text(result.parts)).toBe("b")
+    // The first child, whose `/compact` timed out, and the retry that sends the ask.
+    expect(children(h)).toBe(2)
+    expect(h.events.filter((entry) => entry.event === "step.restart")).toMatchObject([
+      { data: { step: "compact" } },
+    ])
+    // The mirror was sent once: the restarted child sends only the message, never a second `/compact`.
+    const prompts = h.prompts()
+    expect(prompts.filter((prompt) => prompt === "/compact")).toHaveLength(1)
+    expect(prompts.filter((prompt) => prompt.includes("two"))).toHaveLength(1)
+    expect(withoutNote(prompts.at(-1))).toBe("<user>\ntwo\n</user>")
+    expect(requests(h, "session/new")).toHaveLength(1)
+    expect(requests(h, "session/load")).toMatchObject([{ sessionId: id }])
+    await h.dispose()
+  }, 30_000)
+
+  test("after a restart fails the message unsent, and the same checkpoint is not mirrored again", async () => {
+    let loads = 0
+    const h = harness(
+      { turns: [[{ text: "a" }], [{ text: "b" }]] },
+      {
+        compaction: false,
+        limit: (step) => {
+          if (step === "compact") return TIGHT
+          if (step === "load") {
+            loads += 1
+            return loads === 1 ? TIGHT : ROOM
+          }
+          return undefined
+        },
+      },
+    )
+    await h.drive({ prompt: userPrompt("one") })
+    await compacted(h, said("one"))
+    const id = stored(h)?.vibeSessionId
+    // End the first child so the checkpoint turn has to load the saved session. Its load
+    // hangs once; the retry then meets the mirror's `/compact`, which hangs too.
+    expect(await h.sessions.reconnect("session-1")).toBe("ready")
+    rescript(h, {
+      turns: [[{ text: "a" }], [{ text: "b" }]],
+      hangOnce: ["session/load"],
+      hang: ["session/prompt=/compact"],
+    })
+
+    const failed = await h.settle({ prompt: conversation(CHECKPOINT, "two") })
+    expect(failed.error).toBeInstanceOf(StepTimeout)
+    expect(failed.error instanceof StepTimeout ? failed.error.step : undefined).toBe("compact")
+    expect(failure(failed)).toBe(
+      "vibe-agent: compacting the conversation took longer than 0.5 s, after loading the saved session took " +
+        'longer than 0.5 s, so your message was not sent. Send it again, or change "timeouts.compact" in ' +
+        "vibe-agent.json.",
+    )
+    expect(children(h)).toBe(3)
+    // One `/compact` (the mirror that timed out), and the message itself never left.
+    expect(h.prompts().filter((prompt) => prompt === "/compact")).toHaveLength(1)
+    expect(h.prompts().filter((prompt) => prompt.includes("two"))).toHaveLength(0)
+    expect(stored(h)?.vibeSessionId).toBe(id!)
+
+    // The checkpoint is still the head of the lineage: retrying it skips the mirror that
+    // already timed out in this process and sends the message on the next child.
+    const retry = await h.settle({ prompt: conversation(CHECKPOINT, "two") })
+    expect(failure(retry)).toBeUndefined()
+    expect(text(retry.parts)).toBe("b")
+    expect(children(h)).toBe(4)
+    expect(h.prompts().filter((prompt) => prompt === "/compact")).toHaveLength(1)
+    expect(withoutNote(h.prompts().at(-1))).toBe("<user>\ntwo\n</user>")
+    await h.dispose()
+  }, 30_000)
 })
 
 describe("branching after a host compaction", () => {

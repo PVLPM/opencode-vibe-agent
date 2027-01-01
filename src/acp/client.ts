@@ -598,6 +598,11 @@ export class AcpClient {
     return this.request("session/prompt", { sessionId, prompt: content })
   }
 
+  /** Sends `/compact` held to the `compact` step's limit (§3.1, §3.3). */
+  async compact(sessionId: string, content: ReadonlyArray<Record<string, unknown>>): Promise<PromptResponse> {
+    return this.within("compact", () => this.prompt(sessionId, content))
+  }
+
   /**
    * `_account/read`: the official extension, called before the first prompt and after a turn (§5).
    * The `_` is ACP's extension prefix, not part of the name Vibe matches.

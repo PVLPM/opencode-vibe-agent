@@ -25,7 +25,7 @@ export type TimeoutKey = keyof typeof DEFAULTS
 export const TIMEOUT_DEFAULTS: Readonly<Record<TimeoutKey, number>> = DEFAULTS
 
 /** The limits that bound a request to Vibe; each request names one (§3.1). */
-export type StepKey = Extract<TimeoutKey, "start" | "load" | "settings" | "history" | "discovery">
+export type StepKey = Extract<TimeoutKey, "start" | "load" | "settings" | "history" | "discovery" | "compact">
 
 /** A step Vibe did not finish in time. Its request may still be running, so its child is ended. */
 export class StepTimeout extends Error {

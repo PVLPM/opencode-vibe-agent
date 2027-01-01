@@ -108,13 +108,17 @@ also finds processes by id, so if Vibe has already exited and Windows has reused
 | `settings` | 60 | one change of model, level or mode, including its save retries |
 | `history` | 120 | one undo, fork or close request |
 | `discovery` | 600 | one whole model discovery |
+| `compact` | 0 | one `/compact`, from OpenCode's compaction hook or the mirror of a host compaction |
 
 A step that reaches its limit ends that `vibe-acp` process, because the request may still be running in it. While a
-message is being prepared, a `start`, `load` or `settings` step is then tried once more in a new process, and the message
-is sent once. If a limit is reached again, the message is not sent and fails with an error that names the step and the
-setting. The saved Vibe session is kept. A discovery that reaches its limit keeps the models already listed. The load
-an undo or fork needs is not tried again; a limit there ends like one Vibe refuses: the conversation continues in a new
-Vibe session with the history OpenCode shows.
+message is being prepared, a `start`, `load`, `settings` or `compact` limit is then followed by one new attempt in a new
+process, and the message is sent once. The `/compact` that mirrors an OpenCode compaction is not sent again on that
+retry, and a checkpoint whose mirror reached the limit is not mirrored again until the plugin restarts. If a limit is
+reached again, the message is not sent and fails with an error that names the step and the setting. The saved Vibe
+session is kept. A `/compact` that OpenCode's compaction hook sends answers with the plugin's fallback summary instead,
+and the next turn loads the saved session in a new process. A discovery that reaches its limit keeps the models already
+listed. The load an undo or fork needs is not tried again; a limit there ends like one Vibe refuses: the conversation
+continues in a new Vibe session with the history OpenCode shows.
 
 Time the computer spends asleep does not count. A reply has no limit.
 

@@ -203,16 +203,18 @@ running.
   | `settings` | one `session/set_config_option`, with all its save retries |
   | `history` | `_rewind/to`, `session/fork`, `session/close` |
   | `discovery` | everything one model discovery sends, under a single limit (§3.7) |
+  | `compact` | one `session/prompt` carrying `/compact`, from the compaction hook or the mirror (§3.3) |
 
-- `session/prompt`, `/compact` included, is not bounded. `_account/read` keeps its own 10 s (§5).
+- A `session/prompt` other than `/compact` is not bounded. `_account/read` keeps its own 10 s (§5).
 - A step that is not answered in time may still be running, so the child is ended. A timed-out `session/load` is never
   read as a session Vibe will not open, so no replacement session is started for it and the stored row keeps its Vibe
   session id. An undo is the exception: any step that reaches its limit there fails it, and the next turn starts a new
   session with the history OpenCode shows.
-- A `start`, `load` or `settings` limit reached while a message is prepared restarts once: the child is ended and the
-  same message, which Vibe has not received, is prepared again in a new one. A message has one such restart, whichever
-  step timed out. A second limit fails it with an error that names the step and its setting. The restart is separate
-  from the seed of *Reopening a session*, which a message also has at most once.
+- A `start`, `load`, `settings` or `compact` limit reached while a message is prepared restarts once: the child is
+  ended and the same message, which Vibe has not received, is prepared again in a new one. A message has one such
+  restart, whichever step timed out. A second limit fails it with an error that names the step and its setting. A
+  timed-out mirror is not sent again by that restart and its checkpoint is not mirrored again in this process (§3.3).
+  The restart is separate from the seed of *Reopening a session*, which a message also has at most once.
 - The restart waits for the teardown. A child that cannot be confirmed gone is not replaced (§3.5), and a stopped or
   closed session or a plugin shutting down gets no second attempt.
 - A Vibe session created for that message has received no prompt, so it is forgotten with its child and another is
@@ -323,8 +325,9 @@ The `compaction` hook answers before OpenCode builds a model request:
 - A running or queued turn, an undo still owed, a failed or interrupted `/compact`, one without text, and a runtime
   whose version did not parse get a deterministic fallback instead: the first ask, the latest asks and any earlier
   checkpoint's summary, all bounded. No history is lost, and a compaction without text raises one warning.
-- There is no deadline on `/compact`. An interrupted hook sends `session/cancel` and answers once the prompt settles or
-  the child is retired. A summary that arrived before the interrupt is still used.
+- A `/compact` past the `compact` limit ends the child and is answered like a failed compaction, with the fallback
+  summary; the next turn loads the saved session in a new child (§3.1). An interrupted hook sends `session/cancel` and
+  answers once the prompt settles or the child is retired. A summary that arrived before the interrupt is still used.
 
 OpenCode also runs the hook in the background to prepare a summary early, and the hook cannot tell the two apart. The
 plugin keeps the last summary with the messages it covered:
@@ -336,7 +339,9 @@ plugin keeps the last summary with the messages it covered:
 
 A checkpoint the hook did not serve through Vibe is mirrored on the next turn: `/compact` is sent once before the
 prompt, while Vibe still holds the history the checkpoint describes. If Vibe refuses it, the turn after that tries
-again.
+again. A mirror past the `compact` limit ends the child and uses the message's one restart (§3.1): the restarted child
+sends the message without a second `/compact`, and the same checkpoint is not mirrored again in this process. If that
+restart was already used, the message fails unsent.
 
 #### Vibe compacts by itself
 
@@ -526,8 +531,8 @@ reported, because OpenCode has one `tokens` object per message.
   the session is already on, which loads the remote catalogue without changing the setting. If the runtime names no
   current model, the first advertised one is selected.
 - Models that list their levels in `_meta.thinking_levels` need no further write. For any other, discovery selects the
-  model, reads its levels, and afterwards restores the original model. A refused restore logs `discovery.restore`. A
-  host abort can prevent the restore.
+  model, reads its levels, and afterwards restores the original model. A refused restore logs `discovery.restore`
+  naming that model, which before 3.2.5 stays written as the user's default. A host abort can prevent the restore.
 
 #### Refreshing
 

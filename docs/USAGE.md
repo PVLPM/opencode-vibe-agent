@@ -131,8 +131,8 @@ Neither needs a second model. The plugin titles a session from its first message
 renamed the session.
 
 When OpenCode compacts, automatically or with `/compact`, Vibe writes the summary. If Vibe cannot, for example because a
-turn is running, the plugin stores a short summary of the opening request and the latest ones. If you set
-`agents.title.model`, that model writes the titles.
+turn is running or `/compact` reaches its time limit, the plugin stores a short summary of the opening request and the
+latest ones. If you set `agents.title.model`, that model writes the titles.
 
 Vibe also compacts its own session when its context fills up. OpenCode's history does not change when that happens.
 

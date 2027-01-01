@@ -895,6 +895,12 @@ interface Entry {
    */
   mirrored?: string
   /**
+   * The checkpoint whose mirror reached the `compact` limit in this process (§3.3). The
+   * mirror is not tried again for it: every message that opens with it would wait out the
+   * limit. Memory only; Vibe's history stays uncompacted until a later checkpoint.
+   */
+  mirrorTimedOut?: string
+  /**
    * The in-flight `/compact` whose updates the registry is reading (§3.3). Present only
    * while a compaction hook is waiting; its updates never enter a turn's stream.
    */
@@ -2219,7 +2225,7 @@ export class Sessions {
     }
     signal?.addEventListener("abort", cancel, { once: true })
     if (signal?.aborted) cancel()
-    const prompt = client.prompt(sessionId, content(COMPACT_COMMAND))
+    const prompt = client.compact(sessionId, content(COMPACT_COMMAND))
     try {
       try {
         const first = await Promise.race([
@@ -3394,7 +3400,11 @@ export class Sessions {
       // Vibe compacts once per checkpoint, and only in the session that has one to mirror.
       // A `/compact` the compaction hook already ran for this very checkpoint is that
       // once: the summary the host stored came from it, so the turn must not repeat it.
-      mirror: continues && entry.mirrored !== opening && entry.compactedSeen === undefined,
+      mirror:
+        continues &&
+        entry.mirrored !== opening &&
+        entry.mirrorTimedOut !== opening &&
+        entry.compactedSeen === undefined,
       behind: continues && witnessed !== undefined ? witnessed.users : [],
     }
 
@@ -4021,11 +4031,13 @@ export class Sessions {
    * not serve leaves Vibe's history uncompacted, so this asks for the compaction and nothing
    * more. The summary OpenCode stores is its own; Vibe's is Vibe's. A prompt it refuses costs
    * the mirror and not the turn: the session still holds its history, and the next prompt
-   * answers from it.
+   * answers from it. A `/compact` past the compact limit ends the child and takes the
+   * message's one restart (§3.1), which sends the message without a second mirror; the same
+   * checkpoint is not mirrored again in this process.
    */
   private async mirror(client: AcpClient, entry: Entry, sessionId: string, checkpoint: string | undefined): Promise<void> {
     try {
-      await client.prompt(sessionId, content(COMPACT_COMMAND))
+      await client.compact(sessionId, content(COMPACT_COMMAND))
       // Recorded once Vibe took the command, and only then: a refusal that marked the
       // checkpoint done would leave a session that was never compacted standing as one that
       // was, for as long as the host kept showing that checkpoint.
@@ -4034,6 +4046,10 @@ export class Sessions {
       this.vibeCompacted(entry)
       this.note("session.compacted", { sessionID: entry.sessionID })
     } catch (error) {
+      if (error instanceof StepTimeout) {
+        entry.mirrorTimedOut = checkpoint
+        throw error
+      }
       this.note("session.compact.failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
     }
   }
@@ -4068,10 +4084,6 @@ export class Sessions {
       const ready = await this.prepared(entry, live, input, plan)
       const { client, opened, options } = ready
       plan = ready.plan
-      // The mirror of the host's own compaction (§3.3): Vibe compacts the session before
-      // this prompt, so what answers is a session that survives the checkpoint instead of
-      // one rebuilding its context from the host's summary.
-      if (plan.mirror) await this.mirror(client, entry, opened.sessionId, plan.all[0])
       this.attested(entry, options, input)
       // What is still undelivered is derived here, not in `turn`: `confirm` can move
       // the delivered count after that plan was made. A checkpoint stands for every message
@@ -4374,9 +4386,11 @@ export class Sessions {
   }
 
   /**
-   * Everything a prompt needs first: the child, its Vibe session, the bridge, the settings and
-   * the account gate. A start, load or settings step past its limit ends the child and this is
-   * run once more (§3.1). Nothing has been sent yet, so running it again repeats no prompt.
+   * Everything a prompt needs first: the child, its Vibe session, the bridge, the settings,
+   * the account gate and the mirror of a host compaction. A start, load, settings or compact
+   * step past its limit ends the child and this is run once more (§3.1). The only prompt sent
+   * here is the mirror, and a mirror that timed out is not sent again, so running this again
+   * repeats no prompt.
    */
   private async prepared(
     entry: Entry,
@@ -4444,9 +4458,16 @@ export class Sessions {
         // A turn stopped during that read is over, and has no refusal to report.
         if (live.fenced.value) throw cancelled()
         this.guard(entry)
+        // The mirror of the host's own compaction (§3.3): Vibe compacts the session before
+        // this prompt, so what answers is a session that survives the checkpoint instead of
+        // one rebuilding its context from the host's summary.
+        if (plan.mirror) await this.mirror(client, entry, opened.sessionId, plan.all[0])
         return { client, opened, options, plan }
       } catch (error) {
         if (!(error instanceof StepTimeout) || !(error.step in RESTARTED_STEPS)) throw error
+        // A mirror that timed out is not sent again: the retry prepares the same message
+        // without it (§3.3).
+        if (error.step === "compact") plan = { ...plan, mirror: false }
         // A session made for this message has received no prompt, and Vibe may not reopen
         // one: the next attempt, or the next message, makes its own.
         if (saved === undefined) {
@@ -7680,6 +7701,7 @@ const RESTARTED_STEPS: Partial<Record<StepKey, string>> = {
   start: "starting Vibe",
   load: "loading the saved session",
   settings: "changing a setting",
+  compact: "compacting the conversation",
 }
 
 /** What a message fails with once its one restart also reached a limit. */

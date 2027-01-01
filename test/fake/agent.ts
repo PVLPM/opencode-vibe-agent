@@ -637,8 +637,9 @@ interface Script {
   readonly mcpDescriptorCache?: boolean
   readonly stallInitializeMs?: number
   /**
-   * Requests never answered: a method name, or `session/set_config_option=<value>` for one
-   * value. `hangOnce` is the same for the first child of the state directory only.
+   * Requests never answered: a method name, `session/set_config_option=<value>` for one
+   * value, or `session/prompt=<command>` for a command a prompt runs. `hangOnce` is the same
+   * for the first child of the state directory only.
    */
   readonly hang?: readonly string[]
   readonly hangOnce?: readonly string[]
@@ -820,6 +821,18 @@ function commandLine(text: string): string | undefined {
   const trimmed = text.trim()
   const name = /^\/(\S+)(?:\s[^\n]*)?$/.exec(trimmed)?.[1]?.toLowerCase()
   return name !== undefined && COMMANDS.has(name) ? trimmed : undefined
+}
+
+/** The text of an ACP prompt, joined from its text blocks. */
+function promptText(prompt: unknown): string {
+  let text = ""
+  if (Array.isArray(prompt)) {
+    for (const block of prompt) {
+      const piece = (block as { text?: string }).text
+      if (piece !== undefined) text += piece
+    }
+  }
+  return text
 }
 
 /** One user message this fixture accepted: what the runtime journals, and what it replays. */
@@ -1455,8 +1468,16 @@ async function handle(line: string): Promise<void> {
     return
   }
 
-  if (hung(method, String(params.value))) {
-    log({ ev: "recv", method, value: params.value, hung: true })
+  // A prompt hangs by the command it runs, so `/compact` can be held while an ordinary
+  // message is answered; the logged prompt keeps it in the harness's prompt list.
+  const hangValue =
+    method === "session/prompt" ? (commandLine(promptText(params.prompt)) ?? "") : String(params.value)
+  if (hung(method, hangValue)) {
+    log(
+      method === "session/prompt"
+        ? { ev: "recv", method, sessionId: params.sessionId, prompt: params.prompt, value: hangValue, hung: true }
+        : { ev: "recv", method, value: params.value, hung: true },
+    )
     return
   }
   const wait = script.delayMs?.[method ?? ""]
@@ -1745,10 +1766,8 @@ async function handle(line: string): Promise<void> {
       const sessionId = String(params.sessionId)
       log({ ev: "recv", method, sessionId, prompt: params.prompt })
       const prompt = counter("prompt-index")
-      const text = (params.prompt as ReadonlyArray<{ text?: string }> | undefined)
-        ?.map((block) => block.text ?? "")
-        .join("")
-      const command = commandLine(text ?? "")
+      const text = promptText(params.prompt)
+      const command = commandLine(text)
       // Claimed before the echo: a prompt that reaches the model owns its scripted turn
       // even while this fixture is still holding the acceptance it would stream, which is
       // what a child killed inside that window must not shift for the one behind it.
