@@ -29,6 +29,8 @@ import {
   type HarnessOptions,
 } from "./lib/harness.ts"
 
+const WINDOWS = process.platform === "win32"
+
 const ROOM = 60_000
 /** For a hung request on a child that is still booting. */
 const BOOT = 3_000
@@ -351,7 +353,8 @@ describe("nothing is restarted once the turn is over", () => {
   }, 30_000)
 })
 
-describe("the containment rule holds for the restart", () => {
+// Windows only: the fake job is what cannot confirm the exit, and a POSIX stop asks no job.
+describe.skipIf(!WINDOWS)("the containment rule holds for the restart", () => {
   test.each(["a spawned child", "the spare"])("%s that cannot be confirmed gone is not replaced", async (which) => {
     let stuck = true
     const job = { active: () => (stuck ? 2 : 0), terminate: () => {}, close: () => {} }
