@@ -384,4 +384,41 @@ describe("discovery is one step, whatever it asks", () => {
       writes.mockRestore()
     }
   }, 30_000)
+
+  test("the limit passing while the restore runs names the model and ends the child", async () => {
+    const models = [
+      { id: "m1", name: "One", thinking: ["low"] },
+      { id: "m2", name: "Two", thinking: ["low"] },
+    ]
+    const real = AcpClient.prototype.setConfigOption
+    let writes = 0
+    let restoring = false
+    const spy = spyOn(AcpClient.prototype, "setConfigOption").mockImplementation(function (
+      this: AcpClient,
+      ...args: Parameters<typeof real>
+    ) {
+      writes += 1
+      if (writes === 3) {
+        restoring = true
+        return new Promise<never>(() => {})
+      }
+      return real.apply(this, args)
+    })
+    try {
+      const pending = discovery({ models, initialModels: ["m1"] }, 2_000)
+      await waitFor(() => (restoring ? true : undefined))
+      const { error, log } = await pending
+      expect(error).toBeInstanceOf(StepTimeout)
+      expect(error).toHaveProperty(
+        "message",
+        "vibe-agent: the discovery session could not be returned to m1 (discovery reached its limit). " +
+          'vibe-agent: Vibe did not finish the "discovery" step within 2 s, so its process was ended. ' +
+          'Set "timeouts.discovery" in vibe-agent.json to change the limit.',
+      )
+      expect(log).toContain('"value":"m2"')
+      expect(await waitFor(() => (running() === 0 ? true : undefined))).toBe(true)
+    } finally {
+      spy.mockRestore()
+    }
+  }, 30_000)
 })
