@@ -114,7 +114,8 @@ const none = () => waitFor(() => (running() === 0 ? true : undefined))
 
 const message = (words: string, seconds: number, step: StepKey) =>
   `vibe-agent: ${words} took longer than ${seconds} s, twice, so your message was not sent. ` +
-  `Send it again, or change "timeouts.${step}" in vibe-agent.json.`
+  `It goes to Vibe together with your next message: write "continue" to go on, or change "timeouts.${step}" in ` +
+  "vibe-agent.json."
 
 /** One delivered turn, whose child is then ended so the next message has to load the session. */
 async function saved(options: HarnessOptions = {}): Promise<Harness> {
@@ -239,11 +240,49 @@ describe("a second limit fails the message", () => {
     const result = await h.settle({ prompt: userPrompt("one") })
     expect(failure(result)).toBe(
       "vibe-agent: changing a setting took longer than 0.5 s, after starting Vibe took longer than 3 s, so your " +
-        'message was not sent. Send it again, or change "timeouts.settings" in vibe-agent.json.',
+        'message was not sent. It goes to Vibe together with your next message: write "continue" to go on, or ' +
+        'change "timeouts.settings" in vibe-agent.json.',
     )
     expect(children(h)).toBe(2)
     expect(h.prompts()).toHaveLength(0)
     await h.dispose()
+  }, 30_000)
+
+  test("a later message a second limit failed is sent with the next one, once", async () => {
+    const limit = limits()
+    const h = await saved({ limit })
+    try {
+      limit.set({ load: [TIGHT] })
+      rescript(h, { hang: ["session/load"] })
+      const failed = await h.settle({ prompt: conversation("one", "two") })
+      expect(failure(failed)).toBe(message("loading the saved session", 0.5, "load"))
+      limit.set({})
+      rescript(h, {})
+      const next = await h.settle({ prompt: conversation("one", "two", "three") })
+      expect(next.error).toBeUndefined()
+      expect(h.prompts()).toHaveLength(2)
+      expect(withoutNote(h.prompts()[1])).toBe("<user>\ntwo\n</user>\n<user>\nthree\n</user>")
+    } finally {
+      await h.dispose()
+    }
+  }, 30_000)
+
+  test("the first message a second limit failed is sent with the next one, once", async () => {
+    const h = harness({ hang: ["initialize"], turns: TURNS }, { limit: limits({ start: [BOOT] }) })
+    try {
+      const failed = await h.settle({ prompt: userPrompt("one") })
+      expect(failure(failed)).toBe(message("starting Vibe", 3, "start"))
+      expect(h.prompts()).toHaveLength(0)
+      rescript(h, {})
+      const next = await h.settle({ prompt: conversation("one", "two") })
+      expect(next.error).toBeUndefined()
+      expect(h.prompts()).toHaveLength(1)
+      expect(withoutNote(h.prompts()[0])).toBe(
+        "<opencode-transcript>\n<user>\none\n</user>\n<user>\ntwo\n</user>\n</opencode-transcript>",
+      )
+    } finally {
+      await h.dispose()
+    }
   }, 30_000)
 })
 

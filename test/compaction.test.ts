@@ -832,8 +832,8 @@ describe("a mirror over the compact limit", () => {
     expect(failed.error instanceof StepTimeout ? failed.error.step : undefined).toBe("compact")
     expect(failure(failed)).toBe(
       "vibe-agent: compacting the conversation took longer than 0.5 s, after loading the saved session took " +
-        'longer than 0.5 s, so your message was not sent. Send it again, or change "timeouts.compact" in ' +
-        "vibe-agent.json.",
+        'longer than 0.5 s, so your message was not sent. It goes to Vibe together with your next message: write ' +
+        '"continue" to go on, or change "timeouts.compact" in vibe-agent.json.',
     )
     expect(children(h)).toBe(3)
     // One `/compact` (the mirror that timed out), and the message itself never left.

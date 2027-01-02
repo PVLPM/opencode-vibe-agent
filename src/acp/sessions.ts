@@ -8306,8 +8306,8 @@ function gaveUp(first: StepTimeout, second: StepTimeout): StepTimeout {
   return new StepTimeout(
     second.step,
     second.seconds * 1000,
-    `vibe-agent: ${said}, so your message was not sent. Send it again, or change "timeouts.${second.step}" in ` +
-      "vibe-agent.json.",
+    `vibe-agent: ${said}, so your message was not sent. It goes to Vibe together with your next message: ` +
+    `write "continue" to go on, or change "timeouts.${second.step}" in vibe-agent.json.`,
   )
 }
 
