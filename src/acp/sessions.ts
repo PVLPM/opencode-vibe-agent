@@ -2319,11 +2319,20 @@ export class Sessions {
           // backoff and its trailing updates are read by no capture. A child that ignores
           // the cancel is retired at the containment bound, which is containment alone; the
           // summary that already arrived is still used.
-          if (!(await settles(prompt, this.options.cancelSettleMs ?? CANCEL_SETTLE_MS))) {
-            await this.retire(entry, "immediate")
-          }
+          let timedOut = false
+          void prompt.then(
+            () => undefined,
+            (error) => {
+              timedOut = error instanceof StepTimeout
+            },
+          )
+          const answered = await settles(prompt, this.options.cancelSettleMs ?? CANCEL_SETTLE_MS)
+          if (!answered) await this.retire(entry, "immediate")
           const captured = this.compactedSummary(entry, capture, messages)
           if (captured !== undefined) return captured
+          // A limit or a retirement means the `/compact` may still have finished on disk; a
+          // cancellation Vibe answered in time left the session as it was (§3.2).
+          if (!answered || timedOut) this.forgetSystem(entry, "reopened")
           return { reason: "interrupted" }
         }
       } catch (error) {

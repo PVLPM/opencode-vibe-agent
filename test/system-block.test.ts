@@ -7,9 +7,9 @@
 import { describe, expect, test } from "bun:test"
 import { writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { Effect } from "effect"
+import { Effect, Fiber } from "effect"
 import type { LanguageModelV3FunctionTool, LanguageModelV3Prompt } from "@ai-sdk/provider"
-import { STORAGE_SESSION, VIBE_IDENTITY } from "../src/config.ts"
+import { bridgeNote, STORAGE_SESSION, VIBE_IDENTITY } from "../src/config.ts"
 import { SYSTEM_REPLACES } from "../src/model/prompt.ts"
 import { compactionAnswer } from "../src/plugin.ts"
 import { conversation, harness, text, toolCalls, toolResults, userPrompt, waitFor, type Harness } from "./lib/harness.ts"
@@ -541,6 +541,70 @@ describe("the system block after a Vibe compaction", () => {
     // The retried message carries the block: the mirror that timed out may have dropped it.
     expectBlockResentAfterLimit(h, 2)
     await h.dispose()
+  }, 30_000)
+
+  /** What the host's compaction hook carries, as the plugin reads and answers it. */
+  interface CompactEvent {
+    readonly sessionID: string
+    readonly messages: ReadonlyArray<{
+      readonly role: string
+      readonly content: ReadonlyArray<{ readonly type: "text"; readonly text: string }>
+    }>
+    result?: { summary: string }
+  }
+  interface AbortScript {
+    readonly hangOnce?: readonly string[]
+    readonly compact?: { readonly hold?: boolean; readonly deaf?: boolean }
+  }
+  const aborted: ReadonlyArray<{
+    readonly label: string
+    readonly script: AbortScript
+    readonly options: Parameters<typeof harness>[1]
+    readonly forgotten: boolean
+  }> = [
+    {
+      label: "limit after abort",
+      script: { hangOnce: ["session/prompt=/compact"] },
+      options: { cancelSettleMs: 2_000, limit: compactLimitOnce(300) },
+      forgotten: true,
+    },
+    {
+      label: "retired after abort",
+      script: { compact: { hold: true, deaf: true } },
+      options: { cancelSettleMs: 100 },
+      forgotten: true,
+    },
+    {
+      label: "cancelled in time",
+      script: { compact: { hold: true } },
+      options: { cancelSettleMs: 2_000 },
+      forgotten: false,
+    },
+  ]
+  const NOTE = `${VIBE_IDENTITY}\n${bridgeNote([])}`
+  const BLOCK = `<opencode-system>\n${SYSTEM_REPLACES}\n${NOTE}\n${SYSTEM}\n</opencode-system>`
+  const NEXT = `${BLOCK}\n\n<user>\ntwo\n</user>`
+  test.each(aborted)("an aborted compaction: $label", async ({ script, options, forgotten }) => {
+    const h = harness(
+      { turns: [[{ text: "a" }], [{ text: "b" }]], ...script },
+      options,
+    )
+    try {
+      await h.drive({ prompt: request(SYSTEM, "one"), tools: [] })
+      const event: CompactEvent = {
+        sessionID: "session-1",
+        messages: [{ role: "user", content: [{ type: "text", text: "one" }] }],
+      }
+      const hook = compactionAnswer(h.sessions)(event)
+      const fiber = Effect.runFork(hook)
+      await waitFor(() => (h.prompts().includes("/compact") ? true : undefined))
+      await Effect.runPromise(Fiber.interrupt(fiber))
+      await waitFor(() => (event.result !== undefined ? true : undefined))
+      await h.drive({ prompt: request(SYSTEM, "one", "two"), tools: [] })
+      expect(h.prompts().at(-1)).toBe(forgotten ? NEXT : "<user>\ntwo\n</user>")
+    } finally {
+      await h.dispose()
+    }
   }, 30_000)
 })
 
