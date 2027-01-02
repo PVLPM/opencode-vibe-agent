@@ -12,6 +12,7 @@ import { BRIDGE_PREFIX, STORAGE_SESSION } from "../src/config.ts"
 import { running } from "../src/runtime/process.ts"
 import type { Clock } from "../src/timeouts.ts"
 import {
+  MemoryStorage,
   conversation,
   finish,
   harness,
@@ -23,6 +24,7 @@ import {
   userPrompt,
   waitFor,
   type Harness,
+  type HarnessOptions,
   type Settled,
 } from "./lib/harness.ts"
 
@@ -720,4 +722,79 @@ describe("the reply limit", () => {
       await h.dispose()
     }
   }, 15_000)
+
+  /** One scripted step of the crash helper's turns: the fields its cases use. */
+  interface CrashStep {
+    readonly text?: string
+    readonly exit?: number
+    readonly afterMs?: number
+  }
+  interface CrashScript {
+    readonly staleTurn: { readonly refusals: number | "always" }
+    readonly silent?: boolean
+    readonly turns: ReadonlyArray<ReadonlyArray<CrashStep>>
+  }
+
+  /** A session whose first turn crashed mid-turn, leaving Vibe reporting it as still running. */
+  async function crashed(script: CrashScript, options: HarnessOptions = {}) {
+    const h = harness(script, { storage: new MemoryStorage(), ...options })
+    const first = await h.settle({ prompt: userPrompt("one") })
+    expect(first.error).toBeDefined()
+    await waitFor(() => (h.events.some((event) => event.event === "child.exited") ? true : undefined))
+    return h
+  }
+
+  test("stale-turn recovery longer than the limit succeeds, each refusal restarting the clock", async () => {
+    const h = await crashed(
+      { staleTurn: { refusals: 2 }, turns: [[{ text: "a" }, { exit: 1 }], [{ text: "b" }]] },
+      { timeouts: { reply: 500 } },
+    )
+    try {
+      const second = await h.settle({ prompt: conversation("one", "two") })
+      expect(second.error).toBeUndefined()
+      expect(text(second.parts)).toBe("b")
+      expect(h.events.some((entry) => entry.event === "turn.silent")).toBe(false)
+      const retries = h.events.filter((entry) => entry.event === "turn.orphan_retry")
+      expect(retries.map((entry) => entry.data?.attempt)).toEqual([1, 2, 3])
+      expect(h.entries("stale-refused")).toHaveLength(3)
+      // The message crossed the wire four times and was taken, and journalled, once.
+      expect(h.prompts()).toHaveLength(5)
+      expect(h.prompts().slice(1).every((prompt) => prompt === h.prompts()[1])).toBe(true)
+      const journalled = h.entries("journal").filter((entry) => String(entry.text).includes("two"))
+      expect(journalled).toHaveLength(1)
+    } finally {
+      await h.dispose()
+    }
+  }, 20_000)
+
+  test("a refusal followed by silence on the resend ends the turn at the limit", async () => {
+    const h = await crashed(
+      { staleTurn: { refusals: 3 }, silent: true, turns: [[{ text: "a" }, { exit: 1 }], [{ afterMs: 30_000 }]] },
+      { timeouts: { reply: 1_000 } },
+    )
+    try {
+      const turn = h.settle({ prompt: conversation("one", "two") })
+      let done = false
+      void turn.then(() => {
+        done = true
+      })
+      // The accepted resend is the one that hangs; the limit counts from it, not from the
+      // prompt that left before the recovery.
+      await waitFor(() => (h.prompts().length === 6 ? true : undefined), 5_000)
+      await sleep(600)
+      expect(done).toBe(false)
+      const second = await turn
+      expect(failure(second)).toBe(silent(1))
+      expect(h.entries("stale-refused")).toHaveLength(4)
+      expect(h.events.filter((event) => event.event === "turn.orphan_retry").map((event) => event.data?.attempt)).toEqual([
+        1, 2, 3, 4,
+      ])
+      expect(h.prompts()).toHaveLength(6)
+      expect(await waitFor(() => (running() === 0 ? true : undefined))).toBe(true)
+      await sleep(150)
+      expect(h.prompts()).toHaveLength(6)
+    } finally {
+      await h.dispose()
+    }
+  }, 20_000)
 })

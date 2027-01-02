@@ -632,8 +632,8 @@ interface Call extends AnnouncedCall {
   bridged: boolean
 }
 
-/** What pauses a turn's silence clock: an unanswered call, a permission or a question (§3.1). */
-type QuietHold = Park | { readonly kind: "permission" | "question" }
+/** What pauses a turn's silence clock: an unanswered call, a permission, a question or the stale-turn backoff (§3.1). */
+type QuietHold = Park | { readonly kind: "permission" | "question" | "backoff" }
 
 /** One call's announcement, as the permission relay sees it. */
 interface Live {
@@ -4888,7 +4888,9 @@ export class Sessions {
     } catch (error) {
       // A fenced turn is already being torn down, so its prompt is not resent; any
       // other refusal is what the user has to read.
-      if (live.fenced.value || !turnStillRunning(error)) throw error
+      if (live.fenced.value || live.violation !== undefined || !turnStillRunning(error)) throw error
+      // A refusal is Vibe's answer, so it restarts the silence clock (§3.1).
+      this.touchQuiet(live)
       this.note("turn.orphaned", { sessionID: entry.sessionID })
       // A refusal is Vibe's word that no turn started, so no acceptance this turn has read is
       // its own: the teardown of the abandoned turn lands inside a refused attempt, before the
@@ -4903,7 +4905,7 @@ export class Sessions {
       await client.cancel(sessionId)
       // A stop that landed while the stale turn was being retired fences this turn,
       // so it is not answered with a prompt the user already asked to abandon.
-      if (live.fenced.value) throw error
+      if (live.fenced.value || live.violation !== undefined) throw error
       // The teardown the cancel started takes a moment, and the prompt that reaches Vibe
       // before it ends is refused the same way, so the resend waits it out. Each attempt
       // follows a bounded wait, and one that a fence ends is not attempted at all. Every
@@ -4911,8 +4913,15 @@ export class Sessions {
       // user's message; the last one is thrown once the waits are spent.
       let refusal: unknown = error
       for (const [index, wait] of ORPHAN_BACKOFF_MS.entries()) {
-        await this.pause(live, wait)
-        if (live.fenced.value) throw refusal
+        // The plugin's own wait is not silence from Vibe (§3.1).
+        const hold: QuietHold = { kind: "backoff" }
+        this.holdQuiet(live, hold)
+        try {
+          await this.pause(live, wait)
+        } finally {
+          this.releaseQuiet(live, hold)
+        }
+        if (live.fenced.value || live.violation !== undefined) throw refusal
         this.note("turn.orphan_retry", { sessionID: entry.sessionID, attempt: index + 1 })
         // Cleared before the resend is issued, never after it resolves: an attempt Vibe
         // admits emits its own updates before it answers, so waiting for the answer would
@@ -4921,10 +4930,13 @@ export class Sessions {
         // instant of one refused attempt, and a teardown update that lands inside it is
         // undone with the turn, which is put back to where it stood (§3.1).
         live.recovering = false
+        // The resend is the prompt Vibe answers next, so its silence is counted from here.
+        this.touchQuiet(live)
         try {
           return await client.prompt(sessionId, prompt)
         } catch (retry) {
-          if (live.fenced.value || !turnStillRunning(retry)) throw retry
+          if (live.fenced.value || live.violation !== undefined || !turnStillRunning(retry)) throw retry
+          this.touchQuiet(live)
           // This attempt was refused too, so whatever it was read as accepting belongs to the
           // turn being torn down: the same retraction as the first refusal, for the one window
           // §3.1 leaves — the instant of a refused attempt, between its recovery and this.

@@ -249,6 +249,10 @@ still be running the message. The verdicts of *Proving delivery* apply once it l
   (which shows no retry notice). A permission request, a question and a bridged call restart it when they arrive and
   pause it while unanswered; a command OpenCode moved to the background pauses it only when it is a listed call whose
   result the list still waits for. A steered turn whose cancel Vibe never answers is still ended by the limit.
+- A stale-turn refusal (`A turn is already running`) is an answer from Vibe and restarts the clock, the first refusal
+  included. The plugin's wait between resends pauses the clock; each resend restarts it as it leaves, so silence after
+  it is still ended at the limit, and once the limit has ended the turn no further resend is issued. Stop ends a wait
+  at once.
 - Past the limit the child is ended and the turn fails with an error saying the message was not sent again. The prompt
   is not sent again, nothing restarts or seeds, and the row keeps its Vibe session. The `inflight` marker stays only
   when Vibe had not shown it took the message, so it is absent once output arrived. `/compact` is not covered.
