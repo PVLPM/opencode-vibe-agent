@@ -450,12 +450,52 @@ function figures(values) {
 }
 
 /**
+ * Gives the owner write permission on every directory under `root` on POSIX.
+ *
+ * Vibe creates its plugin-cache directories with mode 0500, and a directory cannot lose its
+ * entries without write and search permission on it. Symlinks are neither followed nor changed,
+ * and the walk never leaves `root`. Windows has no such permission bits.
+ */
+function makeDirectoriesWritable(root) {
+  if (process.platform === "win32") return
+  const pending = [root]
+  while (pending.length > 0) {
+    const directory = pending.pop()
+    let stat
+    try {
+      stat = fs.lstatSync(directory)
+    } catch {
+      continue
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) continue
+    if ((stat.mode & 0o700) !== 0o700) {
+      try {
+        fs.chmodSync(directory, stat.mode | 0o700)
+      } catch {
+        // The removal below reports whatever is still locked.
+      }
+    }
+    let entries
+    try {
+      entries = fs.readdirSync(directory, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || !entry.isDirectory()) continue
+      pending.push(path.join(directory, entry.name))
+    }
+  }
+}
+
+/**
  * Removes a directory with retries while keeping the event loop alive.
  *
  * `rmWithRetry` pauses on an unref'd timer (src/temp.ts), so Bun would exit during a retry with
  * nothing left referencing the loop. A ref'd interval held for the removal keeps it alive.
  */
 async function removeDirectory(directory, attempts = 8) {
+  makeDirectoriesWritable(directory)
   const keepAlive = setInterval(() => {}, 60_000)
   try {
     await rmWithRetry(directory, attempts)
