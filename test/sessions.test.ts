@@ -129,6 +129,18 @@ function replayedPair() {
   ]
 }
 
+/**
+ * What a marker no replay can settle leads to: one seeded session carrying the history the
+ * request shows, and one warning that the earlier message may already have run.
+ */
+function expectSeededAfresh(h: Harness, ...messages: ReadonlyArray<string>): void {
+  expect(h.prompts().map(withoutNote).at(-1)).toBe(transcript(conversation(...messages)).seed)
+  expect(h.entries("recv").filter((entry) => entry.method === "session/new").length).toBeGreaterThan(0)
+  const warned = notices(h).filter((entry) => entry.level === "warning")
+  expect(warned).toHaveLength(1)
+  expect(warned[0]?.message).toContain("may already have run")
+}
+
 /** A fixture's written pid, or `undefined` while it has not written one yet. */
 function readText(path: string): string | undefined {
   try {
@@ -206,12 +218,13 @@ describe("delivery accounting", () => {
       expect(row.seen?.count).toBe(1)
       expect(row.inflight?.count).toBe(2)
 
-      // The session is not continued on a guess: it is reopened and refused, because the
-      // replay cannot show the message arrived.
+      // The session is not continued on a guess: it is reopened, its replay matches neither
+      // side of the message, and a new session is seeded.
       const next = await h.settle({ prompt: conversation("one", "two", "three") })
-      expect(String((next.error as Error).message)).toContain("does not contain the message")
+      expect(next.error).toBeUndefined()
       expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
-      expect(h.prompts()).toHaveLength(2)
+      expect(h.prompts()).toHaveLength(3)
+      expectSeededAfresh(h, "one", "two", "three")
       await h.dispose()
     }
   })
@@ -262,8 +275,9 @@ describe("delivery accounting", () => {
     // Nothing may continue on that session until `confirm` settles it against a replay,
     // and this process reads it exactly as a restarted one would.
     const next = await h.settle({ prompt: conversation("one", "two", "three") })
-    expect(String((next.error as Error).message)).toContain("does not contain the message")
-    expect(h.prompts()).toHaveLength(2)
+    expect(next.error).toBeUndefined()
+    expect(h.prompts()).toHaveLength(3)
+    expectSeededAfresh(h, "one", "two", "three")
     expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
     await h.dispose()
   })
@@ -1149,12 +1163,13 @@ describe("crash-safe admission", () => {
     expect(row.inflight?.count).toBe(2)
 
     // A fresh host on the same storage: the marker is checked against the reopened
-    // session's replay, and a replay this one cannot check refuses instead of sending
-    // C on top of a session that may already hold B.
-    const revived = harness({ turns: [[{ text: "wrong" }]] }, { storage })
+    // session's replay, and one that cannot settle it starts a new session instead of
+    // sending C on top of a session that may already hold B.
+    const revived = harness({ turns: [[{ text: "c" }]] }, { storage })
     const resumed = await revived.settle({ prompt: conversation("one", "two", "three") })
-    expect(String((resumed.error as Error).message)).toContain("does not contain the message")
-    expect(revived.prompts()).toEqual([])
+    expect(resumed.error).toBeUndefined()
+    expect(revived.prompts()).toHaveLength(1)
+    expectSeededAfresh(revived, "one", "two", "three")
     await revived.dispose()
 
     await h.dispose()
@@ -1209,7 +1224,7 @@ describe("crash-safe admission", () => {
   // The marker cannot be cleared when the write that closes the turn and its
   // invalidation both fail. The row therefore still carries it, and the guarantee
   // has to hold in a *new* host: an in-memory flag would not survive the restart.
-  test("a marker that could not be cleared makes the next host refuse, not replay", async () => {
+  test("a marker that could not be cleared makes the next host seed afresh, not replay", async () => {
     const storage = new MemoryStorage()
     const h = harness({ turns: [[{ text: "a" }], [{ text: "b" }]] }, { storage })
     await driveTurn(h.sessions, { prompt: userPrompt("one") })
@@ -1227,10 +1242,13 @@ describe("crash-safe admission", () => {
     })
     await h.dispose()
 
-    const revived = harness({ turns: [[{ text: "wrong" }]] }, { storage })
+    storage.failWritesAfter = undefined
+    storage.failRemoves = false
+    const revived = harness({ turns: [[{ text: "c" }]] }, { storage })
     const third = await revived.settle({ prompt: conversation("one", "two", "three") })
-    expect(String((third.error as Error).message)).toContain("does not contain the message")
-    expect(revived.prompts()).toEqual([])
+    expect(third.error).toBeUndefined()
+    expect(revived.prompts()).toHaveLength(1)
+    expectSeededAfresh(revived, "one", "two", "three")
     await revived.dispose()
   })
 
@@ -4017,16 +4035,17 @@ describe("reconciling a stranded marker", () => {
     }
   })
 
-  test("a hash that does not match the replayed text proves nothing, and nothing is sent", async () => {
+  test("a hash that does not match the replayed text proves nothing, so a new session is seeded", async () => {
     // The same row with the hash of another prompt: the count is right and the replay ends with
     // a user message, but not the one the marker dispatched.
     const { storage, h } = checkpointRecovery({ sentHash: promptHash(`${CHECKPOINT_SENT} and more`) })
 
     const result = await h.settle({ prompt: conversation("one", "two") })
-    expect(String((result.error as Error).message)).toContain("does not contain the message")
-    expect(h.prompts()).toEqual([])
-    // The marker stays: what the previous request did is still unknown here.
-    expect(storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ inflight: { count: 1 } })
+    expect(result.error).toBeUndefined()
+    expect(h.prompts()).toHaveLength(1)
+    expectSeededAfresh(h, "one", "two")
+    // The new session's row carries no marker over.
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).not.toHaveProperty("inflight")
     await h.dispose()
   })
 
@@ -4062,7 +4081,7 @@ describe("reconciling a stranded marker", () => {
     await h.dispose()
   })
 
-  test("a replay that does not prove the marker's payload keeps the refusal and sends nothing", async () => {
+  test("a replay that does not prove the marker's payload is replaced by a seeded session", async () => {
     const cases: ReadonlyArray<ReadonlyArray<{ readonly accept: string }>> = [
       // A different message: the history was rewritten somewhere else.
       [{ accept: "<user>\nsomething else\n</user>" }],
@@ -4072,13 +4091,12 @@ describe("reconciling a stranded marker", () => {
     for (const replay of cases) {
       const storage = new MemoryStorage()
       stranded(storage, 1, 2, 1)
-      const h = harness({ load: { replay }, turns: [[{ text: "never" }]] }, { storage })
+      const h = harness({ load: { replay }, turns: [[{ text: "c" }]] }, { storage })
 
       const result = await h.settle({ prompt: conversation("one", "two", "three") })
-      expect(String((result.error as Error).message)).toContain("does not contain the message")
-      expect(h.prompts()).toEqual([])
-      // The marker stays: what the previous request did is still unknown here.
-      expect(storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ inflight: { count: 2 } })
+      expect(result.error).toBeUndefined()
+      expect(h.prompts()).toHaveLength(1)
+      expectSeededAfresh(h, "one", "two", "three")
       await h.dispose()
     }
   })
@@ -4101,15 +4119,16 @@ describe("reconciling a stranded marker", () => {
     ]
 
     // Vibe holds two user messages: the payload of the marker is not among them, even
-    // though the last one reads the same, so the session stays refused.
-    const refusedStorage = new MemoryStorage()
-    refusedStorage.values.set(STORAGE_SESSION + "session-1", row(2))
-    const refused = harness({ load: { replay: replayed }, turns: [[{ text: "never" }]] }, { storage: refusedStorage })
-    const result = await refused.settle({ prompt: conversation("Fix the bug", "Continue", "Continue", "Go on") })
-    expect(String((result.error as Error).message)).toContain("does not contain the message")
-    expect(refused.prompts()).toEqual([])
-    expect(refusedStorage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ messages: 2 })
-    await refused.dispose()
+    // though the last one reads the same, so it was never read and goes out now.
+    const unreadStorage = new MemoryStorage()
+    const marked = row(2)
+    unreadStorage.values.set(STORAGE_SESSION + "session-1", { ...marked, inflight: { ...marked.inflight, after: "u2" } })
+    const unread = harness({ load: { replay: replayed }, turns: [[{ text: "went on" }]] }, { storage: unreadStorage })
+    const result = await unread.settle({ prompt: conversation("Fix the bug", "Continue", "Continue", "Go on") })
+    expect(result.error).toBeUndefined()
+    const both = transcript(conversation("Fix the bug", "Continue", "Continue", "Go on")).users.slice(2)
+    expect(unread.prompts().map(withoutNote)).toEqual([followUp(both)])
+    await unread.dispose()
 
     // The same row, once Vibe really holds the third message, is admitted.
     const provedStorage = new MemoryStorage()
@@ -4150,12 +4169,13 @@ describe("reconciling a stranded marker", () => {
     const trimmed = new MemoryStorage()
     stranded(trimmed, 0, 2, 0)
     const other = harness(
-      { load: { replay: [{ accept: "<user>\none\n</user>" }] }, turns: [[{ text: "never" }]] },
+      { load: { replay: [{ accept: "<user>\none\n</user>" }] }, turns: [[{ text: "third" }]] },
       { storage: trimmed },
     )
-    const refused = await other.settle({ prompt: request })
-    expect(String((refused.error as Error).message)).toContain("does not contain the message")
-    expect(other.prompts()).toEqual([])
+    const rebuilt = await other.settle({ prompt: request })
+    expect(rebuilt.error).toBeUndefined()
+    expect(other.prompts()).toHaveLength(1)
+    expectSeededAfresh(other, "one", "two", "three")
     await other.dispose()
   })
 
@@ -4723,4 +4743,370 @@ describe("a session's spend", () => {
     expect(costs).toEqual([0.7])
     await second.dispose()
   })
+})
+
+describe("a message Vibe may not have received", () => {
+  /** The seed Vibe journals for the first message, then its reply under its own entry id. */
+  const FIRST_TURN = [
+    { accept: transcript(conversation("one")).seed, messageId: "u1" },
+    { text: "a", messageId: "a1" },
+  ]
+  const ALL = conversation("one", "two", "three")
+
+  /**
+   * A delivered turn, then one the `reply` limit ends with no output. The fake is silent,
+   * as Vibe 3.2.9 echoes no user message to this client, so the last id the session is
+   * known to hold is the reply's.
+   */
+  async function unanswered(replay: ReadonlyArray<object>, options: Parameters<typeof harness>[1] = {}) {
+    const h = harness(
+      {
+        silent: true,
+        load: { replay },
+        turns: [[{ text: "a", messageId: "a1" }], [{ afterMs: 5_000 }], [{ text: "c" }]],
+      },
+      { timeouts: { reply: 500 }, ...options },
+    )
+    await h.settle({ prompt: conversation("one") })
+    const lost = await h.settle({ prompt: conversation("one", "two") })
+    expect(lost.error).toBeDefined()
+    return h
+  }
+
+  function row(h: Harness) {
+    // SAFETY: this plugin wrote the row; `MemoryStorage` holds it as unknown (§3.1).
+    return structuredClone(h.storage.values.get(STORAGE_SESSION + "session-1")) as {
+      vibeSessionId?: string
+      seen?: { count: number }
+      messages?: number
+      wakes?: string[]
+      pending?: string[]
+      inflight?: { count: number; after?: string }
+    }
+  }
+
+  const warnings = (h: Harness) => notices(h).filter((entry) => entry.level === "warning")
+
+  function expectOneWarning(h: Harness): void {
+    expect(warnings(h)).toHaveLength(1)
+    expect(warnings(h)[0]?.message).toContain("may already have run")
+  }
+
+  function sent(h: Harness): ReadonlyArray<string | undefined> {
+    return h.prompts().map(withoutNote)
+  }
+
+  function followUpOf(...texts: string[]): string {
+    return followUp(transcript(conversation(...texts)).users)
+  }
+
+  test("the marker names the last message the session held, never its text", async () => {
+    const h = await unanswered(FIRST_TURN)
+    expect(row(h).inflight).toMatchObject({ count: 2, after: "a1" })
+    await h.dispose()
+  }, 30_000)
+
+  test("a saved session that ends before it gets both messages, the old one first", async () => {
+    interface Written {
+      readonly seen?: { readonly count: number }
+      readonly inflight?: { readonly count: number }
+    }
+    const writes: Written[] = []
+    class Recording extends MemoryStorage {
+      override async set(key: string, value: Written): Promise<void> {
+        if (key === STORAGE_SESSION + "session-1") writes.push(structuredClone(value))
+        await super.set(key, value)
+      }
+    }
+    const h = await unanswered(FIRST_TURN, { storage: new Recording() })
+    writes.length = 0
+
+    const result = await h.settle({ prompt: ALL })
+
+    expect(result.error).toBeUndefined()
+    expect(sent(h).at(-1)).toBe(followUpOf("two", "three"))
+    expect(h.prompts()).toHaveLength(3)
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
+    // Cleared first, then marked again for the combined prompt.
+    expect(writes[0]).toMatchObject({ seen: { count: 1 } })
+    expect(writes[0]?.inflight).toBeUndefined()
+    expect(writes[1]?.inflight).toMatchObject({ count: 3 })
+    expect(row(h)).toMatchObject({ seen: { count: 3 }, messages: 2 })
+    expect(row(h).inflight).toBeUndefined()
+    expect(warnings(h)).toHaveLength(0)
+    await h.dispose()
+  }, 30_000)
+
+  test("a saved session that holds it gets only the new message", async () => {
+    const h = await unanswered([...FIRST_TURN, { accept: followUpOf("two"), messageId: "u2" }])
+
+    const result = await h.settle({ prompt: ALL })
+
+    expect(result.error).toBeUndefined()
+    expect(sent(h).at(-1)).toBe(followUpOf("three"))
+    expect(h.prompts()).toHaveLength(3)
+    expect(warnings(h)).toHaveLength(0)
+    await h.dispose()
+  }, 30_000)
+
+  test.each<readonly [string, ReadonlyArray<object>]>([
+    ["was compacted", [{ accept: "a summary of the conversation", messageId: "z9" }]],
+    ["ends with another reply", [FIRST_TURN[0]!, { text: "other", messageId: "a9" }]],
+    ["holds two other messages", [...FIRST_TURN, { accept: "typed in Vibe", messageId: "u7" }]],
+  ])("a saved session that %s is replaced by one seeded session, with one warning", async (_, replay) => {
+    const h = await unanswered(replay)
+    const before = row(h)
+
+    const result = await h.settle({ prompt: ALL })
+
+    expect(result.error).toBeUndefined()
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
+    expect(h.prompts()).toHaveLength(3)
+    expect(sent(h).at(-1)).toBe(transcript(ALL).seed)
+    expect(warnings(h)).toHaveLength(1)
+    expect(warnings(h)[0]?.message).toContain("may already have run")
+    expect(row(h).vibeSessionId).not.toBe(before.vibeSessionId)
+    expect(row(h)).toMatchObject({ seen: { count: 3 }, messages: 1 })
+
+    const later = await h.settle({ prompt: conversation("one", "two", "three", "four") })
+    expect(later.error).toBeUndefined()
+    expect(sent(h).at(-1)).toBe(followUpOf("four"))
+    expect(warnings(h)).toHaveLength(1)
+    await h.dispose()
+  }, 30_000)
+
+  test("an unread first message goes out with the next one into the same empty session", async () => {
+    const h = harness(
+      { silent: true, load: { replay: [] }, turns: [[{ afterMs: 5_000 }], [{ text: "b" }]] },
+      { timeouts: { reply: 500 } },
+    )
+    await h.settle({ prompt: conversation("one") })
+
+    const result = await h.settle({ prompt: conversation("one", "two") })
+
+    expect(result.error).toBeUndefined()
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
+    expect(h.prompts()).toHaveLength(2)
+    expect(sent(h).at(-1)).toBe(transcript(conversation("one", "two")).seed)
+    expect(warnings(h)).toHaveLength(0)
+    await h.dispose()
+  }, 30_000)
+
+  test("storage that cannot record the unread message refuses and keeps the marker", async () => {
+    const h = await unanswered(FIRST_TURN)
+    const marked = row(h)
+    h.storage.failWrites = true
+
+    const refused = await h.settle({ prompt: ALL })
+
+    expect(String(refused.error)).toContain("that recovery could not be recorded")
+    expect(h.prompts()).toHaveLength(2)
+    expect(row(h)).toEqual(marked)
+
+    h.storage.failWrites = false
+    const result = await h.settle({ prompt: ALL })
+    expect(result.error).toBeUndefined()
+    expect(sent(h).at(-1)).toBe(followUpOf("two", "three"))
+    await h.dispose()
+  }, 30_000)
+
+  interface Marker {
+    readonly messages?: number
+    readonly after?: string
+    readonly wakes?: string[]
+  }
+
+  /** The row another process left: `one` delivered, `two` marked, as `marker` describes it. */
+  function left(storage: MemoryStorage, marker: Marker, extra: { readonly pending?: string[] } = {}) {
+    const users = conversation("one", "two")
+    storage.values.set(STORAGE_SESSION + "session-1", {
+      vibeSessionId: FIRST,
+      seen: seenOf(users, 1),
+      messages: 1,
+      inflight: { ...seenOf(users, 2), ...marker },
+      ...extra,
+    })
+  }
+
+  test.each<readonly [string, Marker, LanguageModelV3Prompt, string, number]>([
+    ["a marker without `messages` proves nothing is unread", { after: "a1" }, ALL, transcript(ALL).seed, 1],
+    ["a marker without `after` proves nothing is unread", { messages: 1 }, ALL, transcript(ALL).seed, 1],
+    [
+      "an unread message the user has since edited away is not sent",
+      { messages: 1, after: "a1" },
+      conversation("one", "two again"),
+      followUpOf("two again"),
+      0,
+    ],
+  ])("%s", async (_, marker, prompt, expected, warned) => {
+    const storage = new MemoryStorage()
+    left(storage, marker)
+    const h = harness({ load: { replay: FIRST_TURN }, turns: [[{ text: "b" }]] }, { storage })
+
+    const result = await h.settle({ prompt })
+
+    expect(result.error).toBeUndefined()
+    expect(sent(h)).toEqual([expected])
+    expect(warnings(h).filter((entry) => entry.message.includes("may already have run"))).toHaveLength(warned)
+    await h.dispose()
+  }, 30_000)
+
+  test.each<readonly [string, ReadonlyArray<object>, string]>([
+    ["unread", FIRST_TURN, followUpOf("two", "three")],
+    ["unproven", [{ accept: "a summary", messageId: "z9" }], transcript(ALL).seed],
+    ["delivered", [...FIRST_TURN, { accept: followUpOf("two"), messageId: "u2" }], followUpOf("three")],
+  ])("the background notices an %s message carried are committed once", async (_, replay, prompt) => {
+    const storage = new MemoryStorage()
+    left(storage, { messages: 1, after: "a1", wakes: ["w1"] }, { pending: ["w1"] })
+    const h = harness({ load: { replay }, turns: [[{ text: "b" }]] }, { storage })
+
+    const result = await h.settle({ prompt: ALL })
+
+    expect(result.error).toBeUndefined()
+    expect(sent(h)).toEqual([prompt])
+    expect(row(h).wakes).toEqual(["w1"])
+    expect(row(h).pending ?? []).toEqual([])
+    await h.dispose()
+  }, 30_000)
+
+  test("a new session that cannot be opened leaves the row and its marker", async () => {
+    const storage = new MemoryStorage()
+    left(storage, { messages: 1, after: "a1" })
+    const marked = structuredClone(storage.values.get(STORAGE_SESSION + "session-1"))
+    const script = { load: { replay: [{ accept: "a summary", messageId: "z9" }] }, turns: [[{ text: "b" }]] }
+    const h = harness({ ...script, hang: ["session/new"] }, { storage, timeouts: { start: 1_000 } })
+
+    const failed = await h.settle({ prompt: ALL })
+
+    expect(failed.error).toBeDefined()
+    expect(h.prompts()).toHaveLength(0)
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toEqual(marked)
+    expect(warnings(h)).toHaveLength(0)
+
+    writeFileSync(join(h.dir, "script.json"), JSON.stringify(script), "utf8")
+    const result = await h.settle({ prompt: ALL })
+    expect(result.error).toBeUndefined()
+    expect(h.prompts()).toHaveLength(1)
+    expectOneWarning(h)
+    await h.dispose()
+  }, 30_000)
+
+  test.each<readonly [string, ReadonlyArray<object>]>([
+    ["unread", FIRST_TURN],
+    ["unproven", [{ accept: "a summary", messageId: "z9" }]],
+  ])("a setting that hangs after an %s verdict still sends one prompt", async (kind, replay) => {
+    const storage = new MemoryStorage()
+    left(storage, { messages: 1, after: "a1" })
+    const h = harness(
+      { load: { replay }, turns: [[{ text: "b" }]], hangFirst: ["session/set_config_option=ask"] },
+      { storage, timeouts: { settings: 500 } },
+    )
+
+    const result = await h.settle({ prompt: ALL })
+
+    expect(result.error).toBeUndefined()
+    expect(h.events.filter((entry) => entry.event === "step.restart")).toHaveLength(1)
+    expect(sent(h)).toEqual([kind === "unread" ? followUpOf("two", "three") : transcript(ALL).seed])
+    expect(warnings(h)).toHaveLength(kind === "unread" ? 0 : 1)
+    await h.dispose()
+  }, 30_000)
+
+  test("a reply of thoughts only is what the session ends with", async () => {
+    const h = harness(
+      {
+        silent: true,
+        load: { replay: [FIRST_TURN[0], { thought: "hm", messageId: "r1" }] },
+        turns: [[{ thought: "hm", messageId: "r1" }], [{ afterMs: 5_000 }], [{ text: "c" }]],
+      },
+      { timeouts: { reply: 500 } },
+    )
+    await h.settle({ prompt: conversation("one") })
+    await h.settle({ prompt: conversation("one", "two") })
+
+    const result = await h.settle({ prompt: ALL })
+
+    expect(result.error).toBeUndefined()
+    expect(sent(h).at(-1)).toBe(followUpOf("two", "three"))
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
+    expect(warnings(h)).toHaveLength(0)
+    await h.dispose()
+  }, 30_000)
+
+  test("Stop while the new session's marker is written still warns once", async () => {
+    const stop = new AbortController()
+    class Stopping extends MemoryStorage {
+      override async set(key: string, value: { readonly inflight?: { readonly count: number } }): Promise<void> {
+        // The marker for all three messages is the new session's.
+        if (value.inflight?.count === 3) stop.abort()
+        await super.set(key, value)
+      }
+    }
+    const storage = new Stopping()
+    left(storage, { messages: 1, after: "a1" })
+    const h = harness({ load: { replay: [{ accept: "a summary", messageId: "z9" }] } }, { storage })
+
+    await h.settle({ prompt: ALL, signal: stop.signal })
+
+    expect(stop.signal.aborted).toBe(true)
+    expect(h.prompts()).toHaveLength(0)
+    expectOneWarning(h)
+    await h.dispose()
+  }, 30_000)
+
+  test.each<readonly [string, ReadonlyArray<object>, LanguageModelV3Prompt]>([
+    [
+      "a replay holding the marked message does not deliver a request that edited it",
+      [...FIRST_TURN, { accept: followUp(transcript(conversation("one", "two")).users), messageId: "u2" }],
+      conversation("one", "two again"),
+    ],
+    [
+      "an unread message is not resent into a session whose delivered history was edited",
+      FIRST_TURN,
+      conversation("one again", "two", "three"),
+    ],
+  ])("%s", async (_, replay, edited) => {
+    const h = await unanswered(replay)
+
+    const result = await h.settle({ prompt: edited })
+
+    expect(result.error).toBeUndefined()
+    expect(sent(h).at(-1)).toBe(transcript(edited).seed)
+    expect(warnings(h)).toHaveLength(1)
+    await h.dispose()
+  }, 30_000)
+
+  test("a command the request no longer holds is never counted as unread", async () => {
+    const storage = new MemoryStorage()
+    const marked = conversation("one", "/usage")
+    storage.values.set(STORAGE_SESSION + "session-1", {
+      vibeSessionId: FIRST,
+      seen: seenOf(marked, 1),
+      messages: 1,
+      inflight: { ...seenOf(marked, 2), messages: 1, after: "a1" },
+    })
+    const edited = conversation("one", "/mcp")
+    const h = harness({ load: { replay: FIRST_TURN }, turns: [[{ text: "b" }]] }, { storage })
+
+    const result = await h.settle({ prompt: edited })
+
+    expect(result.error).toBeUndefined()
+    expect(sent(h)).toEqual([transcript(edited).seed])
+    expect(warnings(h)).toHaveLength(1)
+    await h.dispose()
+  }, 30_000)
+
+  test("an undo met by a stranded marker is settled by the turn that recovers it", async () => {
+    const storage = new MemoryStorage()
+    left(storage, { messages: 1, after: "a1" })
+    const h = harness({ load: { replay: FIRST_TURN }, turns: [[{ text: "b" }], [{ text: "c" }]] }, { storage })
+    await h.sessions.reverted({ sessionID: "session-1", to: "m9" })
+    await h.settle({ prompt: ALL })
+
+    const later = await h.settle({ prompt: conversation("one", "two", "three", "four") })
+
+    expect(later.error).toBeUndefined()
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(0)
+    expect(sent(h).at(-1)).toBe(followUpOf("four"))
+    await h.dispose()
+  }, 30_000)
 })

@@ -15,14 +15,14 @@
 // makes reaches a provider domain that behaves like the host's: `reload()` re-runs the transform.
 
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { PluginOptions } from "@opencode/plugin"
 import type { Plugin } from "@opencode/plugin/effect"
 import type { ProviderEditor } from "@opencode/plugin/effect/provider"
 import { Cause, Effect, Exit, Stream } from "effect"
-import plugin, { type CommandDraft, type CommandEntry } from "../src/plugin.ts"
+import plugin, { catalogueRefresh, type CommandDraft, type CommandEntry } from "../src/plugin.ts"
 import { PRESTART_REFUSAL, REFRESH_COMMAND, STORAGE_CATALOG } from "../src/config.ts"
 import { LOG_FILE, logDirectory } from "../src/log.ts"
 import { NOTICE_TITLE, NOTICES_RPC, noticeId, type Notice, type PendingOutput } from "../src/notices.ts"
@@ -82,6 +82,8 @@ interface HostSeams {
   readonly failReloadOnce?: boolean
   /** The command entries activation registers, in the order it adds them. */
   readonly commands?: CommandEntry[]
+  /** The catalogue row the storage already holds at activation. */
+  readonly catalog?: unknown
 }
 
 /**
@@ -158,6 +160,7 @@ function context(
   seams: HostSeams = {},
 ): Plugin.Context {
   const rows = new Map<string, unknown>()
+  if (seams.catalog !== undefined) rows.set(STORAGE_CATALOG, seams.catalog)
   let writes = 0
   return host<Plugin.Context>({
     options,
@@ -270,12 +273,14 @@ async function activateUntil(
   options: PluginOptions,
   provider: Plugin.Context["provider"],
   done: () => true | undefined,
+  seams: HostSeams = {},
+  rpc?: Domain,
 ): Promise<Activation> {
   const first = written.length
   const exit = await Effect.runPromiseExit(
     Effect.scoped(
       Effect.gen(function* () {
-        yield* plugin.effect(context(options, undefined, provider))
+        yield* plugin.effect(context(options, rpc, provider, seams))
         yield* Effect.promise(() => waitFor(done, 20_000))
       }),
     ),
@@ -290,10 +295,10 @@ const DISCOVERED = [{ id: "deepseek-v4-1-flash-1017", name: "DeepSeek V4.1 Flash
  * A scripted discovery fixture: the fake advertises `DISCOVERED`, with the first one current.
  * `args` is what activation hands the runtime, so discovery runs the fake as its child.
  */
-function discoveryFixture() {
+function discoveryFixture(extra: Readonly<Record<string, unknown>> = {}) {
   const dir = mkdtempSync(join(tmpdir(), "vibe-activation-discovery-"))
   const script = join(dir, "script.json")
-  writeFileSync(script, JSON.stringify({ models: DISCOVERED, initialModels: [DISCOVERED[0]!.id] }), "utf8")
+  writeFileSync(script, JSON.stringify({ models: DISCOVERED, initialModels: [DISCOVERED[0]!.id], ...extra }), "utf8")
   const log = join(dir, "fake.jsonl")
   writeFileSync(log, "", "utf8")
   return { stateDir: dir, args: [AGENT, script, log, dir] }
@@ -435,6 +440,125 @@ describe("the catalogue a cold activation discovers", () => {
       rmSync(fixture.stateDir, { recursive: true, force: true })
     }
   })
+})
+
+describe("the time limits of the settings file", () => {
+  /**
+   * Activates against a discovery that hangs past a one-second limit, asserts the failure was
+   * logged, and answers the provider rig. The fixture, settings file and provider are made and
+   * removed here.
+   */
+  async function hungDiscovery(seams: HostSeams = {}): Promise<ProviderRig> {
+    const fixture = discoveryFixture({ hang: ["session/new"] })
+    writeFileSync(settingsFile, JSON.stringify({ timeouts: { discovery: 1 } }), "utf8")
+    const rig = providerRig()
+    const failed = () =>
+      written.some((line) => line.includes("discovery.failed") && line.includes("timeouts.discovery")) || undefined
+
+    try {
+      const { exit } = await activateUntil(
+        { binary: process.execPath, args: fixture.args, prestart: false, hostTools: null },
+        rig.domain,
+        failed,
+        seams,
+      )
+      expect(exit._tag).toBe("Success")
+      expect(failed()).toBe(true)
+      return rig
+    } finally {
+      rmSync(settingsFile, { force: true })
+      rmSync(fixture.stateDir, { recursive: true, force: true })
+    }
+  }
+
+  test("a discovery past `timeouts.discovery` is reported, and the activation stands", async () => {
+    await hungDiscovery()
+  })
+
+  test("a refresh past `timeouts.discovery` keeps the models the provider was serving", async () => {
+    const cached = catalogueRefresh({
+      discovered: {
+        models: [{ id: "cached-model", name: "Cached Model", thinking: ["low", "high"] }],
+        image: false,
+      },
+      catalog: [],
+      image: false,
+      now: 0,
+      runtime: { binary: realpathSync(process.execPath) },
+    })
+    if (cached === undefined) throw new Error("the fixture must establish a catalogue")
+
+    const rig = await hungDiscovery({ catalog: cached.row })
+    // The stored list was served at activation, and the failed refresh reloaded nothing.
+    expect(rig.published).toEqual([["cached-model"]])
+    expect(rig.reloads).toBe(0)
+  }, 30_000)
+
+  test("a refused restore below 3.2.5 warns with the original model's name", async () => {
+    // Vibe before 3.2.5 writes every model a config request names into the user's own
+    // configuration. Discovery restores the model it opened on; a refused restore is the
+    // warning that names it.
+    const models = [
+      { id: "m1", name: "One", thinking: ["low"] },
+      { id: "m2", name: "Two", thinking: ["low"] },
+    ]
+    rmSync(settingsFile, { force: true })
+    const fixture = discoveryFixture({
+      models,
+      initialModels: ["m1"],
+      refuseConfig: { configId: "model", value: "m1", after: 1 },
+    })
+    const rig = providerRig()
+    const notices = domain()
+    const warned = () => written.some((line) => line.startsWith("[vibe-agent] discovery.restore ")) || undefined
+    const served = () => (rig.published.at(-1)?.length === 2 ? true : undefined)
+
+    try {
+      const { exit } = await activateUntil(
+        { binary: process.execPath, args: fixture.args, prestart: false, hostTools: null },
+        rig.domain,
+        () => (warned() === true && served() === true ? true : undefined),
+        {},
+        notices.domain,
+      )
+      expect(exit._tag).toBe("Success")
+      expect(warned()).toBe(true)
+      expect(rig.published.at(-1)).toEqual(["m1", "m2"])
+      await settled()
+      const pending = await notices.pending()
+      const notice = pending.notices.find((entry) => entry.message.startsWith("discovery.restore "))
+      expect(notice?.level).toBe("warning")
+      expect(notice?.message).toContain("could not be returned to m1")
+    } finally {
+      rmSync(settingsFile, { force: true })
+      rmSync(fixture.stateDir, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  test("a slow step of discovery and of the spare is logged without `VIBE_AGENT_DEBUG`, and nowhere else", async () => {
+    const debug = process.env.VIBE_AGENT_DEBUG
+    delete process.env.VIBE_AGENT_DEBUG
+    // Past half of the limit, with room under it for a loaded machine to boot a child.
+    const fixture = discoveryFixture({ delayMs: { initialize: 5_500 } })
+    writeFileSync(settingsFile, JSON.stringify({ timeouts: { discovery: 10, start: 10 } }), "utf8")
+    const rig = providerRig()
+    const slow = (step: string) =>
+      written.find((line) => new RegExp(`step\\.slow \\{"step":"${step}","ms":\\d+,"limit":10000\\}$`).test(line))
+
+    try {
+      const { exit, lines } = await activateUntil(
+        { binary: process.execPath, args: fixture.args, prestart: true, hostTools: null },
+        rig.domain,
+        () => (slow("discovery") !== undefined && slow("start") !== undefined) || undefined,
+      )
+      expect(exit._tag).toBe("Success")
+      expect(lines.filter((line) => line.startsWith("[vibe-agent] step.slow "))).toHaveLength(2)
+    } finally {
+      if (debug !== undefined) process.env.VIBE_AGENT_DEBUG = debug
+      rmSync(settingsFile, { force: true })
+      rmSync(fixture.stateDir, { recursive: true, force: true })
+    }
+  }, 30_000)
 })
 
 describe("a publish that fails part way", () => {

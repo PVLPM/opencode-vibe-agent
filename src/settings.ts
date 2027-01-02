@@ -22,6 +22,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import type { PluginOptions } from "@opencode/plugin"
 import { decideHostTools } from "./config.ts"
+import { parseTimeouts, type TimeoutKey } from "./timeouts.ts"
 
 /** The file this plugin owns, inside OpenCode's global config directory. */
 const SETTINGS_FILE = "vibe-agent.json"
@@ -52,6 +53,7 @@ const SETTINGS_KEYS: ReadonlySet<string> = new Set([
   "thinking",
   "thinkingByModel",
   "env",
+  "timeouts",
 ])
 
 /**
@@ -83,6 +85,8 @@ interface Draft {
    * background service started before they were set.
    */
   env?: Readonly<Record<string, string>>
+  /** The step limits and notice delays the file changes, in seconds (§3.12). */
+  timeouts?: Readonly<Partial<Record<TimeoutKey, number>>>
 }
 
 export type PluginSettings = Readonly<Draft>
@@ -96,6 +100,8 @@ export interface ParsedSettings {
    * ignored entry, because nothing is partly ignored when nothing was read.
    */
   readonly unreadable?: true
+  /** The text is not a JSON object, so it says nothing either. */
+  readonly invalid?: true
   /** What the file's `toolMode` said, when it was one of the two values 0.5 accepted. */
   readonly toolMode?: "opencode" | "vibe"
 }
@@ -142,10 +148,12 @@ export function settingsPath(env: NodeJS.ProcessEnv = process.env, home: string 
  */
 export function parseSettings(text: string): ParsedSettings {
   const document = Option.getOrUndefined(Schema.decodeUnknownOption(JSON_DOCUMENT)(text))
-  if (document === undefined) return { settings: {}, warnings: ["it is not valid JSON, so no setting is read"] }
+  if (document === undefined) {
+    return { settings: {}, warnings: ["it is not valid JSON, so no setting is read"], invalid: true }
+  }
   const file = Option.getOrUndefined(Schema.decodeUnknownOption(JSON_OBJECT)(document))
   if (file === undefined) {
-    return { settings: {}, warnings: ["it is not a JSON object, so no setting is read"] }
+    return { settings: {}, warnings: ["it is not a JSON object, so no setting is read"], invalid: true }
   }
 
   const draft: Draft = {}
@@ -275,6 +283,12 @@ export function parseSettings(text: string): ParsedSettings {
           break
         }
         draft.env = value
+        break
+      }
+      case "timeouts": {
+        const parsed = parseTimeouts(raw)
+        draft.timeouts = parsed.values
+        warnings.push(...parsed.warnings)
         break
       }
     }
@@ -487,10 +501,10 @@ export function resolveOptions(input: ResolveInput): ResolvedOptions {
 /**
  * The settings a repository can never set. `containment` (§3.5) and `allowPayg` (§5) relax a
  * guarantee or spend money, and `env` could point Vibe at another configuration or endpoint;
- * `thinking` (§3.2) is here for a smaller reason — the level a project picks would silently
- * overrule the user's own in every session opened inside it.
+ * `thinking` (§3.2) and `timeouts` are here for a smaller reason — a project's pick would
+ * silently overrule the user's own in every session opened inside it.
  */
-const FILE_ONLY = ["containment", "allowPayg", "paidUsageWarning", "thinking", "thinkingByModel", "env"] as const
+const FILE_ONLY = ["containment", "allowPayg", "paidUsageWarning", "thinking", "thinkingByModel", "env", "timeouts"] as const
 
 /** The one sentence a file-only option in `opencode.json` earns. */
 function ignoredOption(key: string, path: string): string {

@@ -10,6 +10,24 @@ All notable changes to this project are documented here. The format follows
 
 - **Reconnect Vibe after changing credentials ([#120](https://github.com/PVLPM/opencode-vibe-agent/issues/120)).**
   Run `/vibe-reconnect` in an idle OpenCode conversation to resume it in a fresh Vibe process on the next turn.
+- **Time limits on Vibe's steps.** Starting Vibe, loading a session, changing a setting, an undo or fork, model
+  discovery and `/compact` no longer wait forever. A step that reaches its limit ends that Vibe process. Starting
+  Vibe, loading and changing a setting are then tried once more, and so is a message whose mirroring `/compact`
+  reached the limit: it is prepared again and sent without the mirror. A second limit fails the message, unsent, with
+  an error naming the setting. A `/compact` that OpenCode's own compaction asked for is answered with the plugin's
+  fallback summary instead, and the next turn continues the saved session in a new process. A summary that reached
+  the hook before the limit is still used, and a prompt after a timed-out `/compact` sends the `<opencode-system>`
+  block again because Vibe may have finished the compaction. The saved session is kept, and an undo or fork that
+  reaches a limit is tried once more in a new process: an undo that already happened is accepted from the saved
+  session, and a fork is made again from its parent. A second limit, or a saved session that matches neither, rebuilds
+  the conversation in a new Vibe session from the history OpenCode shows on the next prompt, with one warning. A turn
+  waiting on a fork can now be stopped, and Stop during a hung undo leaves the undo owed for the next prompt. Set the
+  limits in `timeouts` in `vibe-agent.json`; a change applies without a restart.
+- **An optional limit on a silent reply.** `timeouts.reply` (default `0`, off) ends a Vibe process that has sent nothing
+  for that many seconds during a turn, and fails the message without sending it again. Updates, retry notices,
+  permission requests, questions and bridged calls restart the clock; a pending tool call, permission or question
+  pauses it, and a command moved to the background does not, unless a `parallel` list still waits for its result. A
+  steered turn is still covered when Vibe never answers its cancel. `/compact` is not covered.
 
 ### Fixed
 
@@ -26,6 +44,10 @@ All notable changes to this project are documented here. The format follows
 - **Stopping a running command now stops the turn.** OpenCode reports a stopped `shell` as a failed command rather than
   as a stop. The turn stayed open, and about a minute later the session started again by itself and could run the command
   again.
+- **A message Vibe may not have received no longer ends the conversation.** Every later message was refused. The next
+  one now checks Vibe's saved session: a message it holds is continued from, an unread one is sent together with the new
+  one, and when neither shows, the conversation moves to a new Vibe session built from the history OpenCode shows, with
+  a warning that the earlier message may already have run.
 
 ## [0.6.1] — 2026-12-31
 

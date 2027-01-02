@@ -99,6 +99,7 @@ import {
   settingsWarning,
   type PluginSettings,
 } from "./settings.ts"
+import { Timeouts, type SlowStep, type TimeoutKey } from "./timeouts.ts"
 
 const PROVIDER = Provider.ID.make(PROVIDER_ID)
 
@@ -184,6 +185,14 @@ export default Plugin.define({
       if (ignored !== undefined) notifier.notify("warning", ignored)
       const merged = resolveOptions({ pluginOptions: options, file, path: settingsFile })
       for (const warning of merged.warnings) notifier.notify("warning", warning)
+      // The step limits (§3.12), read again from the file before each step, by sessions and
+      // discovery alike.
+      const timeouts = new Timeouts(
+        () => readSettings(settingsFile),
+        (message) => notifier.notify("warning", message),
+        settingsFile,
+      )
+      const limit = (step: TimeoutKey) => timeouts.ms(step)
       // An option that cannot name a runtime is reported before anything is looked up: a
       // fallback to `VIBE_ACP_PATH` or `PATH` would run an install the operator did not
       // point at, and look like a working setup (§3.1, docs/CONFIGURATION.md).
@@ -337,6 +346,9 @@ export default Plugin.define({
             return true
           }),
         ).catch(() => false)
+      // A slow step is a line a report is read from, whatever `VIBE_AGENT_DEBUG` says, and no
+      // surface's business: sessions, the spare and discovery all write it here (§3.1, §3.11).
+      const onSlow = (slow: SlowStep) => log.line(`[vibe-agent] step.slow ${JSON.stringify(slow)}`)
       const sessions = new Sessions({
         // A surface shows the figure from this, and asks `cost` for what it missed (§3.6).
         onCost: (sessionID, usd) => costs.publish(sessionID, usd),
@@ -364,6 +376,8 @@ export default Plugin.define({
         // stderr and in this plugin's own log file (§3.11), each payload bounded and one
         // activation capped at 200 of them.
         ...(env.VIBE_AGENT_DEBUG ? { note: (event, data) => log.debug(event, data) } : {}),
+        limit,
+        onSlow,
         directory,
         history,
         onTitle: adoptTitle,
@@ -714,7 +728,7 @@ export default Plugin.define({
         const attempt = yield* Effect.promise(async () => {
           try {
             const found = await discover(
-              discoveryInput({ binary: runtime.binary, args, containment, env, signal: discovery.signal }),
+              discoveryInput({ binary: runtime.binary, args, containment, env, signal: discovery.signal }, { limit, onSlow }),
             )
             if (found.warning) notifier.notify("warning", `discovery.cleanup ${sanitize(found.warning)}`)
             if (found.restore) notifier.notify("warning", `discovery.restore ${sanitize(found.restore)}`)
@@ -893,14 +907,18 @@ const FAILED = "discovery.failed "
  * a single place to be asserted, instead of a call site that silently drifts from the
  * session launcher.
  */
-export function discoveryInput(input: {
-  readonly binary: string
-  readonly args: readonly string[] | undefined
-  readonly containment: "job" | "taskkill"
-  readonly env: NodeJS.ProcessEnv
-  readonly signal: AbortSignal
-}): DiscoverInput {
+export function discoveryInput(
+  input: {
+    readonly binary: string
+    readonly args: readonly string[] | undefined
+    readonly containment: "job" | "taskkill"
+    readonly env: NodeJS.ProcessEnv
+    readonly signal: AbortSignal
+  },
+  bounds: Pick<DiscoverInput, "limit" | "onSlow"> = {},
+): DiscoverInput {
   return {
+    ...bounds,
     binary: input.binary,
     ...(input.args ? { args: input.args } : {}),
     containment: input.containment,

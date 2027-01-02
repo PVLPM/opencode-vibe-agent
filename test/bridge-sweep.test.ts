@@ -17,8 +17,8 @@ import { spawn } from "node:child_process"
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
-import { Bridge, ENDPOINT_TTL_MS, sweepStaleEndpoints } from "../src/acp/bridge.ts"
+import { dirname, join } from "node:path"
+import { Bridge, ENDPOINT_TTL_MS, bridgeEndpoint, sweepStaleEndpoints } from "../src/acp/bridge.ts"
 
 const WINDOWS = process.platform === "win32"
 
@@ -157,7 +157,9 @@ describe.skipIf(WINDOWS)("the endpoints an earlier generation left behind", () =
 
 describe.skipIf(WINDOWS)("a bridge that starts", () => {
   test("it sweeps the directory it binds in, before it binds", async () => {
-    const stale = join(tmpdir(), `vibe-agent-bridge-${OTHER}.sock`)
+    // Under `/tmp` when the temp directory is too long for a socket path, as `bun test` makes it on macOS.
+    const endpoint = bridgeEndpoint(process.platform, tmpdir(), FRESH)
+    const stale = join(dirname(endpoint.directory ?? endpoint.path), `vibe-agent-bridge-${OTHER}.sock`)
     const bridge = new Bridge(
       { binary: "node", script: "/plugin/src/bridge.mjs", name: FRESH },
       { onHello: () => {}, onCall: () => {}, onCancel: () => {}, onClose: () => {} },

@@ -637,6 +637,26 @@ interface Script {
   readonly mcpDescriptorCache?: boolean
   readonly stallInitializeMs?: number
   /**
+   * Requests never answered: a method name, `session/set_config_option=<value>` for one
+   * value, or `session/prompt=<command>` for a command a prompt runs. `hangOnce` is the same
+   * for the first child of the state directory only.
+   */
+  readonly hang?: readonly string[]
+  readonly hangOnce?: readonly string[]
+  /**
+   * Hang the first matching request in the whole state directory, whichever child serves it: a
+   * request retried in a replacement child answers.
+   */
+  readonly hangFirst?: readonly string[]
+  /**
+   * `_rewind/to` applies the cut and then never answers, as a runtime that finished the undo and
+   * froze before replying. `"drift"` also drops the entry before the target, so a replay
+   * afterwards matches neither the state before the undo nor the cut that was asked for.
+   */
+  readonly rewindThenHang?: boolean | "drift"
+  /** How long each named method waits before it is handled. */
+  readonly delayMs?: Readonly<Record<string, number>>
+  /**
    * Delay spawning the MCP servers a `session/new` or `session/load` declares until this
    * many ms after that reply, as Vibe's background discovery can run after the session
    * opens. A number applies to both; an object names them separately (`new`, `load`).
@@ -814,6 +834,18 @@ function commandLine(text: string): string | undefined {
   return name !== undefined && COMMANDS.has(name) ? trimmed : undefined
 }
 
+/** The text of an ACP prompt, joined from its text blocks. */
+function promptText(prompt: unknown): string {
+  let text = ""
+  if (Array.isArray(prompt)) {
+    for (const block of prompt) {
+      const piece = (block as { text?: string }).text
+      if (piece !== undefined) text += piece
+    }
+  }
+  return text
+}
+
 /** One user message this fixture accepted: what the runtime journals, and what it replays. */
 interface JournalEntry {
   readonly sessionId: string
@@ -870,6 +902,22 @@ function replaceJournal(sessionId: string, entries: ReadonlyArray<JournalEntry>)
  */
 function journal(sessionId: string): ReadonlyArray<Step> {
   return journalEntries(sessionId).map((entry) => ({ accept: entry.text, messageId: entry.messageId }))
+}
+
+/** Which child of this state directory this is, counted only for a script that needs it. */
+const childIndex = script.hangOnce === undefined ? 0 : counter("hang-child")
+
+function hung(method: string | undefined, value: string): boolean {
+  const named = [...(script.hang ?? []), ...(childIndex === 0 ? (script.hangOnce ?? []) : [])]
+  return named.some((entry) => entry === method || entry === `${method}=${value}`)
+}
+
+/** Whether this is the first request named in `hangFirst`, whichever child serves it. */
+function hungFirst(method: string | undefined, value: string): boolean {
+  const named = script.hangFirst ?? []
+  if (!named.some((entry) => entry === method || entry === `${method}=${value}`)) return false
+  const slot = `${method}=${value}`.replaceAll(/[^A-Za-z0-9_-]/g, "_")
+  return counter(`hang-first-${slot}`) === 0
 }
 
 /** The next 0-based value of one counter in the state directory. */
@@ -1144,11 +1192,13 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
       }
     }
     if (step.text !== undefined) {
-      update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: step.text } }, sessionId)
+      const { text, messageId } = step
+      update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text }, messageId }, sessionId)
       continue
     }
     if (step.thought !== undefined) {
-      update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: step.thought } }, sessionId)
+      const { thought, messageId } = step
+      update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: thought }, messageId }, sessionId)
       continue
     }
     if (step.title !== undefined) {
@@ -1439,6 +1489,21 @@ async function handle(line: string): Promise<void> {
     return
   }
 
+  // A prompt hangs by the command it runs, so `/compact` can be held while an ordinary
+  // message is answered; the logged prompt keeps it in the harness's prompt list.
+  const hangValue =
+    method === "session/prompt" ? (commandLine(promptText(params.prompt)) ?? "") : String(params.value)
+  if (hung(method, hangValue) || hungFirst(method, hangValue)) {
+    log(
+      method === "session/prompt"
+        ? { ev: "recv", method, sessionId: params.sessionId, prompt: params.prompt, value: hangValue, hung: true }
+        : { ev: "recv", method, value: params.value, hung: true },
+    )
+    return
+  }
+  const wait = script.delayMs?.[method ?? ""]
+  if (wait !== undefined) await delay(wait)
+
   switch (method) {
     case "initialize": {
       log({ ev: "recv", method, clientInfo: params.clientInfo, capabilities: params.clientCapabilities })
@@ -1543,8 +1608,14 @@ async function handle(line: string): Promise<void> {
       // the runtime's own history does not hold it.
       for (const step of script.load?.replay ?? journal(sessionId)) {
         if (emitAccept(step, sessionId)) continue
+        // A reply keeps its entry id from the live stream to the replay (`messageId`).
         if (step.text !== undefined) {
-          update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: step.text } }, sessionId)
+          const { text, messageId } = step
+          update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text }, messageId }, sessionId)
+        }
+        if (step.thought !== undefined) {
+          const { thought, messageId } = step
+          update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: thought }, messageId }, sessionId)
         }
         if (step.call) {
           update(
@@ -1628,8 +1699,14 @@ async function handle(line: string): Promise<void> {
         return
       }
       const removed = entries[at]!
-      replaceJournal(sessionId, entries.slice(0, at))
-      log({ ev: "recv", method, sessionId, messageId, restoreFiles: params.restoreFiles })
+      const cut = script.rewindThenHang === "drift" ? entries.slice(0, Math.max(0, at - 1)) : entries.slice(0, at)
+      replaceJournal(sessionId, cut)
+      log(
+        script.rewindThenHang
+          ? { ev: "recv", method, sessionId, messageId, restoreFiles: params.restoreFiles, hung: true }
+          : { ev: "recv", method, sessionId, messageId, restoreFiles: params.restoreFiles },
+      )
+      if (script.rewindThenHang) return
       send({
         id,
         result: { messageContent: removed.text, restoreErrors: [], restoredPaths: [] },
@@ -1722,10 +1799,8 @@ async function handle(line: string): Promise<void> {
       const sessionId = String(params.sessionId)
       log({ ev: "recv", method, sessionId, prompt: params.prompt })
       const prompt = counter("prompt-index")
-      const text = (params.prompt as ReadonlyArray<{ text?: string }> | undefined)
-        ?.map((block) => block.text ?? "")
-        .join("")
-      const command = commandLine(text ?? "")
+      const text = promptText(params.prompt)
+      const command = commandLine(text)
       // Claimed before the echo: a prompt that reaches the model owns its scripted turn
       // even while this fixture is still holding the acceptance it would stream, which is
       // what a child killed inside that window must not shift for the one behind it.

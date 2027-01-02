@@ -41,6 +41,15 @@ import { sanitize } from "../redact.ts"
 import type { NoticeOptions } from "../notify.ts"
 import type { NoticeLevel } from "../notices.ts"
 import { cleanTitle } from "../title.ts"
+import {
+  awakeBetween,
+  HOST_CLOCK,
+  StepTimeout,
+  type Clock,
+  type SlowStep,
+  type StepKey,
+  type TimeoutKey,
+} from "../timeouts.ts"
 import { extendSummary, type CompactMessage } from "./compaction.ts"
 import { settles, stopAll, type SpawnSeam, type Teardown } from "../runtime/process.ts"
 import {
@@ -232,11 +241,27 @@ interface ContextSnapshot {
   readonly places: ReadonlyMap<string, ContextPlace>
 }
 
+/** What an undo had cut when its first attempt sent `_rewind/to` (§3.4). */
+interface RewindCut {
+  readonly ids: ReadonlyArray<string | undefined>
+  readonly messageId: string
+  readonly kept: ReadonlyArray<number>
+  readonly count: number
+}
+
 /** One staged or committed revert still waiting to be applied, with its boundary snapshot. */
 interface RevertTarget {
   readonly to: string
   readonly context?: ContextSnapshot
+  /** What a first attempt cut before Stop ended its turn; the next drain compares the replay against it (§3.4). */
+  readonly cut?: RewindCut
 }
+
+/** How one attempt to apply an undo ended (§3.4). */
+type RewindResult =
+  | { readonly outcome: "applied" }
+  | { readonly outcome: "failed" }
+  | { readonly outcome: "stopped"; readonly cut: RewindCut | undefined }
 
 interface Launcher {
   readonly binary: string | undefined
@@ -271,6 +296,12 @@ export interface SessionOptions {
   }) => boolean | Promise<boolean>
   /** Decision trace: used by tests and by the packaged gates, never for secrets. */
   readonly note?: (event: string, data?: Record<string, unknown>) => void
+  /** A step's or the reply's limit in milliseconds, asked as each one starts; absent bounds none (§3.1). */
+  readonly limit?: (step: TimeoutKey) => number | undefined
+  /** The clock the reply limit reads and ticks on (§3.1); absent is the host's. */
+  readonly clock?: Clock
+  /** Hears of a step that used more than half of its limit, from every child started here. */
+  readonly onSlow?: (step: SlowStep) => void
   /**
    * What a refusal a user has to act on is reported through as well as thrown: the one
    * sender that keeps the log line and the toast together (ARCHITECTURE §3.11).
@@ -584,7 +615,7 @@ interface SessionRow {
    */
   cost?: { readonly usd: number; readonly reading: number }
   /** The request in flight, until a replay proves its delivery and the row settles. */
-  inflight?: Seen & { wakes?: string[]; messages?: number; sentHash?: string }
+  inflight?: Seen & { wakes?: string[]; messages?: number; sentHash?: string; after?: string }
 }
 
 /** One ACP call announced in the stream; the permission request carries only its id. */
@@ -600,6 +631,9 @@ interface Call extends AnnouncedCall {
    */
   bridged: boolean
 }
+
+/** What pauses a turn's silence clock: an unanswered call, a permission, a question or the stale-turn backoff (§3.1). */
+type QuietHold = Park | { readonly kind: "permission" | "question" | "backoff" }
 
 /** One call's announcement, as the permission relay sees it. */
 interface Live {
@@ -628,6 +662,10 @@ interface Live {
   readonly fibers: Set<Fiber.Fiber<void, unknown>>
   /** Set once this turn's prompt was sent; later usage updates are its own. */
   delivered: boolean
+  /** Set for a command turn, whose messages never enter Vibe's history. */
+  command?: true
+  /** Set once this turn gave up an unproven message's session for a seeded one (§3.1). */
+  unproven?: true
   /** The count this turn's prompt delivers, which is what an acknowledgement records. */
   seen?: Seen
   /** Set once Vibe showed it took this prompt: evidence, or a successful response. */
@@ -640,7 +678,7 @@ interface Live {
   covers?: number[]
   /** The marker this turn wrote, kept so an unsettled turn blocks the next one here too. */
   marker?: {
-    readonly inflight: Seen & { readonly wakes?: readonly string[]; readonly sentHash?: string }
+    readonly inflight: Seen & { readonly wakes?: readonly string[]; readonly sentHash?: string; readonly after?: string }
     readonly prior?: Seen
     readonly messages?: number
   }
@@ -682,6 +720,22 @@ interface Live {
    * completed restart.
    */
   restartFailed?: true
+  /**
+   * When the current silence from Vibe began, on the session's clock: the moment this turn's
+   * prompt left or the last message arrived, moved while a call or ask pauses it (§3.1). Read
+   * through `quiet`.
+   */
+  quietSince?: number
+  /** When the pause currently holding the silence clock began, if any. */
+  quietPause?: number
+  /** The last moment the silence clock counted from, so a tick after sleep counts for at most two. */
+  quietLast?: number
+  /** The `reply` limit this turn was armed with, in milliseconds; absent is no limit. */
+  quietLimit?: number
+  /** Stops the repeating clock that ends a silent reply; cleared on every way the turn ends. */
+  quietStop?: () => void
+  /** The unanswered calls and asks that pause the silence clock. */
+  holds?: Set<QuietHold>
   /** The last cumulative counters seen while this turn's prompt was in flight. */
   usage?: Counts
   /**
@@ -840,7 +894,7 @@ interface Entry {
    * the row predates that count.
    */
   unverified?: {
-    readonly inflight: Seen & { readonly wakes?: readonly string[]; readonly sentHash?: string }
+    readonly inflight: Seen & { readonly wakes?: readonly string[]; readonly sentHash?: string; readonly after?: string }
     readonly prior?: Seen
     readonly messages?: number
     /** Every wake id the row claims, committed plus in-flight. */
@@ -852,6 +906,11 @@ interface Entry {
   replayedIds?: Array<string | undefined>
   /** The `messageId` `replayed` ends with, so that message's chunks concatenate. */
   replayId?: string
+  /**
+   * Vibe's id for the last message this session holds, `""` for none; absent when unknown.
+   * A marker records it, and a replay that still ends there never took the message.
+   */
+  tail?: string
   /** Set while a `session/load` replay is arriving, so its updates are dropped. */
   loading: boolean
   /** The config options in force: present while the session is open in this child. */
@@ -887,6 +946,12 @@ interface Entry {
    * once per checkpoint, so a turn that re-sends the same one does not compact it again.
    */
   mirrored?: string
+  /**
+   * The checkpoint whose mirror reached the `compact` limit in this process (§3.3). The
+   * mirror is not tried again for it: every message that opens with it would wait out the
+   * limit. Memory only; Vibe's history stays uncompacted until a later checkpoint.
+   */
+  mirrorTimedOut?: string
   /**
    * The in-flight `/compact` whose updates the registry is reading (§3.3). Present only
    * while a compaction hook is waiting; its updates never enter a turn's stream.
@@ -1263,10 +1328,25 @@ function unfinished(park: Park): string {
   )
 }
 
+/** The one restart a message or a branch operation may spend after a step timed out (§3.1). */
+interface Restarts {
+  /** The timeout that spent it; set means the next timeout fails instead of restarting. */
+  first?: StepTimeout
+}
+
+/** What a replay shows of a marked message (§3.1). */
+type Verdict = "delivered" | "unsent" | "unknown"
+
 /** What one turn sends: the seed of a new session, or the inputs not yet delivered. */
 interface Plan {
   readonly seedSession: boolean
   readonly restart: boolean
+  /**
+   * A seed this turn sends for an undo or fork that reached its limit twice or whose saved
+   * session matched neither side (§3.4). The old row stays until the new session opens,
+   * and the prompt that leaves carries the one warning saying the session was rebuilt.
+   */
+  readonly rebuild?: boolean
   /**
    * The seed of a new session, rendered when it is sent: the instruction strip depends on
    * a trust status only the `session/new` answer carries (§3.2), so it cannot be decided
@@ -1275,6 +1355,8 @@ interface Plan {
   readonly seed: () => string
   /** The foreign turns this prompt renders before the new user input, when it catches up. */
   readonly catchUp: CatchUp | undefined
+  /** The catch-up an unproven message's prompt renders, once the replay shows it never arrived. */
+  readonly resend?: CatchUp | undefined
   /** The foreign assistant ids the seed carries, recorded once Vibe accepts it. */
   readonly foreign: ReadonlyArray<string>
   /**
@@ -1970,6 +2052,12 @@ export class Sessions {
   /** A fork still resolving when its child's first request arrives. */
   private readonly forking = new Map<string, Promise<void>>()
   /**
+   * Sessions owed the one warning a rebuilt session earns (§3.4): an undo or fork whose
+   * retry timed out or whose saved replay matched neither side. Written on the prompt that
+   * sends the seed, so a failed start sends no warning early.
+   */
+  private readonly rebuilt = new Set<string>()
+  /**
    * OpenCode reverted this session and the next request must not be treated as
    * an extension of what Vibe already holds. The event is recorded here before
    * any journal read, so a prompt that arrives while the native attempt is
@@ -1986,6 +2074,8 @@ export class Sessions {
    * turn seeds the visible history; that seed settles this with the mark.
    */
   private readonly revertFallback = new Set<string>()
+  /** The undo target each session's drain is applying now, and whether the host cleared it. */
+  private readonly applying = new Map<string, { readonly to: string; cleared: boolean }>()
   /**
    * The revert the host staged but has not committed, with the context that was
    * visible when it staged. The desktop stages a rewind and commits it in the
@@ -2057,8 +2147,10 @@ export class Sessions {
    */
   private spareWanted = false
   private readonly options: SessionOptions
+  private readonly clock: Clock
   constructor(options: SessionOptions) {
     this.options = options
+    this.clock = options.clock ?? HOST_CLOCK
     if (options.hostTools !== undefined) {
       if (!options.bridge) throw new Error("vibe-agent: `hostTools` is set but no bridge runtime was provided")
       this.bridge = new Bridge(options.bridge, {
@@ -2128,7 +2220,8 @@ export class Sessions {
    * without one is `missing-summary`; a failed call is `failed`; neither is reported as an
    * empty summary. An aborted hook sends `session/cancel` and answers `interrupted`, so the
    * caller stores the deterministic fallback instead of waiting on a compaction nobody
-   * reads. The signal is the only way out: there is no deadline.
+   * reads. The signal ends an abandoned hook early; otherwise the `compact` limit bounds the
+   * `/compact` itself (§3.1).
    */
   async compact(
     sessionID: string,
@@ -2212,7 +2305,7 @@ export class Sessions {
     }
     signal?.addEventListener("abort", cancel, { once: true })
     if (signal?.aborted) cancel()
-    const prompt = client.prompt(sessionId, content(COMPACT_COMMAND))
+    const prompt = client.compact(sessionId, content(COMPACT_COMMAND))
     try {
       try {
         const first = await Promise.race([
@@ -2224,13 +2317,22 @@ export class Sessions {
           // Returning a summary that already arrived would release the queue while the
           // `/compact` still runs, so a turn queued behind it can meet the orphan-refusal
           // backoff and its trailing updates are read by no capture. A child that ignores
-          // the cancel is retired at the containment bound; that bound is containment, not a
-          // deadline on `/compact`, and the summary that already arrived is still used.
-          if (!(await settles(prompt, this.options.cancelSettleMs ?? CANCEL_SETTLE_MS))) {
-            await this.retire(entry, "immediate")
-          }
+          // the cancel is retired at the containment bound, which is containment alone; the
+          // summary that already arrived is still used.
+          let timedOut = false
+          void prompt.then(
+            () => undefined,
+            (error) => {
+              timedOut = error instanceof StepTimeout
+            },
+          )
+          const answered = await settles(prompt, this.options.cancelSettleMs ?? CANCEL_SETTLE_MS)
+          if (!answered) await this.retire(entry, "immediate")
           const captured = this.compactedSummary(entry, capture, messages)
           if (captured !== undefined) return captured
+          // A limit or a retirement means the `/compact` may still have finished on disk; a
+          // cancellation Vibe answered in time left the session as it was (§3.2).
+          if (!answered || timedOut) this.forgetSystem(entry, "reopened")
           return { reason: "interrupted" }
         }
       } catch (error) {
@@ -2238,6 +2340,9 @@ export class Sessions {
         // even when the hook was interrupted after the summary reached the capture.
         const captured = this.compactedSummary(entry, capture, messages)
         if (captured !== undefined) return captured
+        // The timed-out `/compact` may still have finished on disk, so the reloaded session
+        // may have lost the block the first prompt carried (§3.2).
+        if (error instanceof StepTimeout) this.forgetSystem(entry, "reopened")
         if (signal?.aborted) return { reason: "interrupted" }
         this.note("session.compact.failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
         return { reason: "failed", detail: sanitize(error, 300) }
@@ -2405,6 +2510,8 @@ export class Sessions {
       counted.add(checkpointId)
     }
     entry.compactions = (entry.compactions ?? 0) + 1
+    // A compacted history no longer ends where it did.
+    entry.tail = undefined
   }
 
   /**
@@ -2655,6 +2762,7 @@ export class Sessions {
     this.contexts.delete(sessionID)
     this.pendingForks.delete(sessionID)
     this.forking.delete(sessionID)
+    this.rebuilt.delete(sessionID)
     this.revertPending.delete(sessionID)
     this.revertFallback.delete(sessionID)
     this.stagedReverts.delete(sessionID)
@@ -2668,6 +2776,16 @@ export class Sessions {
     this.claimed.delete(sessionID)
     this.adopted.delete(sessionID)
     if (this.entries.get(sessionID) === entry) this.entries.delete(sessionID)
+  }
+
+  /**
+   * A fork that could not be cut owes the child's seed the rebuild warning. A child that has
+   * its own session by now never seeds for this, and the mark would surface on a later,
+   * unrelated restart.
+   */
+  private owesRebuild(childID: string): void {
+    const child = this.entries.get(childID)
+    if (child?.vibeSessionId === undefined && child?.live === undefined) this.rebuilt.add(childID)
   }
 
   /**
@@ -2707,6 +2825,7 @@ export class Sessions {
       return
     }
     const work = this.serialised(input.parentID, async () => {
+      let first: StepTimeout | undefined
       try {
         const live = parent.live
         if (live !== undefined) {
@@ -2734,68 +2853,104 @@ export class Sessions {
           this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "no journal edge" })
           return
         }
-        const client = await this.ensureClient(parent)
-        if (!client.capabilities.fork) {
-          this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "runtime has no fork" })
-          return
+        /** The parent journal ids this fork was first asked for; a fork does not change them. */
+        let before: ReadonlyArray<string | undefined> | undefined
+        for (;;) {
+          // Stop, a closed conversation and shutdown are read again before the second
+          // attempt, and no child starts past any of them (§3.1).
+          if (this.disposed || this.closed.has(input.parentID) || this.closed.has(input.sessionID)) return
+          try {
+            if (this.revertPending.has(input.parentID)) {
+              this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "undo not applied" })
+              return
+            }
+            const client = await this.ensureClient(parent)
+            if (!client.capabilities.fork) {
+              this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "runtime has no fork" })
+              return
+            }
+            const reopened = await this.refreshReplay(parent, client)
+            const ids: Array<string | undefined> | undefined = parent.replayedIds
+            const covers: number[] | undefined = parent.covers
+            if (ids === undefined || covers === undefined || ids.length !== covers.length) {
+              this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "replay does not match coverage" })
+              return
+            }
+            const messageId = ids[at]
+            if (messageId === undefined) {
+              this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "no journal id" })
+              return
+            }
+            if (before !== undefined && !sameIds(before, ids)) {
+              this.owesRebuild(input.sessionID)
+              this.note("session.fork.failed", {
+                sessionID: input.sessionID,
+                reason: "the saved parent session changed while the fork was retried",
+              })
+              return
+            }
+            before ??= [...ids]
+            const forked = await reopened.forkSession(
+              "history",
+              parent.vibeSessionId,
+              parent.cwd,
+              messageId,
+              this.bridge?.servers(input.parentID) ?? [],
+            )
+            // The fork is opened on the parent's connection. Release it there so the
+            // child's own `vibe-acp` can load the durable journal; skipping this is
+            // "Session is already open" on the child's first turn. A close that reaches
+            // its limit is retried like any timed-out fork step (§3.4).
+            try {
+              await reopened.closeSession("history", forked.sessionId)
+            } catch (error) {
+              if (error instanceof StepTimeout) throw error
+              this.note("session.fork.close-failed", { sessionID: input.sessionID, reason: sanitize(error, 300) })
+              return
+            }
+            const kept: number[] = covers.slice(0, at + 1)
+            const count = kept.reduce((sum: number, width: number) => sum + width, 0)
+            if (count > snapshot.users.length) return
+            const seen = seenOf(snapshot.users.slice(0, count).map((message) => message.key))
+            // The catch-up entries the fork copies may have carried another provider's answer,
+            // and the child inherits them: its own history holds those answers, so recording
+            // them as delivered keeps it continuing the forked session instead of judging them
+            // unseen and seeding over it. The ones the fork left behind are not carried (§3.4).
+            const foreign = foreignWithin(
+              parent.foreign,
+              await this.visibleHistory(parent),
+              snapshot.users[count]?.id,
+            )
+            this.pendingForks.set(input.sessionID, {
+              vibeSessionId: forked.sessionId,
+              seen,
+              covers: kept,
+              messages: kept.length,
+              foreign,
+              cwd: parent.cwd,
+            })
+            this.note("session.forked", {
+              sessionID: input.sessionID,
+              parentID: input.parentID,
+              vibeSessionId: forked.sessionId,
+              boundary: input.boundary.type,
+            })
+            return
+          } catch (error) {
+            if (!(error instanceof StepTimeout) || !BRANCH_STEPS.has(error.step)) throw error
+            if (first !== undefined) {
+              this.owesRebuild(input.sessionID)
+              this.note("session.fork.failed", { sessionID: input.sessionID, reason: sanitize(error, 300) })
+              return
+            }
+            first = error
+            this.note("step.restart", { sessionID: input.parentID, step: error.step, seconds: error.seconds })
+          }
         }
-        const reopened = await this.refreshReplay(parent, client)
-        const ids = parent.replayedIds
-        const covers = parent.covers
-        if (ids === undefined || covers === undefined || ids.length !== covers.length) {
-          this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "replay does not match coverage" })
-          return
-        }
-        const messageId = ids[at]
-        if (messageId === undefined) {
-          this.note("session.fork.skipped", { sessionID: input.sessionID, reason: "no journal id" })
-          return
-        }
-        const forked = await reopened.forkSession(
-          parent.vibeSessionId,
-          parent.cwd,
-          messageId,
-          this.bridge?.servers(input.parentID) ?? [],
-        )
-        // The fork is opened on the parent's connection. Release it there so the
-        // child's own `vibe-acp` can load the durable journal; skipping this is
-        // "Session is already open" on the child's first turn.
-        try {
-          await reopened.closeSession(forked.sessionId)
-        } catch (error) {
-          this.note("session.fork.close-failed", { sessionID: input.sessionID, reason: sanitize(error, 300) })
-          return
-        }
-        const kept = covers.slice(0, at + 1)
-        const count = kept.reduce((sum, width) => sum + width, 0)
-        if (count > snapshot.users.length) return
-        const seen = seenOf(snapshot.users.slice(0, count).map((message) => message.key))
-        // The catch-up entries the fork copies may have carried another provider's answer,
-        // and the child inherits them: its own history holds those answers, so recording
-        // them as delivered keeps it continuing the forked session instead of judging them
-        // unseen and seeding over it. The ones the fork left behind are not carried (§3.4).
-        const foreign = foreignWithin(
-          parent.foreign,
-          await this.visibleHistory(parent),
-          snapshot.users[count]?.id,
-        )
-        this.pendingForks.set(input.sessionID, {
-          vibeSessionId: forked.sessionId,
-          seen,
-          covers: kept,
-          messages: kept.length,
-          foreign,
-          cwd: parent.cwd,
-        })
-        this.note("session.forked", {
-          sessionID: input.sessionID,
-          parentID: input.parentID,
-          vibeSessionId: forked.sessionId,
-          boundary: input.boundary.type,
-        })
       } catch (error) {
         // A native fork is an optimization over the seed, never a new failure
         // surface: the child's first turn still distinguishes its own errors.
+        if (first !== undefined && parent.unconfirmed !== undefined) this.owesRebuild(input.sessionID)
         this.note("session.fork.failed", { sessionID: input.sessionID, reason: sanitize(error, 300) })
       }
     })
@@ -2815,17 +2970,58 @@ export class Sessions {
    */
   revertStaged(input: { readonly sessionID: string; readonly to: string }): void {
     const context = this.contexts.get(input.sessionID)
-    this.consumedReverts.delete(input.sessionID)
+    // Only a new revert to the same message supersedes the record that a prompt already
+    // applied one to it; the late commit of a different staged undo stays recognised.
+    if (this.consumedReverts.get(input.sessionID) === input.to) this.consumedReverts.delete(input.sessionID)
     this.stagedReverts.set(input.sessionID, {
       to: input.to,
       ...(context === undefined ? {} : { context }),
     })
   }
 
-  /** The host cleared a staged revert, so no prompt may treat it as committed. */
+  /**
+   * The host cleared a staged revert, so no prompt may treat it as committed. A target a
+   * prompt already took into its queue for that revert is dropped with it; if `_rewind/to`
+   * was already sent, Vibe may hold the cut while the host restored its history, so the
+   * next prompt rebuilds from the visible history instead (§3.4).
+   */
   revertCleared(sessionID: string): void {
+    const staged = this.stagedReverts.get(sessionID)
     this.stagedReverts.delete(sessionID)
-    this.consumedReverts.delete(sessionID)
+    const consumed = this.consumedReverts.get(sessionID)
+    // The cleared revert is the staged one, or the one a prompt already consumed when none
+    // is staged; an older waiting target behind a new staged revert is not it.
+    const cleared = staged?.to ?? consumed
+    if (cleared === undefined) return
+    if (consumed === cleared) this.consumedReverts.delete(sessionID)
+    const waiting = this.rewindTargets.get(sessionID)
+    const index = waiting?.findIndex((target) => target.to === cleared) ?? -1
+    if (waiting === undefined || index < 0) {
+      // The drain took it out of the queue and is applying it now: the drain reads this if
+      // a Stop would otherwise put it back.
+      const applying = this.applying.get(sessionID)
+      if (applying?.to === cleared) applying.cleared = true
+      return
+    }
+    const [target] = waiting.splice(index, 1)
+    this.dropCleared(sessionID, target?.cut)
+  }
+
+  /**
+   * What is left once a cleared target is out of the queue. With `_rewind/to` already sent
+   * for it, no other waiting cut can be trusted and the next prompt seeds with the warning.
+   */
+  private dropCleared(sessionID: string, cut: RewindCut | undefined): void {
+    if (cut !== undefined) {
+      this.rewindTargets.delete(sessionID)
+      this.rebuilt.add(sessionID)
+      // A newer undo must not settle the revert this one leaves owed a seed.
+      this.revertFallback.add(sessionID)
+      return
+    }
+    if ((this.rewindTargets.get(sessionID)?.length ?? 0) > 0) return
+    this.rewindTargets.delete(sessionID)
+    if (!this.revertFallback.has(sessionID)) this.settleRevert(sessionID, this.revertPending.get(sessionID))
   }
 
   /**
@@ -2842,8 +3038,10 @@ export class Sessions {
     // The commit of a staged revert a prompt already dealt with owes nothing: the
     // journal was cut, or the flag that prompt set is still there and seeds.
     const consumed = this.consumedReverts.get(sessionID)
-    this.consumedReverts.delete(sessionID)
-    if (consumed === input.to) return
+    if (consumed === input.to) {
+      this.consumedReverts.delete(sessionID)
+      return
+    }
     // Recorded before any await: a prompt that arrives while the journal is
     // being read must not be judged against the old delivered count.
     this.revertPending.set(sessionID, Symbol())
@@ -2874,7 +3072,9 @@ export class Sessions {
     // Host events arrive one at a time for every session, so only an idle session's
     // rewind is awaited: behind a turn it would hold all of them until that turn ends.
     const busy = this.queues.has(sessionID)
-    const work = this.serialised(sessionID, () => this.drainRewinds(entry)).catch((error: unknown) => {
+    const work = this.serialised(sessionID, async () => {
+      await this.drainRewinds(entry)
+    }).catch((error: unknown) => {
       this.note("session.rewind.failed", { sessionID, reason: sanitize(error, 300) })
     })
     if (!busy) await work
@@ -2898,9 +3098,13 @@ export class Sessions {
    * position would land on the journal the missing one left. Settles the revert
    * mark once every target found cut; a failure leaves it set (with the fallback)
    * so the next prompt seeds the visible history. A revert staged while the drain
-   * runs waits for its own commit or the next prompt.
+   * runs waits for its own commit or the next prompt. `restarts` is the message's
+   * shared restart when a prompt drained these (§3.1); each undo gets its own otherwise.
+   * Answers whether a message's Stop ended the drain: the target it stopped is put
+   * back at the front with the cut its first attempt asked for, and the turn ends as
+   * stopped instead of planning (§3.4).
    */
-  private async drainRewinds(entry: Entry): Promise<void> {
+  private async drainRewinds(entry: Entry, restarts?: Restarts, signal?: AbortSignal): Promise<boolean> {
     const sessionID = entry.sessionID
     let applied = false
     while (!this.revertFallback.has(sessionID)) {
@@ -2908,12 +3112,36 @@ export class Sessions {
       if (target === undefined) {
         this.rewindTargets.delete(sessionID)
         if (applied) this.settleRevert(sessionID, this.revertPending.get(sessionID))
-        return
+        return false
       }
-      if (await this.applyRevert(entry, target.to, target.context)) applied = true
-      else this.revertFallback.add(sessionID)
+      const applying = { to: target.to, cleared: false }
+      this.applying.set(sessionID, applying)
+      const result = await this.applyRevert(entry, target, restarts ?? {}, signal).finally(() => {
+        this.applying.delete(sessionID)
+      })
+      if (result.outcome === "applied") {
+        applied = true
+        continue
+      }
+      if (result.outcome === "stopped") {
+        if (!this.disposed && !this.closed.has(sessionID)) {
+          if (applying.cleared) {
+            this.dropCleared(sessionID, result.cut)
+            return true
+          }
+          const waiting = this.rewindTargets.get(sessionID)
+          const restored: RevertTarget = result.cut === undefined ? target : { ...target, cut: result.cut }
+          if (waiting === undefined) this.rewindTargets.set(sessionID, [restored])
+          else waiting.unshift(restored)
+        }
+        return true
+      }
+      // A stopped or closed session has nothing left to seed; anything else falls back.
+      if (this.disposed || this.closed.has(sessionID)) return false
+      this.revertFallback.add(sessionID)
     }
     this.rewindTargets.delete(sessionID)
+    return false
   }
 
   /**
@@ -2921,94 +3149,165 @@ export class Sessions {
    * session queue; a prompt that finds waiting reverts calls it through the same
    * drain, because that turn already holds the queue. Answers whether the journal
    * was cut and recorded; an early return or a failure leaves the revert mark set
-   * so the next prompt seeds the visible history instead.
+   * so the next prompt seeds the visible history instead. A timeout in start, load
+   * or history spends the one restart, after which the saved session is compared
+   * with the cut the first attempt asked for (§3.4). A Stop carried by the message
+   * is read before the second attempt: it ends as stopped with the cut, without a
+   * rebuild, so the target stays owed for the next prompt (§3.4).
    */
   private async applyRevert(
     entry: Entry,
-    to: string,
-    contextSnapshot?: ContextSnapshot,
-  ): Promise<boolean> {
+    target: RevertTarget,
+    restarts: Restarts = {},
+    signal?: AbortSignal,
+  ): Promise<RewindResult> {
     const sessionID = entry.sessionID
+    const { to } = target
+    let cut: RewindCut | undefined = target.cut
     try {
-      if (entry.live !== undefined || this.disposed || this.closed.has(sessionID)) return false
+      if (this.disposed || this.closed.has(sessionID)) return { outcome: "failed" }
+      if (entry.live !== undefined) return { outcome: "failed" }
+      if (signal?.aborted) return { outcome: "stopped", cut }
       // The boundary is read before the child is retired or the journal replayed: an
       // event no journal entry can name must not cost either.
-      const snapshot = contextSnapshot ?? this.contexts.get(sessionID)
-      if (snapshot === undefined) return false
+      const snapshot = target.context ?? this.contexts.get(sessionID)
+      if (snapshot === undefined) return { outcome: "failed" }
       const index = contextIndex(snapshot, to, "rewind")
-      if (index === undefined) return false
+      if (index === undefined) return { outcome: "failed" }
       await this.restore(entry)
-      if (entry.vibeSessionId === undefined) return false
+      if (entry.vibeSessionId === undefined) return { outcome: "failed" }
       const at = this.branchAt(entry, index, "rewind")
-      if (at === undefined) return false
-      const client = await this.ensureClient(entry)
-      const reopened = await this.refreshReplay(entry, client)
-      const ids = entry.replayedIds
-      const covers = entry.covers
-      if (ids === undefined || covers === undefined || ids.length !== covers.length) return false
-      const messageId = ids[at]
-      if (messageId === undefined) return false
-      await reopened.rewindTo(entry.vibeSessionId, messageId, false)
-      // The rewind may have removed the entry that carried the block, so the next prompt
-      // sends it again; this happens before the bookkeeping below can fail or return.
-      this.forgetSystem(entry, "rewound")
-      // The entries before the removed one stay: they are the OpenCode messages before the
-      // entry that contains `to`. A packed entry — the notice a host stores in front of each
-      // user message, a catch-up carrying several turns — goes as a whole, so its messages
-      // ahead of the boundary are no longer in Vibe and the next prompt sends them again;
-      // that is why the count only has to stay at or below the boundary.
-      const kept = covers.slice(0, at)
-      const count = kept.reduce((sum, width) => sum + width, 0)
-      // The rewind edge only answers for the entry that contains the boundary, and that
-      // entry starts at or before it: `count <= index`, always.
-      entry.seen = seenOf(snapshot.users.slice(0, count).map((message) => message.key))
-      // The checkpoint a `/compact` answered described the history before this rewind, so
-      // neither the served summary nor its marker describes what the host shows now.
-      entry.compactedSeen = undefined
-      entry.compacted = undefined
-      entry.covers = kept
-      entry.messages = kept.length
-      // The replay above already opened the shortened session on this child;
-      // keeping its options lets the next turn reuse that one wrapper instead
-      // of loading the same id a second time (which Vibe would subscribe again).
-      entry.pinned = undefined
-      entry.checkedModel = undefined
-      entry.unverified = undefined
-      entry.replayed = undefined
-      // The entries before the removed one are still Vibe's, with the ids the replay
-      // just gave them, so the row keeps naming them (§3.4).
-      entry.replayedIds = ids.slice(0, at)
-      // A removed entry may have carried another provider's answer in its catch-up, and
-      // that answer left the journal with it while OpenCode still shows it. The ids the
-      // retained prefix keeps are the delivered ones; the rest go, so the next prompt
-      // renders them again instead of reading them as already sent (§3.4).
-      const rewound = await this.visibleHistory(entry)
-      const edge = snapshot.users[count]?.id
-      // The first OpenCode message the cut left out is the edge in the history. A cut that
-      // removed the entry starting at the boundary took that message with it, and the last
-      // message it kept then names the same edge.
-      const anchor = rewound.some((message) => message.id === edge) ? edge : snapshot.users[count - 1]?.id
-      const foreign = foreignWithin(entry.foreign, rewound, anchor)
-      entry.foreign = foreign.length === 0 ? undefined : foreign
-      const stored = await this.persist(entry, entry.seen, entry.messages)
-      if (stored !== undefined) {
-        this.note("session.rewind.persist-failed", { sessionID, reason: stored.message })
-        return false
+      if (at === undefined) return { outcome: "failed" }
+      for (;;) {
+        // Stop, a closed conversation and shutdown are read again before the second
+        // attempt, and no child starts past any of them (§3.1).
+        if (this.disposed || this.closed.has(sessionID)) return { outcome: "failed" }
+        if (signal?.aborted) return { outcome: "stopped", cut }
+        try {
+          const client = await this.ensureClient(entry)
+          const reopened = await this.refreshReplay(entry, client)
+          // The cut `_rewind/to` was already sent for; one worked out below is not yet.
+          const asked = cut
+          if (cut === undefined) {
+            const ids = entry.replayedIds
+            const covers = entry.covers
+            if (ids === undefined || covers === undefined || ids.length !== covers.length) {
+              return { outcome: "failed" }
+            }
+            const messageId = ids[at]
+            if (messageId === undefined) return { outcome: "failed" }
+            const kept = covers.slice(0, at)
+            const count = kept.reduce((sum, width) => sum + width, 0)
+            cut = { ids: [...ids], messageId, kept, count }
+          } else {
+            const verdict = rewindVerdict(cut.ids, entry.replayedIds ?? [], cut.messageId, at)
+            if (verdict === "neither") {
+              this.rebuilt.add(sessionID)
+              this.note("session.rewind.failed", {
+                sessionID,
+                reason: "the saved session matched neither the undo nor the state before it",
+              })
+              return { outcome: "failed" }
+            }
+            if (verdict === "applied") {
+              const applied = await this.finishRewind(entry, snapshot, to, at, cut)
+              return { outcome: applied ? "applied" : "failed" }
+            }
+          }
+          // The second attempt reads Stop once more: its start and load can take a while.
+          if (restarts.first !== undefined && signal?.aborted) return { outcome: "stopped", cut: asked }
+          await reopened.rewindTo("history", entry.vibeSessionId, cut.messageId, false)
+          const applied = await this.finishRewind(entry, snapshot, to, at, cut)
+          return { outcome: applied ? "applied" : "failed" }
+        } catch (error) {
+          if (!(error instanceof StepTimeout) || !BRANCH_STEPS.has(error.step)) throw error
+          if (this.disposed || this.closed.has(sessionID)) return { outcome: "failed" }
+          if (signal?.aborted) return { outcome: "stopped", cut }
+          if (restarts.first !== undefined) {
+            this.rebuilt.add(sessionID)
+            this.note("session.rewind.failed", { sessionID, reason: sanitize(error, 300) })
+            return { outcome: "failed" }
+          }
+          restarts.first = error
+          this.note("step.restart", { sessionID, step: error.step, seconds: error.seconds })
+        }
       }
-      // The journal is now genuinely shorter, so the next request is a new
-      // prompt even when its text is identical to the one OpenCode restored.
-      this.note("session.rewound", {
-        sessionID,
-        vibeSessionId: entry.vibeSessionId,
-        boundary: to,
-      })
-      return true
     } catch (error) {
       // The flag stays set: the next turn forces the lineage seed rather
       // than judging a shorter history as already delivered.
+      // A retry refused because the old child is not proven gone still ends in a rebuild.
+      if (restarts.first !== undefined && entry.unconfirmed !== undefined) this.rebuilt.add(sessionID)
       this.note("session.rewind.failed", { sessionID, reason: sanitize(error, 300) })
+      return { outcome: "failed" }
+    }
+  }
+
+  /**
+   * The bookkeeping an applied undo leaves behind, whether the first `_rewind/to`
+   * answered or the saved replay showed the cut after a restart (§3.4).
+   */
+  private async finishRewind(
+    entry: Entry,
+    snapshot: ContextSnapshot,
+    to: string,
+    at: number,
+    cut: RewindCut,
+  ): Promise<boolean> {
+    const sessionID = entry.sessionID
+    // The rewind may have removed the entry that carried the block, so the next prompt
+    // sends it again; this happens before the bookkeeping below can fail or return.
+    this.forgetSystem(entry, "rewound")
+    // The entries before the removed one stay: they are the OpenCode messages before the
+    // entry that contains `to`. A packed entry — the notice a host stores in front of each
+    // user message, a catch-up carrying several turns — goes as a whole, so its messages
+    // ahead of the boundary are no longer in Vibe and the next prompt sends them again;
+    // that is why the count only has to stay at or below the boundary.
+    //
+    // The rewind edge only answers for the entry that contains the boundary, and that
+    // entry starts at or before it: `count <= index`, always.
+    entry.seen = seenOf(snapshot.users.slice(0, cut.count).map((message) => message.key))
+    // The checkpoint a `/compact` answered described the history before this rewind, so
+    // neither the served summary nor its marker describes what the host shows now.
+    entry.compactedSeen = undefined
+    entry.compacted = undefined
+    entry.covers = [...cut.kept]
+    entry.messages = cut.kept.length
+    entry.tail = undefined
+    // The replay above already opened the shortened session on this child;
+    // keeping its options lets the next turn reuse that one wrapper instead
+    // of loading the same id a second time (which Vibe would subscribe again).
+    entry.pinned = undefined
+    entry.checkedModel = undefined
+    entry.unverified = undefined
+    entry.replayed = undefined
+    // The entries before the removed one are still Vibe's, with the ids the replay
+    // just gave them, so the row keeps naming them (§3.4).
+    entry.replayedIds = cut.ids.slice(0, at)
+    // A removed entry may have carried another provider's answer in its catch-up, and
+    // that answer left the journal with it while OpenCode still shows it. The ids the
+    // retained prefix keeps are the delivered ones; the rest go, so the next prompt
+    // renders them again instead of reading them as already sent (§3.4).
+    const rewound = await this.visibleHistory(entry)
+    const edge = snapshot.users[cut.count]?.id
+    // The first OpenCode message the cut left out is the edge in the history. A cut that
+    // removed the entry starting at the boundary took that message with it, and the last
+    // message it kept then names the same edge.
+    const anchor = rewound.some((message) => message.id === edge) ? edge : snapshot.users[cut.count - 1]?.id
+    const foreign = foreignWithin(entry.foreign, rewound, anchor)
+    entry.foreign = foreign.length === 0 ? undefined : foreign
+    const stored = await this.persist(entry, entry.seen, entry.messages)
+    if (stored !== undefined) {
+      this.note("session.rewind.persist-failed", { sessionID, reason: stored.message })
       return false
     }
+    // The journal is now genuinely shorter, so the next request is a new
+    // prompt even when its text is identical to the one OpenCode restored.
+    this.note("session.rewound", {
+      sessionID,
+      vibeSessionId: entry.vibeSessionId,
+      boundary: to,
+    })
+    return true
   }
 
   /**
@@ -3065,6 +3364,7 @@ export class Sessions {
     this.contexts.clear()
     this.pendingForks.clear()
     this.forking.clear()
+    this.rebuilt.clear()
     this.revertPending.clear()
     this.revertFallback.clear()
     this.stagedReverts.clear()
@@ -3142,7 +3442,12 @@ export class Sessions {
     // before this turn plans a seed from the child's otherwise empty history.
     if (entry.vibeSessionId === undefined && hasForkNotice(input.prompt)) {
       const until = Date.now() + FORK_NOTICE_GRACE_MS
-      while (Date.now() < until && !this.forking.has(sessionID) && !this.pendingForks.has(sessionID)) {
+      while (
+        !input.signal.aborted &&
+        Date.now() < until &&
+        !this.forking.has(sessionID) &&
+        !this.pendingForks.has(sessionID)
+      ) {
         await new Promise<void>((resolve) => {
           const timer = setTimeout(resolve, 25)
           timer.unref?.()
@@ -3152,9 +3457,14 @@ export class Sessions {
     // A fork that completed before this child's first request replaces the
     // seeded copy: the forked Vibe session already holds the history through the
     // boundary, so only the visible keys up to it count as delivered. If the
-    // event is still resolving, wait for it instead of racing into a seed.
+    // event is still resolving, wait for it instead of racing into a seed, and
+    // let Stop end the turn without waiting the fork out (§3.1).
     const forking = this.forking.get(sessionID)
-    if (forking !== undefined) await forking
+    if (forking !== undefined) await untilAborted(forking, input.signal)
+    if (input.signal.aborted) {
+      input.emit({ type: "finish", reason: "stop", raw: "aborted before start" })
+      return
+    }
     const pending = this.pendingForks.get(sessionID)
     if (pending !== undefined) {
       this.pendingForks.delete(sessionID)
@@ -3175,14 +3485,6 @@ export class Sessions {
       } else {
         this.note("session.fork.skipped", { sessionID, reason: "directory changed" })
       }
-    }
-    // A row left behind by a host that died mid-request is checked against the
-    // reopened session's replay, never resumed blindly — and a request that cannot
-    // reconstruct the marker's payload cannot be checked at all. That row keeps the
-    // safe refusal, and the turn stops here: no child is spawned, and the input is
-    // not silently dropped either. See `confirm` for the reconcilable case.
-    if (entry.unverified !== undefined && !extendsDelivered(entry.unverified.inflight, visible.keys)) {
-      entry.stale = CANNOT_RESUME
     }
     if (entry.stale !== undefined) throw new Refused(entry.stale)
     // The provider that wrote each assistant message is not in the prompt's lineage
@@ -3268,7 +3570,14 @@ export class Sessions {
       if (waiting === undefined) this.rewindTargets.set(sessionID, [staged])
       else waiting.push(staged)
     }
-    await this.drainRewinds(entry)
+    // An undo drained here shares this message's one restart (§3.1). A Stop while it
+    // waits ends the message here: the undo is still owed, and the mark it keeps must
+    // not make a stopped turn run its lineage restart (§3.4).
+    const restarts: Restarts = {}
+    if (await this.drainRewinds(entry, restarts, input.signal)) {
+      input.emit({ type: "finish", reason: "stop", raw: "aborted before start" })
+      return
+    }
     // The drain settles the mark when every waiting revert cut; a failure keeps it
     // (and the fallback set) so the plan seeds the visible history.
     const unverified = entry.unverified !== undefined
@@ -3332,14 +3641,16 @@ export class Sessions {
     // What Vibe missed can often be caught up in the session it still has: the other
     // provider's turns after the last user message Vibe received, rendered before the
     // new input. A fresh session has nothing to catch up with, so it seeds instead.
-    const missed =
-      !unverified && entry.vibeSessionId !== undefined && fresh
-        ? catchUpOf(history, entry.seen?.count ?? 0, visible.users)
-        : undefined
+    // An unproven message is caught up from the count before it, and only once the replay
+    // shows it never arrived (`resend`).
+    const behindFrom = unverified ? entry.unverified?.prior?.count : entry.seen?.count
+    const caught =
+      entry.vibeSessionId !== undefined && fresh ? catchUpOf(history, behindFrom ?? 0, visible.users) : undefined
+    const missed = unverified ? undefined : caught
     // A command prompt must open with the command for Vibe to run it (§3.2), so a delta
     // cannot carry one. That command is answered alone and the turns stay undelivered,
     // which is what keeps a delta Vibe never read out of the record.
-    const held = missed !== undefined && commandPrompt(visible.users.slice(missed.users)) !== undefined
+    const held = caught !== undefined && commandPrompt(visible.users.slice(caught.users)) !== undefined
     const catchUp = missed !== undefined && !held && !continues ? missed : undefined
     // A held delta is neither a catch-up nor a reason to reseed: the command adds no
     // message to Vibe's history, so the session is still the one to catch up in.
@@ -3369,6 +3680,7 @@ export class Sessions {
     const plan: Plan = {
       seedSession,
       restart,
+      rebuild: seedSession && this.rebuilt.has(sessionID),
       seed: () =>
         transcript(
           input.prompt,
@@ -3377,6 +3689,7 @@ export class Sessions {
           this.skillTool(sessionID),
         ).seed,
       catchUp,
+      resend: unverified && !held ? caught : undefined,
       foreign: carried,
       seedForeign,
       all: visible.users,
@@ -3386,7 +3699,11 @@ export class Sessions {
       // Vibe compacts once per checkpoint, and only in the session that has one to mirror.
       // A `/compact` the compaction hook already ran for this very checkpoint is that
       // once: the summary the host stored came from it, so the turn must not repeat it.
-      mirror: continues && entry.mirrored !== opening && entry.compactedSeen === undefined,
+      mirror:
+        continues &&
+        entry.mirrored !== opening &&
+        entry.mirrorTimedOut !== opening &&
+        entry.compactedSeen === undefined,
       behind: continues && witnessed !== undefined ? witnessed.users : [],
     }
 
@@ -3420,13 +3737,14 @@ export class Sessions {
     // This request starts a turn of its own: an earlier failure nobody asked about is past.
     entry.failed = undefined
     try {
-      await this.start(entry, live, input, plan)
+      await this.start(entry, live, input, plan, restarts)
       // The fallback consumed the revert; a failure above keeps the flag so the
       // next request still refuses to read the shorter history as delivered. A
       // restart that threw under a fence keeps it too: its stored row survived the
       // in-memory clear, so the next turn would restore the old Vibe session.
-      if (reverted && !unverified && live.restartFailed !== true) this.settleRevert(sessionID, mark)
+      if (reverted && live.restartFailed !== true) this.settleRevert(sessionID, mark)
     } finally {
+      this.stopQuiet(live)
       if (entry.live === live) entry.live = undefined
       // A turn that ends with a park still live never answers it: the park
       // is failed closed rather than left for a caller that is gone.
@@ -3794,15 +4112,15 @@ export class Sessions {
    * Reconciles a row whose in-flight marker outlived its turn (§3.1), on the replay
    * the reopened session just carried. A replay that ends with exactly the message
    * the marker describes proves Vibe took those messages, so the delivered count
-   * catches up and this turn continues on that very session. A replay that does not
-   * prove it is not proof of the opposite — a compacted or trimmed one lacks what
-   * would show the message arrived — so the session stays refused and nothing is
-   * sent: the child is not retired, the marker is not cleared, and no prompt is
-   * retried.
+   * catches up and this turn continues on that very session. One that ends where the
+   * session did before the message proves it never arrived, so it goes out again with
+   * the new one. A replay that shows neither is no proof of either — a compacted or
+   * trimmed one lacks what would show the message arrived — so the message is never
+   * sent again and the caller moves to a seeded session.
    */
-  private async confirm(entry: Entry, users: ReadonlyArray<string>): Promise<void> {
+  private async confirm(entry: Entry, users: ReadonlyArray<string>, keys: ReadonlyArray<string>): Promise<Verdict> {
     const unverified = entry.unverified
-    if (unverified === undefined) return
+    if (unverified === undefined) return "delivered"
     const { inflight, prior } = unverified
     const last = entry.replayed?.[entry.replayed.length - 1]
     const seeded = users[inflight.count - 1]
@@ -3834,16 +4152,26 @@ export class Sessions {
     // same, so a replay ending with the *earlier* occurrence would look like proof.
     // So the replay has to show what the payload added as well — and for a command, that
     // is nothing: no history entry exists to end it, only the count it started from.
+    const replayed = entry.replayed?.length ?? 0
     const proven =
+      extendsDelivered(inflight, keys) &&
       unverified.messages !== undefined &&
-      (entry.replayed?.length ?? 0) === unverified.messages + adds &&
+      replayed === unverified.messages + adds &&
       (command !== undefined || (last !== undefined && proves(last)))
     if (!proven) {
-      throw new Refused(
-        "vibe-agent: the saved Vibe session was reopened, but its replay does not contain the message the " +
-          "previous request sent, so that request cannot be confirmed. A compacted or trimmed replay cannot prove " +
-          "the message never arrived, so nothing was sent: start a new OpenCode session to continue.",
-      )
+      // The message never arrived only if the session ends exactly where it did before it:
+      // the same count and the same last entry, which a compaction or a trim would change.
+      // Every doubt is "unknown": the message is then never sent again (§3.1).
+      const unread =
+        unverified.messages !== undefined &&
+        replayed === unverified.messages &&
+        inflight.after !== undefined &&
+        inflight.after === entry.tail &&
+        command === undefined &&
+        (prior === undefined || (inflight.count > prior.count && extendsDelivered(prior, keys)))
+      if (!unread) return "unknown"
+      await this.unread(entry, unverified)
+      return "unsent"
     }
     entry.seen = inflight
     entry.unverified = undefined
@@ -3872,12 +4200,39 @@ export class Sessions {
       entry.unverified = unverified
       entry.messages = unverified.messages
       entry.wakes = committed
-      throw new Refused(
-        `vibe-agent: this request was not sent: the saved Vibe session was recovered but that recovery could not ` +
-          `be recorded (${stored.message.replace(/^vibe-agent: /, "")}), so what the session holds is still unproven. ` +
-          "Send the message again once storage is available.",
-      )
+      throw unrecorded(stored)
     }
+    return "delivered"
+  }
+
+  /**
+   * Takes the marker of a message that never arrived out of storage, before anything is
+   * sent: a process that dies between this and the next marker has neither sent it twice
+   * nor recorded it as delivered (§3.1).
+   */
+  private async unread(entry: Entry, unverified: NonNullable<Entry["unverified"]>): Promise<void> {
+    if (entry.vibeSessionId === undefined) return
+    const seen = entry.seen
+    entry.seen = unverified.prior
+    entry.messages = unverified.messages
+    entry.unverified = undefined
+    try {
+      await this.write(entry, this.rowOf(entry, entry.vibeSessionId, entry.seen, entry.messages))
+    } catch (error) {
+      entry.seen = seen
+      entry.unverified = unverified
+      throw unrecorded(new Error(sanitize(error, 300)))
+    }
+  }
+
+  /**
+   * The background notices an unproven message carried are part of what goes out now, in the
+   * message resent or the history seeded, so the prompt that takes it commits them (§3.9).
+   */
+  private carryWakes(entry: Entry, live: Live, unverified: NonNullable<Entry["unverified"]>): void {
+    const committed = new Set(entry.wakes ?? [])
+    const owed = (unverified.wakes ?? unverified.inflight.wakes ?? []).filter((id) => !committed.has(id))
+    if (owed.length > 0) live.wakes = [...new Set([...(live.wakes ?? []), ...owed])]
   }
 
   /**
@@ -3895,10 +4250,11 @@ export class Sessions {
     // exactly them (§3.9). `sentHash` stands for the prompt, recorded only when the
     // request adds a journal entry: it is what proves the arrival when the two counts
     // cannot, and it is a hash because a row holds no message text.
-    const inflight: Seen & { wakes?: string[]; messages?: number; sentHash?: string } = { ...delivering }
+    const inflight: Seen & { wakes?: string[]; messages?: number; sentHash?: string; after?: string } = { ...delivering }
     if (wakes !== undefined && wakes.length > 0) inflight.wakes = [...wakes]
     if (entry.messages !== undefined) inflight.messages = entry.messages
     if (sentHash !== undefined) inflight.sentHash = sentHash
+    if (entry.tail !== undefined) inflight.after = entry.tail
     const row = this.rowOf(entry, entry.vibeSessionId, entry.seen, entry.messages)
     row.inflight = inflight
     try {
@@ -4012,11 +4368,13 @@ export class Sessions {
    * not serve leaves Vibe's history uncompacted, so this asks for the compaction and nothing
    * more. The summary OpenCode stores is its own; Vibe's is Vibe's. A prompt it refuses costs
    * the mirror and not the turn: the session still holds its history, and the next prompt
-   * answers from it.
+   * answers from it. A `/compact` past the compact limit ends the child and takes the
+   * message's one restart (§3.1), which sends the message without a second mirror; the same
+   * checkpoint is not mirrored again in this process.
    */
   private async mirror(client: AcpClient, entry: Entry, sessionId: string, checkpoint: string | undefined): Promise<void> {
     try {
-      await client.prompt(sessionId, content(COMPACT_COMMAND))
+      await client.compact(sessionId, content(COMPACT_COMMAND))
       // Recorded once Vibe took the command, and only then: a refusal that marked the
       // checkpoint done would leave a session that was never compacted standing as one that
       // was, for as long as the host kept showing that checkpoint.
@@ -4025,13 +4383,20 @@ export class Sessions {
       this.vibeCompacted(entry)
       this.note("session.compacted", { sessionID: entry.sessionID })
     } catch (error) {
+      if (error instanceof StepTimeout) {
+        entry.mirrorTimedOut = checkpoint
+        // The timed-out `/compact` may still have finished on disk, so the reloaded session
+        // may have lost the block the first prompt carried (§3.2).
+        this.forgetSystem(entry, "reopened")
+        throw error
+      }
       this.note("session.compact.failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
     }
   }
 
-  private async start(entry: Entry, live: Live, input: RunInput, planned: Plan): Promise<void> {
-    // What this turn sends, and the one thing that can still change it: a reopen the
-    // plugin's own idle retirement made necessary, which falls back to a seed below.
+  private async start(entry: Entry, live: Live, input: RunInput, planned: Plan, restarts: Restarts): Promise<void> {
+    // What this turn sends, and the one thing that can still change it: a saved session
+    // Vibe will not reopen, which `prepared` replaces with a seed.
     let plan = planned
     const onAbort = () => {
       void this.fence(live, "aborted")
@@ -4048,7 +4413,9 @@ export class Sessions {
       // the signal was already aborted: `turn` settles the revert mark that forced
       // it only once `start` returns, so an aborted turn that owed a restart must
       // perform it before the fence check below stops the turn without a spawn.
-      if (plan.restart) await this.restartForTurn(live, entry)
+      // A rebuild after a failed undo keeps the stored row until the new session
+      // opens, so a failed open leaves the old row and the undo owed (§3.4).
+      if (plan.restart) await this.restartForTurn(live, entry, "lineage", plan.rebuild === true)
       // The abort may have arrived while that lineage teardown held the turn: an
       // aborted turn never spawns, so the wait is followed by a fresh check.
       if (live.fenced.value) throw cancelled()
@@ -4056,70 +4423,9 @@ export class Sessions {
       // its bridge has no tools for good: the session moves to a new one. The plugin ends this
       // child itself, as the idle clock does, so a load Vibe refuses recovers on a seed (§4.6).
       if (entry.bridgeLost === true) await this.retire(entry, "graceful", true)
-      let client = await this.connection(entry, live)
-      let opened: SessionResponse
-      try {
-        opened = await this.open(client, entry, live)
-      } catch (error) {
-        // A saved session Vibe will not reopen — after this plugin ended its child for
-        // being idle, or with the journal-poison rejection ("cannot be reconfigured after
-        // session creation") whose replay fails identically on every retry, or while
-        // another OpenCode process has it open, which lasts until that one goes idle —
-        // never recovers by retrying. The turn restarts the lineage and sends the seed a first
-        // turn would have sent, the visible history and nothing else, and says what that
-        // cost (§3.1, §2.4). A row whose in-flight marker is still unproven keeps its
-        // refusal, because a seeded copy would run messages the reopened session may
-        // already hold.
-        const reopening = entry.vibeSessionId
-        const reopen = error instanceof ReopenRefused ? error : undefined
-        const cause = reopen?.cause ?? (entry.idleRetired === true ? "idle" : undefined)
-        if (reopening === undefined || entry.unverified !== undefined || cause === undefined) throw error
-        if (live.fenced.value) throw error
-        const reason = reopen?.reason ?? sanitize(error, 300)
-        this.note("session.reopen.failed", { sessionID: entry.sessionID, reason })
-        this.options.notify?.("warning", replacedNotice(reopening, reason, cause))
-        await this.restartForTurn(live, entry, "reopen")
-        // The seed is the whole visible history, checkpoint included: it is Vibe's context
-        // now, so nothing of the old lineage — nor its mirror — survives (§3.3, §3.4).
-        plan = {
-          ...plan,
-          seedSession: true,
-          restart: false,
-          catchUp: undefined,
-          foreign: plan.seedForeign,
-          checkpoint: false,
-          mirror: false,
-          behind: [],
-        }
-        client = await this.connection(entry, live)
-        opened = await this.open(client, entry, live)
-      }
-      // The session is open; the bridge has to have said hello before a
-      // prompt can be sent, because that hello is what the tools arrived on (§4.6).
-      await this.requireBridge(entry, client, live)
-      // A row storage still marks in flight is reconciled against the replay this
-      // very load carried, before any setting is written and before anything is sent.
-      if (entry.unverified !== undefined) await this.confirm(entry, plan.all)
-      const options = await this.control(client, entry, live, input)
-      const gated = await this.allowance(client, entry, live, input.model, options)
-      // With `allowPayg: false` the guard refuses on a reading whose reset day has passed, and on
-      // one with no usage figure (§5). A refused turn earns no follow read, so either would hold for
-      // the rest of the session: read again first. A figure the gate has just failed to get is not
-      // asked for twice in one turn.
-      const missing = !gated && entry.balance?.usage === undefined
-      if (this.options.allowPayg === false && (missing || resetPassed(entry.balance))) {
-        await this.follow(client, entry, live)
-      }
-      // The allowance the gate read is what `allowPayg: false` refuses on (§5): after the
-      // settings above are written and before anything is sent, so a refused turn dispatches
-      // no prompt and leaves no more trace than the gate's own refusal does.
-      // A turn stopped during that read is over, and has no refusal to report.
-      if (live.fenced.value) return
-      this.guard(entry)
-      // The mirror of the host's own compaction (§3.3): Vibe compacts the session before
-      // this prompt, so what answers is a session that survives the checkpoint instead of
-      // one rebuilding its context from the host's summary.
-      if (plan.mirror) await this.mirror(client, entry, opened.sessionId, plan.all[0])
+      const ready = await this.prepared(entry, live, input, plan, restarts)
+      const { client, opened, options } = ready
+      plan = ready.plan
       this.attested(entry, options, input)
       // What is still undelivered is derived here, not in `turn`: `confirm` can move
       // the delivered count after that plan was made. A checkpoint stands for every message
@@ -4198,6 +4504,7 @@ export class Sessions {
       // against, so it stays where the history is — `seen` still advances, because the
       // message was delivered.
       const adds = command === undefined ? 1 : 0
+      if (command !== undefined) live.command = true
       live.messages = entry.messages === undefined ? undefined : entry.messages + adds
       // Which journal entry this prompt adds, by position. A command adds none; a seed
       // covers every visible message, and a follow-up covers exactly the ones it carries. A
@@ -4223,6 +4530,7 @@ export class Sessions {
           ...(live.wakes === undefined || live.wakes.length === 0 ? undefined : { wakes: [...live.wakes] }),
           ...(entry.messages === undefined ? undefined : { messages: entry.messages }),
           ...(sentHash === undefined ? undefined : { sentHash }),
+          ...(entry.tail === undefined ? undefined : { after: entry.tail }),
         },
         ...(entry.seen === undefined ? undefined : { prior: entry.seen }),
         ...(entry.messages === undefined ? undefined : { messages: entry.messages }),
@@ -4231,6 +4539,9 @@ export class Sessions {
       // only this one carries the ids the row had already committed, which a request Vibe
       // never admitted has to give back (§3.1).
       live.prior = { seen: entry.seen, messages: entry.messages, covers: entry.covers, wakes: entry.wakes }
+      // Said before the marker: on a new session that write replaces the only record of the
+      // earlier message, so a Stop or a dead host during it must not take the warning (§3.1).
+      if (live.unproven === true) this.options.notify?.("warning", unprovenNotice())
       await this.mark(entry, delivering, live.wakes, sentHash)
       try {
         // The mark is the last wait before the prompt, and a cancel can land inside
@@ -4252,6 +4563,10 @@ export class Sessions {
         entry.unannounced = undefined
         live.emit({ type: "text", text: NOTICE })
       }
+      if (planned.rebuild === true && plan.seedSession) {
+        this.rebuilt.delete(entry.sessionID)
+        this.options.notify?.("warning", rebuiltNotice())
+      }
       const pending = this.dispatch(client, entry, opened.sessionId, content(text, images), live)
       // Dispatched from here on: the prompt is out, but only Vibe's evidence — or its
       // answer — establishes that it was taken, which is what the record follows. A steer
@@ -4260,6 +4575,7 @@ export class Sessions {
       // running (§3.5).
       live.delivered = true
       live.pending = pending
+      this.armQuiet(live)
       // A prompt the client abandons never answers, so the turn races its own
       // cancellation instead of waiting for a reply that cannot come.
       const settle = pending.then(
@@ -4270,6 +4586,9 @@ export class Sessions {
         settle,
         live.abandoned.then(() => ({ ok: false as const, error: cancelled() })),
       ])
+      // The prompt settled, whether it answered or failed: the silence clock has no turn left
+      // to end (§3.1).
+      this.stopQuiet(live)
       if (raced.ok) {
         response = raced.value
         // A prompt that answered was taken, whatever it reported: a turn with no
@@ -4308,6 +4627,12 @@ export class Sessions {
       // it against a replay before another turn may run.
       else if (live.delivered && live.accepted !== true && live.marker !== undefined) {
         entry.unverified = live.marker
+      }
+      // A session opened for an unproven message that never got the prompt is let go: the
+      // row still holds the old one and its marker, and the next message decides again.
+      if (live.unproven === true && !live.delivered) {
+        this.dropSession(entry)
+        await this.retire(entry, "immediate")
       }
       // An accepted prompt delivered the notification ids it carried: they are
       // committed to the in-memory ledger and persisted with the turn's row. A request
@@ -4410,6 +4735,8 @@ export class Sessions {
       if (failure instanceof Error) failure = this.explained(failure, entry)
     }
     this.note("turn.ended", { sessionID: entry.sessionID, fenced: live.fenced.value })
+    // A rebuild whose new session never opened keeps the undo owed for another turn (§3.4).
+    if (failure !== undefined && planned.rebuild === true && !live.delivered) live.restartFailed = true
     // The stream this turn was given has ended once the sink moved off it: what is thrown
     // below reaches nobody, so the continuation gets it (§4.6). A fence stays silent.
     const lost = live.violation ?? (live.fenced.value ? undefined : failure)
@@ -4419,6 +4746,130 @@ export class Sessions {
     if (live.fenced.value && live.violation === undefined) return
     if (live.violation !== undefined) throw live.violation
     if (failure !== undefined) throw failure
+  }
+
+  /**
+   * Everything a prompt needs first: the child, its Vibe session, the bridge, the settings,
+   * the account gate and the mirror of a host compaction. A start, load, settings or compact
+   * step past its limit ends the child and this is run once more (§3.1). The only prompt sent
+   * here is the mirror, and a mirror that timed out is not sent again, so running this again
+   * repeats no prompt.
+   */
+  private async prepared(
+    entry: Entry,
+    live: Live,
+    input: RunInput,
+    planned: Plan,
+    restarts: Restarts,
+  ): Promise<{ client: AcpClient; opened: SessionResponse; options: ReadonlyArray<ConfigOption>; plan: Plan }> {
+    let plan = planned
+    /** The Vibe session this message found; absent once it has to make one. */
+    let saved = entry.vibeSessionId
+    /** Why the last child was ended, which ending one over a timeout must not replace. */
+    let idled = entry.idleRetired
+    for (;;) {
+      try {
+        let client = await this.connection(entry, live)
+        let opened: SessionResponse
+        try {
+          opened = await this.open(client, entry, live)
+        } catch (error) {
+          // A saved session Vibe will not reopen — after this plugin ended its child for
+          // being idle, or with the journal-poison rejection ("cannot be reconfigured after
+          // session creation") whose replay fails identically on every retry, or while
+          // another OpenCode process has it open, which lasts until that one goes idle —
+          // never recovers by retrying. The turn restarts the lineage and sends the seed a first
+          // turn would have sent, the visible history and nothing else, and says what that
+          // cost (§3.1, §2.4). A row whose in-flight marker is still unproven keeps its
+          // refusal, because a seeded copy would run messages the reopened session may
+          // already hold.
+          const reopening = entry.vibeSessionId
+          const reopen = error instanceof ReopenRefused ? error : undefined
+          const cause = reopen?.cause ?? (entry.idleRetired === true ? "idle" : undefined)
+          if (reopening === undefined || entry.unverified !== undefined || cause === undefined) throw error
+          if (live.fenced.value || error instanceof StepTimeout) throw error
+          const reason = reopen?.reason ?? sanitize(error, 300)
+          this.note("session.reopen.failed", { sessionID: entry.sessionID, reason })
+          this.options.notify?.("warning", replacedNotice(reopening, reason, cause))
+          await this.restartForTurn(live, entry, "reopen")
+          // The seed has no saved session, and no earlier end of a child left to answer for.
+          saved = undefined
+          idled = undefined
+          plan = asSeed(plan)
+          client = await this.connection(entry, live)
+          opened = await this.open(client, entry, live)
+        }
+        // The session is open; the bridge has to have said hello before a
+        // prompt can be sent, because that hello is what the tools arrived on (§4.6).
+        await this.requireBridge(entry, client, live)
+        // A row storage still marks in flight is reconciled against the replay this
+        // very load carried, before any setting is written and before anything is sent.
+        const unverified = entry.unverified
+        if (unverified !== undefined) {
+          const verdict = await this.confirm(entry, plan.all, plan.keys)
+          if (verdict !== "delivered") this.carryWakes(entry, live, unverified)
+          if (verdict === "unsent") {
+            // A session that never received anything takes the history as its seed.
+            plan =
+              unverified.prior === undefined
+                ? { ...plan, seedSession: true, foreign: plan.seedForeign }
+                : { ...plan, catchUp: plan.resend, foreign: plan.resend?.foreign ?? [] }
+          }
+          if (verdict === "unknown") {
+            // Neither side of the message: the history OpenCode shows seeds a new session.
+            // The row keeps the old one until the new marker replaces it.
+            this.rebuilt.delete(entry.sessionID)
+            live.unproven = true
+            await this.restartForTurn(live, entry, "unproven", true)
+            saved = undefined
+            idled = undefined
+            plan = asSeed(plan)
+            continue
+          }
+        }
+        const options = await this.control(client, entry, live, input)
+        const gated = await this.allowance(client, entry, live, input.model, options)
+        // With `allowPayg: false` the guard refuses on a reading whose reset day has passed, and on
+        // one with no usage figure (§5). A refused turn earns no follow read, so either would hold for
+        // the rest of the session: read again first. A figure the gate has just failed to get is not
+        // asked for twice in one turn.
+        const missing = !gated && entry.balance?.usage === undefined
+        if (this.options.allowPayg === false && (missing || resetPassed(entry.balance))) {
+          await this.follow(client, entry, live)
+        }
+        // The allowance the gate read is what `allowPayg: false` refuses on (§5): after the
+        // settings above are written and before anything is sent, so a refused turn dispatches
+        // no prompt and leaves no more trace than the gate's own refusal does.
+        // A turn stopped during that read is over, and has no refusal to report.
+        if (live.fenced.value) throw cancelled()
+        this.guard(entry)
+        // The mirror of the host's own compaction (§3.3): Vibe compacts the session before
+        // this prompt, so what answers is a session that survives the checkpoint instead of
+        // one rebuilding its context from the host's summary.
+        if (plan.mirror) await this.mirror(client, entry, opened.sessionId, plan.all[0])
+        return { client, opened, options, plan }
+      } catch (error) {
+        if (!(error instanceof StepTimeout) || !(error.step in RESTARTED_STEPS)) throw error
+        // A mirror that timed out is not sent again: the retry prepares the same message
+        // without it (§3.3).
+        if (error.step === "compact") plan = { ...plan, mirror: false }
+        // A session made for this message has received no prompt, and Vibe may not reopen
+        // one: the next attempt, or the next message, makes its own.
+        if (saved === undefined) {
+          entry.vibeSessionId = undefined
+          entry.messages = undefined
+        }
+        const closing = this.retire(entry, "immediate")
+        entry.idleRetired = idled
+        if (live.fenced.value) throw cancelled()
+        if (restarts.first !== undefined) throw gaveUp(restarts.first, error)
+        restarts.first = error
+        this.note("step.restart", { sessionID: entry.sessionID, step: error.step, seconds: error.seconds })
+        await closing
+        await this.reap(entry)
+        if (live.fenced.value || this.disposed || this.closed.has(entry.sessionID)) throw cancelled()
+      }
+    }
   }
 
   /**
@@ -4446,7 +4897,9 @@ export class Sessions {
     } catch (error) {
       // A fenced turn is already being torn down, so its prompt is not resent; any
       // other refusal is what the user has to read.
-      if (live.fenced.value || !turnStillRunning(error)) throw error
+      if (live.fenced.value || live.violation !== undefined || !turnStillRunning(error)) throw error
+      // A refusal is Vibe's answer, so it restarts the silence clock (§3.1).
+      this.touchQuiet(live)
       this.note("turn.orphaned", { sessionID: entry.sessionID })
       // A refusal is Vibe's word that no turn started, so no acceptance this turn has read is
       // its own: the teardown of the abandoned turn lands inside a refused attempt, before the
@@ -4461,7 +4914,7 @@ export class Sessions {
       await client.cancel(sessionId)
       // A stop that landed while the stale turn was being retired fences this turn,
       // so it is not answered with a prompt the user already asked to abandon.
-      if (live.fenced.value) throw error
+      if (live.fenced.value || live.violation !== undefined) throw error
       // The teardown the cancel started takes a moment, and the prompt that reaches Vibe
       // before it ends is refused the same way, so the resend waits it out. Each attempt
       // follows a bounded wait, and one that a fence ends is not attempted at all. Every
@@ -4469,8 +4922,15 @@ export class Sessions {
       // user's message; the last one is thrown once the waits are spent.
       let refusal: unknown = error
       for (const [index, wait] of ORPHAN_BACKOFF_MS.entries()) {
-        await this.pause(live, wait)
-        if (live.fenced.value) throw refusal
+        // The plugin's own wait is not silence from Vibe (§3.1).
+        const hold: QuietHold = { kind: "backoff" }
+        this.holdQuiet(live, hold)
+        try {
+          await this.pause(live, wait)
+        } finally {
+          this.releaseQuiet(live, hold)
+        }
+        if (live.fenced.value || live.violation !== undefined) throw refusal
         this.note("turn.orphan_retry", { sessionID: entry.sessionID, attempt: index + 1 })
         // Cleared before the resend is issued, never after it resolves: an attempt Vibe
         // admits emits its own updates before it answers, so waiting for the answer would
@@ -4479,10 +4939,13 @@ export class Sessions {
         // instant of one refused attempt, and a teardown update that lands inside it is
         // undone with the turn, which is put back to where it stood (§3.1).
         live.recovering = false
+        // The resend is the prompt Vibe answers next, so its silence is counted from here.
+        this.touchQuiet(live)
         try {
           return await client.prompt(sessionId, prompt)
         } catch (retry) {
-          if (live.fenced.value || !turnStillRunning(retry)) throw retry
+          if (live.fenced.value || live.violation !== undefined || !turnStillRunning(retry)) throw retry
+          this.touchQuiet(live)
           // This attempt was refused too, so whatever it was read as accepting belongs to the
           // turn being torn down: the same retraction as the first refusal, for the one window
           // §3.1 leaves — the instant of a refused attempt, between its recovery and this.
@@ -4567,6 +5030,8 @@ export class Sessions {
       onRetrying: (notice) => this.retrying(entry, notice),
       onPermission: (request) => this.permission(entry, request),
       onElicitation: (request, signal) => this.elicitation(entry, request, signal),
+      limit: this.options.limit,
+      onSlow: this.options.onSlow,
     })
     entry.child = client
     this.note("child.started", { sessionID: entry.sessionID })
@@ -4579,7 +5044,7 @@ export class Sessions {
     const forms = await this.formSurface(entry.sessionID)
     client.advertiseElicitation(forms !== undefined)
     try {
-      await client.initialize()
+      await client.initialize("start")
     } catch (error) {
       await this.retire(entry, "immediate")
       throw error
@@ -4677,6 +5142,8 @@ export class Sessions {
         containment: launcher.containment ?? this.options.containment,
         owner: this.owner,
         seam: launcher.seam,
+        limit: this.options.limit,
+        onSlow: this.options.onSlow,
         onUpdate: (notification) => {
           const target = spare?.target
           if (target !== undefined) this.update(target, notification.sessionId, notification.update)
@@ -4712,7 +5179,7 @@ export class Sessions {
         .formSurface(undefined)
         .then(async (found) => {
           client.advertiseElicitation(found !== undefined)
-          await client.initialize()
+          await client.initialize("start")
           if (found !== undefined && !client.elicitationOn()) {
             this.note("elicitation.refused", { cwd: place })
             return undefined
@@ -4770,8 +5237,9 @@ export class Sessions {
     entry.replayed = []
     entry.replayedIds = []
     entry.replayId = undefined
+    entry.tail = ""
     try {
-      const loaded = await client.loadSession(entry.vibeSessionId, entry.cwd, this.bridge?.servers(entry.sessionID) ?? [])
+      const loaded = await client.loadSession("load", entry.vibeSessionId, entry.cwd, this.bridge?.servers(entry.sessionID) ?? [])
       this.trust(entry, loaded)
       entry.options = loaded.configOptions ?? []
       entry.messages = entry.replayed?.length ?? 0
@@ -4830,6 +5298,8 @@ export class Sessions {
       // proven gone refuses the replacement instead of starting beside it.
       await this.reap(entry)
       if (live.fenced.value) throw cancelled()
+      // A turn that waited on a handshake past its limit has had its first attempt (§3.1).
+      if (error instanceof StepTimeout) throw error
       return undefined
     }
     // The spare settled this in its own handshake, before it had an entry to hand it to.
@@ -4995,7 +5465,7 @@ export class Sessions {
       // The host-tool bridge is declared here when the option is on; otherwise
       // the wire is exactly what it always was: `mcpServers: []`.
       const servers = this.bridge?.servers(entry.sessionID) ?? []
-      const created = await client.newSession(entry.cwd, servers)
+      const created = await client.newSession("start", entry.cwd, servers)
       this.trust(entry, created)
       entry.vibeSessionId = created.sessionId
       // A new session has consumed nothing and accepted nothing: those are known
@@ -5003,6 +5473,7 @@ export class Sessions {
       // against and the first marker a count to start from.
       entry.baseline = { input: 0, cached: 0, output: 0 }
       entry.messages = 0
+      entry.tail = ""
       entry.options = created.configOptions ?? []
       this.note("session.created", { sessionID: entry.sessionID })
       this.logBridged(entry)
@@ -5016,11 +5487,12 @@ export class Sessions {
     entry.replayed = []
     entry.replayedIds = []
     entry.replayId = undefined
+    entry.tail = ""
     // A reopened session carries its saved pins into the next turn boundary, not
     // into this snapshot: nothing here is a write this child has made (§3.2).
     entry.pinned = undefined
     try {
-      const loaded = await client.loadSession(sessionId, entry.cwd, this.bridge?.servers(entry.sessionID) ?? [])
+      const loaded = await client.loadSession("load", sessionId, entry.cwd, this.bridge?.servers(entry.sessionID) ?? [])
       // The latest answer is the word, whether or not it reports anything: a load that
       // carries no `_meta` clears a status an earlier answer gave (§3.2).
       this.trust(entry, loaded)
@@ -5034,6 +5506,8 @@ export class Sessions {
       return { ...loaded, sessionId }
     } catch (error) {
       if (live?.fenced.value === true) throw cancelled()
+      // A slow load says nothing about the saved session, which is kept (§3.1).
+      if (error instanceof StepTimeout) throw error
       throw loadFailure(sessionId, error)
     } finally {
       entry.loading = false
@@ -5045,6 +5519,7 @@ export class Sessions {
     entry.vibeSessionId = undefined
     entry.seen = undefined
     entry.messages = undefined
+    entry.tail = undefined
     entry.covers = undefined
     entry.foreign = undefined
     entry.unverified = undefined
@@ -5067,20 +5542,29 @@ export class Sessions {
    * retired, so the seeded session starts on a child that has seen nothing (§3.4). A
    * `reopen` reason is the same drop for a Vibe session the runtime will not load again:
    * the seeded session starts over from the history OpenCode still shows (§3.1).
+   * `keepRow` leaves the stored row naming the old Vibe session until `session/new`
+   * opens the replacement, so a start that never opens it leaves the row and the undo
+   * owed (§3.4).
    */
-  private async restart(entry: Entry, reason: "lineage" | "reopen" = "lineage"): Promise<void> {
+  private async restart(
+    entry: Entry,
+    reason: "lineage" | "reopen" | "unproven" = "lineage",
+    keepRow = false,
+  ): Promise<void> {
     this.note("session.restarted", { sessionID: entry.sessionID, reason })
     // A reopen carries its own warning, which covers any restart still unannounced.
     entry.unannounced = reason === "lineage" && (entry.unannounced === true || (entry.seen?.count ?? 0) > 0)
     this.dropSession(entry)
-    try {
-      await this.write(entry, undefined)
-    } catch (error) {
-      throw new Error(
-        `vibe-agent: the dropped session mapping could not be removed ` +
-          `(${sanitize(error, 300)}), so the next turn would reopen the old Vibe session`,
-        { cause: error },
-      )
+    if (!keepRow) {
+      try {
+        await this.write(entry, undefined)
+      } catch (error) {
+        throw new Error(
+          `vibe-agent: the dropped session mapping could not be removed ` +
+            `(${sanitize(error, 300)}), so the next turn would reopen the old Vibe session`,
+          { cause: error },
+        )
+      }
     }
     await this.retire(entry, "graceful")
   }
@@ -5090,9 +5574,14 @@ export class Sessions {
    * mapping was cleared; a fenced turn swallows it, so the failure stays on `live`
    * for `turn` to keep the revert mark until a later turn restarts.
    */
-  private async restartForTurn(live: Live, entry: Entry, reason: "lineage" | "reopen" = "lineage"): Promise<void> {
+  private async restartForTurn(
+    live: Live,
+    entry: Entry,
+    reason: "lineage" | "reopen" | "unproven" = "lineage",
+    keepRow = false,
+  ): Promise<void> {
     try {
-      await this.restart(entry, reason)
+      await this.restart(entry, reason, keepRow)
     } catch (error) {
       live.restartFailed = true
       throw error
@@ -5203,7 +5692,7 @@ export class Sessions {
     if (live.fenced.value) throw cancelled()
     let response
     try {
-      response = await client.setConfigOption(entry.vibeSessionId ?? "", configId, value, {
+      response = await client.setConfigOption("settings", entry.vibeSessionId ?? "", configId, value, {
         signal,
         stopped: () => live.fenced.value,
         onRetry: (attempt, delayMs) =>
@@ -5211,6 +5700,7 @@ export class Sessions {
       })
     } catch (error) {
       if (live.fenced.value) throw cancelled()
+      if (error instanceof StepTimeout) throw error
       throw new Refused(
         `vibe-agent: Vibe rejected the ${configId} option "${value}", so the request is refused ` +
           `(${sanitize(error, 300)})`,
@@ -5385,6 +5875,114 @@ export class Sessions {
   // -------------------------------------------------------------------- stream
 
   /**
+   * The silence clock of one live turn (ARCHITECTURE §3.1): the moment the current silence
+   * began and whether an unanswered call or ask pauses it. `clock.now() - since` is the silence
+   * counted so far: a running timer discounts time asleep, and while paused `since` moves ahead
+   * with the clock so the difference stays frozen. With `reply: 0` no timer runs, so time asleep
+   * is counted like any other silence.
+   */
+  private quiet(live: Live): { readonly since: number; readonly paused: boolean } {
+    const paused = (live.holds?.size ?? 0) > 0
+    const now = this.clock.now()
+    const since = live.quietSince ?? now
+    if (paused && live.quietPause !== undefined) return { since: since + (now - live.quietPause), paused }
+    return { since, paused }
+  }
+
+  /** Vibe showed it is alive: the reply's silence clock starts over at `now` (§3.1). */
+  private touchQuiet(live: Live): void {
+    const now = this.clock.now()
+    live.quietSince = now
+    live.quietLast = now
+    if (live.holds !== undefined && live.holds.size > 0) live.quietPause = now
+  }
+
+  /** Pauses the reply's silence clock for one unanswered call or ask (§3.1). */
+  private holdQuiet(live: Live, token: QuietHold): void {
+    const holds = (live.holds ??= new Set())
+    if (holds.has(token)) return
+    if (holds.size === 0 && live.quietSince !== undefined && live.quietPause === undefined) {
+      const now = this.clock.now()
+      live.quietPause = now
+      live.quietLast = now
+    }
+    holds.add(token)
+  }
+
+  /** Lets the silence clock move again once nothing waits; the time it counted stays (§3.1). */
+  private releaseQuiet(live: Live, token: QuietHold): void {
+    const holds = live.holds
+    if (holds === undefined || !holds.delete(token) || holds.size > 0) return
+    if (live.quietPause === undefined) return
+    const now = this.clock.now()
+    live.quietSince = (live.quietSince ?? now) + (now - live.quietPause)
+    live.quietPause = undefined
+    live.quietLast = now
+  }
+
+  /** A park no longer waits for its result: its turn's silence clock may move again (§3.1). */
+  private unhold(park: Park): void {
+    const live = this.entries.get(park.sessionID)?.live
+    if (live !== undefined) this.releaseQuiet(live, park)
+  }
+
+  /** Starts the reply's silence clock and, when `reply` is set, its timer (§3.1). */
+  private armQuiet(live: Live): void {
+    const now = this.clock.now()
+    live.quietSince = now
+    live.quietLast = now
+    if (live.holds !== undefined && live.holds.size > 0) live.quietPause = now
+    const limit = this.options.limit?.("reply")
+    if (limit === undefined || limit <= 0) return
+    live.quietLimit = limit
+    // `HOST_CLOCK.every` leaves an unref'd timer: a clock is never a reason to stay up (§3.1).
+    live.quietStop = this.clock.every(Math.min(1_000, limit), () => this.tickQuiet(live))
+  }
+
+  /** Clears the reply's silence timer. Safe on a turn that has none. */
+  private stopQuiet(live: Live): void {
+    live.quietStop?.()
+    live.quietStop = undefined
+  }
+
+  /** One tick of the reply's silence clock; past `reply` the turn is ended and the child retired (§3.1). */
+  private tickQuiet(live: Live): void {
+    const limit = live.quietLimit
+    if (limit === undefined) return
+    const entry = this.entryOf(live)
+    if (
+      entry === undefined ||
+      live.fenced.value ||
+      live.finished.value ||
+      live.violation !== undefined ||
+      this.disposed ||
+      this.closed.has(live.sessionID)
+    ) {
+      this.stopQuiet(live)
+      return
+    }
+    if (this.quiet(live).paused) {
+      live.quietLast = this.clock.now()
+      return
+    }
+    // One tick after the computer slept counts for at most two, as every step limit does (§3.1).
+    const every = Math.min(1_000, limit)
+    const last = live.quietLast ?? this.clock.now()
+    const { now, skipped } = awakeBetween(this.clock, last, 2 * every)
+    live.quietSince = (live.quietSince ?? now) + skipped
+    live.quietLast = now
+    if (now - live.quietSince < limit) return
+    this.stopQuiet(live)
+    const seconds = limit / 1_000
+    live.violation = new Refused(
+      `vibe-agent: Vibe sent nothing for ${seconds} s, so it was stopped. ` +
+        "Your message was not sent again: write a message to continue.",
+    )
+    this.note("turn.silent", { sessionID: entry.sessionID, seconds })
+    void this.retire(entry, "immediate")
+  }
+
+  /**
    * Vibe's own retry notice (`_session/retrying`): a text part in the turn it belongs to,
    * the way §3.4's restart notice is one, so a retry has a reason on screen where the wait
    * is spent. Only the turn that prompted into that session is its reader: a lineage
@@ -5393,14 +5991,12 @@ export class Sessions {
    */
   private retrying(entry: Entry, notice: RetryingNotification): void {
     const live = entry.live
-    // The rule the stream follows: a fenced, closing, finished, recovering or not-yet-delivered
-    // turn is not the one a notice from this session belongs to (§3.5). A steered turn is
-    // closing, and its retry is not something the user is waiting for any more; a recovering
-    // one has no turn of its own yet, so the notice can only be the abandoned turn's.
+    // The rule the stream follows: a fenced, finished, recovering or not-yet-delivered turn is
+    // not the one a notice from this session belongs to (§3.5). A recovering one has no turn
+    // of its own yet, so the notice can only be the abandoned turn's.
     if (
       live === undefined ||
       live.fenced.value ||
-      live.closing.value ||
       live.finished.value ||
       live.recovering === true ||
       !live.delivered
@@ -5408,6 +6004,12 @@ export class Sessions {
       return
     }
     if (entry.vibeSessionId !== undefined && notice.sessionId !== entry.vibeSessionId) return
+    // A retry notice is a message from Vibe for this turn: it restarts the silence clock even
+    // while a steered turn is closing (§3.1).
+    this.touchQuiet(live)
+    // A steered turn is closing, and its retry is not something the user is waiting for any
+    // more, so its notice is not shown.
+    if (live.closing.value) return
     // Only a string category and detail are the notice; anything else would print as junk.
     const category = valueOf(notice, "category")
     const detail = valueOf(notice, "detail")
@@ -5445,6 +6047,11 @@ export class Sessions {
       if (checkpoint) this.recordCheckpoint(entry, update)
       else this.note("turn.orphan_update", { sessionID: entry.sessionID, update: kind })
       return
+    }
+    // Any update from Vibe for this turn restarts the reply's silence clock (§3.1), even a
+    // steered turn's: the limit is what ends a turn Vibe never answers the cancel for.
+    if (live?.delivered === true && !live.fenced.value && !live.finished.value) {
+      this.touchQuiet(live)
     }
     // The first notification that can only follow an accepted prompt is Vibe's own
     // evidence that it took the request, so the delivered count is recorded durably
@@ -5508,6 +6115,17 @@ export class Sessions {
       }
       entry.baseline = carryCounters(counts, entry.baseline)
       return
+    }
+    // The last message this session holds, by Vibe's own entry id: what a marker records
+    // and a replay is compared with. A command's messages never enter that history (§3.1).
+    if (
+      (update.sessionUpdate === "user_message_chunk" ||
+        update.sessionUpdate === "agent_message_chunk" ||
+        update.sessionUpdate === "agent_thought_chunk") &&
+      isString(update.messageId) &&
+      entry.live?.command !== true
+    ) {
+      entry.tail = update.messageId
     }
     if (entry.loading) {
       this.replay(entry, update)
@@ -5823,6 +6441,9 @@ export class Sessions {
   private async permission(entry: Entry, request: PermissionRequest): Promise<PermissionAnswer> {
     const live = entry.live
     if (!live || live.closing.value || live.fenced.value) return "cancelled"
+    // A permission request is a message from Vibe for this turn: it restarts the reply's
+    // silence clock, and the ask pauses it while the user decides (§3.1).
+    this.touchQuiet(live)
     const bare = { request, acpSessionId: entry.vibeSessionId ?? "", calls: live.calls }
     const bridge = this.bridge
     const mapping =
@@ -5873,7 +6494,15 @@ export class Sessions {
       save: [mapping.tool],
       metadata: { provider: "vibe-agent", tool: mapping.tool },
     }
-    const outcome = await decide(this.options.assert, asserted, live.fibers)
+    // An approval waiting for the user pauses the reply's silence clock (§3.1).
+    const hold: QuietHold = { kind: "permission" }
+    this.holdQuiet(live, hold)
+    let outcome: Awaited<ReturnType<typeof decide>>
+    try {
+      outcome = await decide(this.options.assert, asserted, live.fibers)
+    } finally {
+      this.releaseQuiet(live, hold)
+    }
     // A steer or a fence that landed while this decision ran closes the turn, and a grant
     // must not reach a runtime nobody is waiting for: the ask is answered `cancelled` even
     // though the assertion itself allowed (§3.5, §4.6).
@@ -5917,68 +6546,80 @@ export class Sessions {
       return { action: "decline" }
     }
 
-    let form: { readonly id: string }
-    try {
-      form = await forms.create({ sessionID: entry.sessionID, ...mapped.form })
-    } catch (error) {
-      this.note("elicitation.create-failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
-      return { action: "decline" }
+    const live = entry.live
+    const hold: QuietHold = { kind: "question" }
+    if (live !== undefined) {
+      // A question from Vibe restarts the reply's silence clock and pauses it while its form
+      // is created and answered (§3.1).
+      this.touchQuiet(live)
+      this.holdQuiet(live, hold)
     }
-    const key = `${entry.sessionID}|${form.id}`
-    this.elicitations.set(key, { sessionID: entry.sessionID, formID: form.id, forms })
-    this.note("elicitation.created", { sessionID: entry.sessionID, formID: form.id })
-
-    const controller = new AbortController()
-    const forward = () => controller.abort()
-    signal.addEventListener("abort", forward, { once: true })
-    if (signal.aborted) forward()
-    const timer = setTimeout(
-      () => controller.abort(),
-      this.options.elicitationTimeoutMs ?? DEFAULT_ELICITATION_TIMEOUT_MS,
-    )
-    timer.unref?.()
     try {
-      const outcome = await forms.wait({
-        sessionID: entry.sessionID,
-        formID: form.id,
-        signal: controller.signal,
-      })
-      if (outcome.status === "answered") {
-        const content = answerOf(mapped.form.fields, outcome.answer)
-        if (content === undefined) {
-          this.note("elicitation.incomplete", { sessionID: entry.sessionID, formID: form.id })
-          return { action: "decline" }
-        }
-        this.note("elicitation.answered", { sessionID: entry.sessionID, formID: form.id })
-        return { action: "accept", content }
+      let form: { readonly id: string }
+      try {
+        form = await forms.create({ sessionID: entry.sessionID, ...mapped.form })
+      } catch (error) {
+        this.note("elicitation.create-failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
+        return { action: "decline" }
       }
-      this.note("elicitation.ended", {
-        sessionID: entry.sessionID,
-        formID: form.id,
-        reason: outcome.status,
-      })
-      await forms
-        .cancel({
+      const key = `${entry.sessionID}|${form.id}`
+      this.elicitations.set(key, { sessionID: entry.sessionID, formID: form.id, forms })
+      this.note("elicitation.created", { sessionID: entry.sessionID, formID: form.id })
+
+      const controller = new AbortController()
+      const forward = () => controller.abort()
+      signal.addEventListener("abort", forward, { once: true })
+      if (signal.aborted) forward()
+      const timer = setTimeout(
+        () => controller.abort(),
+        this.options.elicitationTimeoutMs ?? DEFAULT_ELICITATION_TIMEOUT_MS,
+      )
+      timer.unref?.()
+      try {
+        const outcome = await forms.wait({
           sessionID: entry.sessionID,
           formID: form.id,
-          ...(outcome.status === "aborted" ? { message: "The question was cancelled." } : undefined),
+          signal: controller.signal,
         })
-        .catch(() => undefined)
-      return { action: outcome.status === "failed" ? "decline" : "cancel" }
-    } catch (error) {
-      this.note("elicitation.wait-failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
-      await forms
-        .cancel({
+        if (outcome.status === "answered") {
+          const content = answerOf(mapped.form.fields, outcome.answer)
+          if (content === undefined) {
+            this.note("elicitation.incomplete", { sessionID: entry.sessionID, formID: form.id })
+            return { action: "decline" }
+          }
+          this.note("elicitation.answered", { sessionID: entry.sessionID, formID: form.id })
+          return { action: "accept", content }
+        }
+        this.note("elicitation.ended", {
           sessionID: entry.sessionID,
           formID: form.id,
-          message: "The question could not be read.",
+          reason: outcome.status,
         })
-        .catch(() => undefined)
-      return { action: "decline" }
+        await forms
+          .cancel({
+            sessionID: entry.sessionID,
+            formID: form.id,
+            ...(outcome.status === "aborted" ? { message: "The question was cancelled." } : undefined),
+          })
+          .catch(() => undefined)
+        return { action: outcome.status === "failed" ? "decline" : "cancel" }
+      } catch (error) {
+        this.note("elicitation.wait-failed", { sessionID: entry.sessionID, reason: sanitize(error, 300) })
+        await forms
+          .cancel({
+            sessionID: entry.sessionID,
+            formID: form.id,
+            message: "The question could not be read.",
+          })
+          .catch(() => undefined)
+        return { action: "decline" }
+      } finally {
+        clearTimeout(timer)
+        signal.removeEventListener("abort", forward)
+        this.elicitations.delete(key)
+      }
     } finally {
-      clearTimeout(timer)
-      signal.removeEventListener("abort", forward)
-      this.elicitations.delete(key)
+      if (live !== undefined) this.releaseQuiet(live, hold)
     }
   }
 
@@ -6051,6 +6692,9 @@ export class Sessions {
     const entry = this.entries.get(sessionID)
     const live = entry?.live
     if (entry !== undefined) entry.caller = transport.id
+    // A bridged call is a message from Vibe for its turn: it restarts the reply's silence
+    // clock, and a call that parks pauses it until answered (§3.1).
+    if (live !== undefined) this.touchQuiet(live)
     const name = JSON.stringify(call.tool)
     if (this.bridge === undefined || !this.advertised(sessionID).some((tool) => tool.name === call.tool)) {
       this.refuseCall(
@@ -6262,6 +6906,7 @@ export class Sessions {
 
   /** OpenCode is done with a call; on the open stream the step's continuation still repeats it. */
   private conclude(park: Park): void {
+    this.unhold(park)
     if (this.entries.get(park.sessionID)?.live?.step.has(park) !== true) return this.drop(park)
     this.stopClock(park)
     this.stopAck(park)
@@ -6270,6 +6915,8 @@ export class Sessions {
 
   /** The command of a call is now OpenCode's background job: only its completion is its result. */
   private detached(park: Park, shellID: string): void {
+    // A call of its own is answered below, which releases its hold on the silence clock; a
+    // listed call still waits for its result, so its hold stays until `complete` (§3.1).
     park.asking = false
     // Vibe was answered without it, so OpenCode's own message will report the result. The start is
     // news to Vibe, and it keeps the step that follows from being an empty one (§4.6). Once the
@@ -6313,6 +6960,8 @@ export class Sessions {
       state: this.openNative(live) || live.detached ? "waiting" : "injected",
     }
     this.parks.set(park.key, park)
+    // A call waiting for its result pauses the reply's silence clock (§3.1).
+    this.holdQuiet(live, park)
     // Vibe abandons a bridged call 60.08 s after it starts, so the answer has to leave before
     // that: the clock is this park's own, and no fence hangs off it (§4.6).
     park.timer = setTimeout(() => this.background(park), this.options.backgroundAfterMs ?? BACKGROUND_AFTER_MS)
@@ -6480,6 +7129,8 @@ export class Sessions {
 
   /** A call the host was given and Vibe no longer waits for: its outcome goes back as a message. */
   private letGo(park: Park): void {
+    // Vibe no longer waits for this call: it pauses the silence clock no longer (§3.1).
+    this.unhold(park)
     this.note("park.cancelled", { sessionID: park.sessionID, toolCallId: park.toolCallId, tool: park.tool })
     // A command already in OpenCode's background reports itself.
     if (park.shellID !== undefined) return this.conclude(park)
@@ -6569,6 +7220,7 @@ export class Sessions {
 
   /** Takes a park out of the registry, with its clocks. */
   private drop(park: Park): void {
+    this.unhold(park)
     this.stopClock(park)
     this.stopAck(park)
     this.parks.delete(park.key)
@@ -6623,6 +7275,8 @@ export class Sessions {
    * answered as not started and said out loud: nothing else would ever tell the user why.
    */
   private background(park: Park): void {
+    // Vibe is told the call is still running; nothing waits for its result any more (§3.1).
+    this.unhold(park)
     park.timer = undefined
     // The host already finished with it: the bound only says the continuation is not coming yet.
     if (park.state === "injected" && park.outcome !== undefined) {
@@ -6693,6 +7347,8 @@ export class Sessions {
 
   /** Answers Vibe from the host's tool event, keeping the call for the continuation to repeat. */
   private answer(park: Park, outcome: Outcome): void {
+    // Vibe has its result: the call no longer pauses the silence clock (§3.1).
+    this.unhold(park)
     this.stopClock(park)
     this.stopAck(park)
     park.state = "answered"
@@ -7330,6 +7986,7 @@ export class Sessions {
 
   private async stopping(live: Live, reason: string): Promise<void> {
     live.fenced.value = true
+    this.stopQuiet(live)
     this.note("turn.fenced", { sessionID: live.sessionID, reason })
     // A fenced step abandons its parks: the parked call is failed closed and
     // any late native result is discarded.
@@ -7368,6 +8025,9 @@ export class Sessions {
    * Nothing else is done to the turn either — the prompt's own `cancelled` answer ends it
    * through the settle path, which joins the fibers and keeps the child: no settle bound,
    * no retirement, no abandon.
+   *
+   * The reply limit still runs on a steered turn: a Vibe that never answers the cancel is
+   * ended by it like any other silence (§3.1).
    *
    * A turn Vibe has not taken yet is not cancelled: the runtime ignores `session/cancel`
    * while no turn is active (`vibe/acp/session.py:40-43`), so the cancel would be dropped
@@ -7530,6 +8190,7 @@ export class Sessions {
     // Whatever ends the child, no clock outlives it: a timer left behind would fire on a
     // session whose child is already gone, and dispose must leave nothing scheduled.
     this.stopIdle(entry)
+    if (entry.live !== undefined) this.stopQuiet(entry.live)
     // The pipe is that child's, so its hello and its silence say nothing about the one that
     // replaces it: the next turn waits for a hello of its own (§4.6). Waking the waiter stops
     // a wait that outlived its child.
@@ -7600,6 +8261,115 @@ export class Sessions {
         "the next attempt retries the teardown.",
     )
   }
+}
+
+/**
+ * The plan of a turn that seeds a new Vibe session. The seed is the whole visible history,
+ * checkpoint included: it is Vibe's context now, so nothing of the old lineage, nor its mirror,
+ * survives (§3.3, §3.4).
+ */
+function asSeed(plan: Plan): Plan {
+  return {
+    ...plan,
+    seedSession: true,
+    restart: false,
+    catchUp: undefined,
+    foreign: plan.seedForeign,
+    checkpoint: false,
+    mirror: false,
+    behind: [],
+  }
+}
+
+/** The steps whose timeout restarts the message, as its error words them (§3.1). */
+const RESTARTED_STEPS: Partial<Record<StepKey, string>> = {
+  start: "starting Vibe",
+  load: "loading the saved session",
+  settings: "changing a setting",
+  compact: "compacting the conversation",
+}
+
+/** The steps whose timeout restarts an undo or a fork once (§3.1, §3.4). */
+const BRANCH_STEPS: ReadonlySet<StepKey> = new Set<StepKey>(["start", "load", "history"])
+
+/** How one step reads in the error a second limit fails a message with (§3.1). */
+const STEP_TAKEN: Readonly<Partial<Record<StepKey, string>>> = {
+  ...RESTARTED_STEPS,
+  history: "rewinding or forking the conversation",
+}
+
+/** What a message fails with once its one restart also reached a limit. */
+function gaveUp(first: StepTimeout, second: StepTimeout): StepTimeout {
+  const took = (timeout: StepTimeout) =>
+    `${STEP_TAKEN[timeout.step] ?? timeout.step} took longer than ${timeout.seconds} s`
+  const said = first.step === second.step ? `${took(second)}, twice` : `${took(second)}, after ${took(first)}`
+  return new StepTimeout(
+    second.step,
+    second.seconds * 1000,
+    `vibe-agent: ${said}, so your message was not sent. It goes to Vibe together with your next message: ` +
+      `write "continue" to go on, or change "timeouts.${second.step}" in vibe-agent.json.`,
+  )
+}
+
+/** What the replay of a saved session says about the cut an interrupted undo asked for (§3.4). */
+type RewindVerdict = "applied" | "not applied" | "neither"
+
+/** Whether two replays list the same journal ids at every position. */
+function sameIds(left: ReadonlyArray<string | undefined>, right: ReadonlyArray<string | undefined>): boolean {
+  return left.length === right.length && left.every((id, index) => id === right[index])
+}
+
+/** Whether the saved replay shows the undo's cut, the state before it, or neither. */
+function rewindVerdict(
+  before: ReadonlyArray<string | undefined>,
+  after: ReadonlyArray<string | undefined>,
+  target: string,
+  at: number,
+): RewindVerdict {
+  // The target is the entry at `at`, so a shorter replay equal to the prefix before it is the cut.
+  if (after.length === at && sameIds(before.slice(0, at), after) && !after.includes(target)) return "applied"
+  if (sameIds(before, after) && after[at] === target) return "not applied"
+  return "neither"
+}
+
+/** Resolves when `work` does or `signal` aborts; a Stop ends a turn waiting on a fork (§3.1). */
+function untilAborted(work: Promise<void>, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve()
+  return new Promise<void>((resolve) => {
+    const done = () => {
+      signal.removeEventListener("abort", done)
+      resolve()
+    }
+    signal.addEventListener("abort", done, { once: true })
+    void work.then(done, done)
+  })
+}
+
+/** What the one warning says when a message's arrival could not be settled (§3.1). */
+function unprovenNotice(): string {
+  return (
+    "Vibe's saved session shows neither that your earlier message arrived nor that it did not, so it may " +
+    "already have run: check what it may have changed before sending it again. This conversation continues in " +
+    "a new Vibe session seeded with the history OpenCode shows."
+  )
+}
+
+/** The refusal for a verdict storage would not take: nothing is sent on it. */
+function unrecorded(error: Error): Error {
+  return new Refused(
+    `vibe-agent: this request was not sent: the saved Vibe session was recovered but that recovery could not ` +
+      `be recorded (${error.message.replace(/^vibe-agent: /, "")}), so what the session holds is still unproven. ` +
+      "Send the message again once storage is available.",
+  )
+}
+
+/** What the one warning a rebuilt session sends says (§3.4). */
+function rebuiltNotice(): string {
+  return (
+    "The Vibe session stopped responding while the conversation was being rewound or forked, and its saved " +
+    "session could not be reused, so the conversation was rebuilt in a new Vibe session from the history " +
+    "OpenCode shows. The messages are intact; Vibe's own tool, approval and cache state starts over."
+  )
 }
 
 /** How a retirement ends the child: after the stdin grace, or now. */

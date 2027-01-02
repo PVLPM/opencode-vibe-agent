@@ -146,11 +146,15 @@ describe("A2 discovery", () => {
     expect(first.restore).toBeUndefined()
 
     // The same run with the runtime refusing that third write: the catalogue is still
-    // served, and the refusal is one line for the caller to log.
+    // served, and the refusal is one line for the caller to log. Below 3.2.5 Vibe persisted
+    // the switch in the user's own configuration, so that line names the original model.
     const refused = fixture({ models: MODELS, refuseConfig: { configId: "model", value: MODELS[0]!.id, after: 1 } })
     const second = await discover({ binary: process.execPath, args: refused.args, env: process.env })
     expect(second.models.length).toBe(MODELS.length)
-    expect(second.restore).toContain("could not be returned to")
+    expect(second.restore).toBe(
+      `vibe-agent: the discovery session could not be returned to ${MODELS[0]!.id} ` +
+        `(vibe-acp session/set_config_option failed: model refuses ${MODELS[0]!.id}).`,
+    )
     expect(second.restore).not.toContain("\n")
     expect(second.warning).toBeUndefined()
   })

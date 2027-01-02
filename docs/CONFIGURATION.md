@@ -6,7 +6,7 @@ The plugin works without configuration. Its settings go in `vibe-agent.json`, in
 - `%USERPROFILE%\.config\opencode\vibe-agent.json` on Windows
 
 `XDG_CONFIG_HOME` and `OPENCODE_CONFIG_DIR` move that directory, as they do for OpenCode. Restart OpenCode after editing the
-file.
+file. [`timeouts`](#time-limits) is the exception: a change to it applies to the next step without a restart.
 
 ```json
 {
@@ -28,6 +28,7 @@ An unknown key or a value of the wrong type is ignored with a warning, and the r
 | `paidUsageWarning` † | `true` | `false` turns off the two paid-use warnings: Vibe is on an API plan, and the allowance is used up and turns are paid from top-up credit. It never changes what is refused. |
 | `idleTimeout` | `5` | Minutes before an idle session's `vibe-acp` process is stopped. `0` or `false` keeps it running. |
 | `prestart` | `true` | Keeps one `vibe-acp` process ready so the first message starts faster. |
+| `timeouts` † | see below | How long Vibe may take for one step. See [Time limits](#time-limits). |
 | `binary` | found automatically | Absolute path to `vibe-acp`. |
 | `args` | none | A list of extra arguments for `vibe-acp`. |
 | `env` † | none | Environment variables for `vibe-acp`. See [Environment variables](#environment-variables). |
@@ -89,6 +90,50 @@ OpenCode crashes. This needs `bun:ffi`. Without it, the plugin refuses to start 
 
 `"containment": "taskkill"` is the fallback for such a host. If OpenCode crashes, Vibe's processes keep running. `taskkill`
 also finds processes by id, so if Vibe has already exited and Windows has reused its id, it can close an unrelated process.
+
+## Time limits
+
+`timeouts` sets how long one step of Vibe may take, in whole seconds from 0 to 86400. `0` means no limit.
+
+```json
+{
+  "timeouts": { "load": 600 }
+}
+```
+
+| Key | Default | Covers |
+| --- | --- | --- |
+| `start` | 180 | starting Vibe, counted from its handshake, and opening a new session |
+| `load` | 300 | loading a saved session |
+| `settings` | 60 | one change of model, level or mode, including its save retries |
+| `history` | 120 | one undo, fork or close request |
+| `discovery` | 600 | one whole model discovery |
+| `compact` | 0 | one `/compact`, from OpenCode's compaction hook or the mirror of a host compaction |
+| `reply` | 0 | silence from Vibe during a turn |
+
+A step that reaches its limit ends that `vibe-acp` process, because the request may still be running in it. While a
+message is being prepared, a `start`, `load`, `settings` or `compact` limit is then followed by one new attempt in a new
+process, and the message is sent once. The `/compact` that mirrors an OpenCode compaction is not sent again on that
+retry, and a checkpoint whose mirror reached the limit is not mirrored again until the plugin restarts. If a limit is
+reached again, the message is not sent and fails with an error that names the step and the setting. The saved Vibe
+session is kept. A `/compact` that OpenCode's compaction hook sends answers with the plugin's fallback summary instead,
+and the next turn loads the saved session in a new process. A discovery that reaches its limit keeps the models already
+listed. An undo or fork that reaches a `start`, `load` or `history` limit is tried once more in a new process: the saved
+session is read again, an undo is kept if it already happened and sent again if not, and a fork is made again from its
+parent. A second limit, or a saved session that matches neither, rebuilds the conversation in a new Vibe session from
+the history OpenCode shows on the next prompt, with one warning. An undo at the start of a message shares that
+message's one retry.
+
+Time the computer spends asleep does not count. `reply` is off by default, because a long silence can be legitimate
+while the model reasons. When set, a turn that hears nothing from Vibe for that long ends that process and fails without
+sending the message again. Any update, Vibe's retrying notice, a permission request, a question or a bridged call
+restarts the silence clock; an unanswered tool call, a permission or a question pauses it, and a command moved to the
+background does not, except a listed call of `parallel` whose result the list still waits for. A steered turn is still
+covered: if Vibe never answers the cancel, the limit ends it. `/compact` is not covered. An edited `reply` applies from
+the next message.
+
+The file is read again before each step, so an edit applies to the next one in every running OpenCode. A wrong entry is
+warned about and ignored. While the file cannot be read or is not valid JSON, the last good values stay in force.
 
 ## How `vibe-acp` is found
 

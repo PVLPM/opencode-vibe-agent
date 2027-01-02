@@ -286,7 +286,7 @@ describe("what outranks what", () => {
     expect(file.warnings).toEqual(['"env" must be an object of variable names to string values, so it is ignored'])
   })
 
-  test.each(["containment", "allowPayg", "paidUsageWarning", "thinking", "thinkingByModel", "env"])(
+  test.each(["containment", "allowPayg", "paidUsageWarning", "thinking", "thinkingByModel", "env", "timeouts"])(
     "`%s` is read from the file alone",
     (key) => {
       // A cloned project's `opencode.json` can set plugin options, so a value that relaxes
@@ -303,6 +303,7 @@ describe("what outranks what", () => {
       expect(resolved.settings.thinking).toBeUndefined()
       expect(resolved.settings.thinkingByModel).toBeUndefined()
       expect(resolved.settings.env).toBeUndefined()
+      expect(resolved.settings.timeouts).toBeUndefined()
       expect(resolved.warnings).toEqual([
         `vibe-agent: the plugin option "${key}" is ignored: it is read only from ${path}`,
       ])

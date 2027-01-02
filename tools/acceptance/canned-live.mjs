@@ -13,7 +13,9 @@
 // calls, a late approval and a user stop. `examples` runs every program the opening note and SKILL.md show,
 // taken from those texts, stops a background command through the skill's two programs, and stops its own server
 // by PID. `mistakes` records what a model reads back after a wrong call. `subagent` runs a child on the canned
-// model and checks when its report reaches the parent.
+// model and checks when its report reaches the parent. `frozen-load`, `frozen-twice` and `frozen-undo`
+// suspend a real vibe-acp this run started, found by its path inside the OpenCode server's process tree
+// and never by image name, during session/load and _rewind/to under a short timeout.
 //
 //   node tools/acceptance/canned-live.mjs --vibe-acp <vibe-acp> --opencode <opencode> \
 //     [--plugin-root <worktree>] [--only undo,parallel] [--out <dir>] [--port 4810] [--keep]
@@ -197,7 +199,12 @@ fs.writeFileSync(
     permissions: ["shell", "read"].map((action) => ({ action, resource: "*needs-approval*", effect: "ask" })),
   }),
 )
-fs.writeFileSync(path.join(opencodeConfig, "vibe-agent.json"), JSON.stringify({ env: { CANNED_LIVE_KEY: PROVIDER_KEY } }))
+const settingsFile = path.join(opencodeConfig, "vibe-agent.json")
+/** The plugin's own settings file: the provider key for every scenario, plus per-scenario limits. */
+function writeSettings(extra = {}) {
+  fs.writeFileSync(settingsFile, JSON.stringify({ env: { CANNED_LIVE_KEY: PROVIDER_KEY }, ...extra }))
+}
+writeSettings()
 
 // The operator's own keys and OpenCode/Vibe variables stay out of the run.
 const env = Object.fromEntries(
@@ -224,11 +231,14 @@ Object.assign(env, {
 // ------------------------------------------------------------------ the OpenCode servers
 
 const servers = []
+const serverPids = []
+let control
 function stop() {
   for (const server of servers.splice(0)) {
     if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(server.pid), "/T", "/F"])
     else server.kill("SIGTERM")
   }
+  control?.close?.()
   modelServer.close()
   modelServer.closeAllConnections()
 }
@@ -244,6 +254,7 @@ async function start(index) {
     stdio: ["ignore", "pipe", "pipe"],
   })
   servers.push(server)
+  serverPids[index] = server.pid
   const log = fs.createWriteStream(path.join(run, `opencode-${index}.log`))
   server.stdout.pipe(log, { end: false })
   server.stderr.pipe(log, { end: false })
@@ -277,6 +288,298 @@ async function start(index) {
   return api
 }
 
+// ------------------------------------------------------------------ freezing a Vibe process
+
+/** Step limits for the frozen scenarios: above an honest step, far below the defaults. */
+const FROZEN_LOAD_SECONDS = 30
+const FROZEN_HISTORY_SECONDS = 15
+
+const VIBE_PATH = (() => {
+  try {
+    return fs.realpathSync.native(args["vibe-acp"]).toLowerCase()
+  } catch {
+    return path.resolve(args["vibe-acp"]).toLowerCase()
+  }
+})()
+const pluginLogFile = path.join(run, "xdg", "data", "opencode", "log", "opencode-vibe-agent.log")
+
+function parseLogLine(line) {
+  const match = /^(\S+) \[(\d+)\] \[vibe-agent\] (\S+)(?: (.*))?$/.exec(line)
+  if (match === null) return undefined
+  let data
+  try {
+    data = match[4] === undefined ? undefined : JSON.parse(match[4])
+  } catch {
+    data = undefined
+  }
+  return { at: match[1], pid: Number(match[2]), event: match[3], data, text: match[4] ?? "" }
+}
+function logLines() {
+  try {
+    return fs.readFileSync(pluginLogFile, "utf8").split(/\r?\n/).filter(Boolean)
+  } catch {
+    return []
+  }
+}
+const lineCount = () => logLines().length
+const notesSince = (mark) => logLines().slice(mark).map(parseLogLine).filter((note) => note !== undefined)
+
+/** Resolves with the first plugin log note at or after line `from` that matches. */
+function waitForNote(predicate, label, { from = 0, timeoutMs = 60_000 } = {}) {
+  return new Promise((resolve, reject) => {
+    let done = false
+    let timer
+    let timeout
+    let watcher
+    const finish = (error, note) => {
+      if (done) return
+      done = true
+      clearInterval(timer)
+      clearTimeout(timeout)
+      watcher?.close()
+      if (error) reject(error)
+      else resolve(note)
+    }
+    const check = () => {
+      if (done) return
+      const lines = logLines()
+      for (let index = Math.min(from, lines.length); index < lines.length; index++) {
+        const note = parseLogLine(lines[index])
+        if (note !== undefined && predicate(note)) return finish(undefined, note)
+      }
+    }
+    timer = setInterval(check, 5)
+    timeout = setTimeout(() => finish(new Error(`timed out after ${timeoutMs} ms waiting for ${label}`)), timeoutMs)
+    try {
+      watcher = fs.watch(pluginLogFile, () => check())
+    } catch {
+      // The interval still finds the file once the plugin writes it.
+    }
+    check()
+  })
+}
+
+function bunBinary() {
+  const exe = process.platform === "win32" ? "bun.exe" : "bun"
+  const dirs = [
+    ...(process.env.BUN_INSTALL ? [path.join(process.env.BUN_INSTALL, "bin")] : []),
+    path.join(os.homedir(), ".bun", "bin"),
+    ...(process.env.PATH ?? "").split(path.delimiter),
+  ].filter(Boolean)
+  for (const dir of dirs) {
+    const direct = path.join(dir, exe)
+    if (fs.existsSync(direct) && fs.statSync(direct).isFile()) return direct
+  }
+  if (process.platform === "win32") {
+    for (const dir of dirs) {
+      const nested = path.join(dir, "node_modules", "bun", "bin", "bun.exe")
+      if (fs.existsSync(nested)) return nested
+    }
+  }
+  throw new Error("no Bun executable was found to run freeze-helper.mjs")
+}
+
+/** Process-tree queries and suspension, by PID only: never by image name. */
+function processControl() {
+  if (control !== undefined) return control
+  if (process.platform === "win32") {
+    const helper = spawn(bunBinary(), [path.join(import.meta.dirname, "freeze-helper.mjs")], {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    })
+    let buffered = ""
+    let stderr = ""
+    const waiting = []
+    helper.stdout.on("data", (chunk) => {
+      buffered += chunk.toString("utf8")
+      let newline
+      while ((newline = buffered.indexOf("\n")) !== -1) {
+        const line = buffered.slice(0, newline)
+        buffered = buffered.slice(newline + 1)
+        const resolve = waiting.shift()
+        if (resolve !== undefined) resolve(JSON.parse(line))
+      }
+    })
+    helper.stderr.on("data", (chunk) => {
+      stderr += chunk.toString("utf8")
+    })
+    helper.on("exit", (code) => {
+      while (waiting.length > 0) waiting.shift()({ error: `freeze helper exited ${code}: ${stderr.trim()}` })
+    })
+    helper.stdin.on("error", () => {})
+    const call = (command) =>
+      new Promise((resolve) => {
+        if (helper.exitCode !== null) return resolve({ error: `freeze helper is not running: ${stderr.trim()}` })
+        waiting.push(resolve)
+        helper.stdin.write(`${JSON.stringify(command)}\n`)
+      })
+    control = {
+      async tree(roots) {
+        const answer = await call({ cmd: "tree", roots })
+        if (answer.error !== undefined) throw new Error(answer.error)
+        return answer.tree
+      },
+      async suspend(pid) {
+        const answer = await call({ cmd: "suspend", pid })
+        if (answer.error !== undefined) throw new Error(answer.error)
+        return answer
+      },
+      async resume(pid) {
+        return call({ cmd: "resume", pid })
+      },
+      async alive(pids) {
+        const answer = await call({ cmd: "alive", pids })
+        if (answer.error !== undefined) throw new Error(answer.error)
+        return answer.alive
+      },
+      kill(pid) {
+        spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true })
+      },
+      close() {
+        try {
+          helper.stdin.end()
+          helper.kill()
+        } catch {
+          // Already gone.
+        }
+      },
+    }
+    return control
+  }
+  const suspended = new Map()
+  const list = () => {
+    const output = spawnSync("ps", ["-Ao", "pid=,ppid=,args="], { encoding: "utf8" }).stdout ?? ""
+    return output
+      .split(/\r?\n/)
+      .map((line) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line))
+      .filter((match) => match !== null)
+      .map((match) => ({
+        pid: Number(match[1]),
+        ppid: Number(match[2]),
+        name: path.basename(match[3].split(" ")[0]),
+        path: match[3],
+        created: 0,
+      }))
+  }
+  const descendants = (roots) => {
+    const all = list()
+    const byParent = new Map()
+    for (const entry of all) {
+      const children = byParent.get(entry.ppid) ?? []
+      children.push(entry)
+      byParent.set(entry.ppid, children)
+    }
+    const seen = new Set()
+    const out = []
+    const queue = [...roots]
+    while (queue.length > 0) {
+      const pid = queue.shift()
+      if (seen.has(pid)) continue
+      seen.add(pid)
+      const known = all.find((entry) => entry.pid === pid)
+      if (known !== undefined) out.push(known)
+      for (const child of byParent.get(pid) ?? []) queue.push(child.pid)
+    }
+    return out
+  }
+  const signal = (pids, name) =>
+    pids.map((pid) => {
+      try {
+        process.kill(pid, name)
+        return { pid, ok: true, status: 0 }
+      } catch {
+        return { pid, ok: false, status: null }
+      }
+    })
+  control = {
+    async tree(roots) {
+      return descendants(roots).filter((entry) => !roots.includes(entry.pid))
+    },
+    async suspend(pid) {
+      const pids = descendants([pid]).map((entry) => entry.pid)
+      if (!pids.includes(pid)) pids.unshift(pid)
+      suspended.set(pid, pids)
+      return { pid, pids, results: signal(pids, "SIGSTOP") }
+    },
+    async resume(pid) {
+      const pids = suspended.get(pid) ?? [pid]
+      suspended.delete(pid)
+      return { pid, pids, results: signal(pids, "SIGCONT") }
+    },
+    async alive(pids) {
+      return Object.fromEntries(
+        pids.map((pid) => {
+          try {
+            process.kill(pid, 0)
+            return [pid, true]
+          } catch {
+            return [pid, false]
+          }
+        }),
+      )
+    },
+    kill(pid) {
+      const pids = descendants([pid]).map((entry) => entry.pid)
+      if (!pids.includes(pid)) pids.unshift(pid)
+      for (const value of pids.reverse()) {
+        try {
+          process.kill(value, "SIGKILL")
+        } catch {
+          // Already gone.
+        }
+      }
+    },
+    close() {},
+  }
+  return control
+}
+
+function isVibeProcess(entry) {
+  if (process.platform === "win32") return entry.path.toLowerCase() === VIBE_PATH
+  return entry.path.includes(args["vibe-acp"]) || entry.path.includes(path.resolve(args["vibe-acp"]))
+}
+/** The processes of this runtime that this run's OpenCode server started, by exact path inside its tree. */
+async function rootsUnder(serverPid) {
+  const entries = await processControl().tree([serverPid])
+  return entries.filter(isVibeProcess).sort((left, right) => left.pid - right.pid)
+}
+async function alivePids(pids) {
+  const map = await processControl().alive(pids)
+  return pids.filter((pid) => map[pid] !== false)
+}
+async function killTree(pid) {
+  const before = await processControl().alive([pid])
+  if (before[pid] === false) return
+  const entries = await processControl().tree([pid])
+  const pids = [...new Set([pid, ...entries.map((entry) => entry.pid)])]
+  processControl().kill(pid)
+  const started = Date.now()
+  while (Date.now() - started < 10_000) {
+    if ((await alivePids(pids)).length === 0) return
+    await sleep(50)
+  }
+  throw new Error(`process ${pid} and its tree did not end`)
+}
+/** Roots suspended by one scenario, resumed in its finally. */
+function suspendedSet() {
+  const roots = new Set()
+  return {
+    async suspend(pid) {
+      roots.add(pid)
+      const answer = await processControl().suspend(pid)
+      const failed = answer.results.filter((entry) => !entry.ok)
+      if (failed.length > 0) throw new Error(`could not suspend ${JSON.stringify(failed)}`)
+      return answer
+    },
+    async release() {
+      for (const pid of [...roots]) {
+        roots.delete(pid)
+        await processControl().resume(pid)
+      }
+    },
+  }
+}
+
 // ------------------------------------------------------------------ what a scenario does
 
 const messages = async (api, session) => ok(await api("GET", `/session/${session}/message`), "messages").data
@@ -293,17 +596,21 @@ async function create(api, title) {
 }
 const send = async (api, session, text) => ok(await api("POST", `/session/${session}/prompt`, { text }), text)
 
-/** Sends one prompt and waits for its turn; the messages after it, newest first, and its outcome. */
-async function settle(api, session, text) {
-  await send(api, session, text)
+/** Waits for the turn of a prompt already sent; the messages after it, newest first, and its outcome. */
+async function waitTurn(api, session, text, timeoutMs = 60_000) {
   const list = await until(async () => {
     const now = await messages(api, session)
     return idle(now) && now.find((message) => message.type === "user")?.text === text && now
-  }, `the end of ${text}`)
+  }, `the end of ${text}`, timeoutMs)
   return { list, error: list[0].outcome === "failed" ? JSON.stringify(list[0].error) : undefined }
 }
-async function turn(api, session, text) {
-  const { list, error } = await settle(api, session, text)
+/** Sends one prompt and waits for its turn; the messages after it, newest first, and its outcome. */
+async function settle(api, session, text, timeoutMs = 60_000) {
+  await send(api, session, text)
+  return waitTurn(api, session, text, timeoutMs)
+}
+async function turn(api, session, text, timeoutMs = 60_000) {
+  const { list, error } = await settle(api, session, text, timeoutMs)
   if (error !== undefined) throw new Error(`${text} failed: ${error}`)
   return JSON.stringify(list)
 }
@@ -946,6 +1253,229 @@ setTimeout(() => { mark("end"); console.log("slept-single") }, 60000)
     const opening = JSON.stringify(summary.trim().slice(0, 60)).slice(1, -1)
     check("a compaction in one process reaches the other", contextOf("W-3").includes(opening), `${opening} not in ${contextOf("W-3")}`)
   },
+  // A real vibe-acp frozen while it answers session/load. Only processes under this run's
+  // OpenCode server are touched, found by their path inside that process tree.
+  async "frozen-load"(a) {
+    writeSettings({ timeouts: { load: FROZEN_LOAD_SECONDS } })
+    const hold = suspendedSet()
+    try {
+      const { session, spare } = await frozenSession(a, "frozen-load", "FL-1", "FL-2")
+      const mark = lineCount()
+      await send(a, session, "FL-3")
+      await waitForNote(
+        (note) => note.event === "child.adopted" && note.data?.sessionID === session,
+        "the spare's adoption",
+        { from: mark, timeoutMs: 30_000 },
+      )
+      await hold.suspend(spare)
+      console.log(`NOTE frozen-load suspended vibe-acp ${spare} before session/load was answered`)
+      const { list, error } = await waitTurn(a, session, "FL-3", 120_000)
+      check("frozen-load: the turn did not fail", error === undefined, error)
+      const answer = JSON.stringify(list)
+      check("frozen-load: the answer appears", /canned-reply-\d+/.test(answer), answer.slice(0, 300))
+      const notes = notesSince(mark)
+      const restarts = notes.filter((note) => note.event === "step.restart" && note.data?.sessionID === session)
+      check(
+        "frozen-load: exactly one restart, on the load step",
+        restarts.length === 1 && restarts[0].data?.step === "load",
+        JSON.stringify(restarts),
+      )
+      const adopted = notes.find((note) => note.event === "child.adopted" && note.data?.sessionID === session)
+      const loaded = notes.find((note) => note.event === "session.loaded" && note.data?.sessionID === session)
+      if (adopted !== undefined && restarts[0] !== undefined && loaded !== undefined) {
+        const limit = (Date.parse(restarts[0].at) - Date.parse(adopted.at)) / 1000
+        const reopen = (Date.parse(loaded.at) - Date.parse(restarts[0].at)) / 1000
+        console.log(
+          `NOTE frozen-load: load limit fired ${limit.toFixed(1)} s after adoption; the same session reopened ${reopen.toFixed(1)} s after the restart`,
+        )
+      }
+      check(
+        "frozen-load: the same Vibe session was reopened, not a new one",
+        notes.some((note) => note.event === "session.loaded" && note.data?.sessionID === session) &&
+          !notes.some(
+            (note) => ["session.created", "session.restarted"].includes(note.event) && note.data?.sessionID === session,
+          ),
+        JSON.stringify(notes.map((note) => note.event)),
+      )
+      const alive = await alivePids([spare])
+      check("frozen-load: the frozen process is gone", alive.length === 0, `alive: ${JSON.stringify(alive)}`)
+      checkContext(
+        "frozen-load: the model got the new message once and the earlier turns once each",
+        "FL-3",
+        { "FL-1": 1, "FL-2": 1, "FL-3": 1 },
+      )
+    } finally {
+      await hold.release()
+      writeSettings()
+    }
+  },
+  // The replacement of a frozen load is frozen as well: one restart, then the message fails unsent.
+  async "frozen-twice"(a) {
+    writeSettings({ timeouts: { load: FROZEN_LOAD_SECONDS } })
+    const hold = suspendedSet()
+    try {
+      const { session, spare } = await frozenSession(a, "frozen-twice", "FX-1", "FX-2")
+      const mark = lineCount()
+      const beforeRequests = requests.length
+      await send(a, session, "FX-3")
+      await waitForNote(
+        (note) => note.event === "child.adopted" && note.data?.sessionID === session,
+        "the spare's adoption",
+        { from: mark, timeoutMs: 30_000 },
+      )
+      await hold.suspend(spare)
+      // Adoption warms the replacement straight away; remember it while it warms.
+      let replacement
+      await until(async () => {
+        replacement = (await rootsUnder(serverPids[0])).find((entry) => entry.pid !== spare)
+        return replacement
+      }, "the replacement spare", 15_000)
+      const restart = await waitForNote(
+        (note) => note.event === "step.restart" && note.data?.sessionID === session,
+        "the first limit's restart",
+        { from: mark, timeoutMs: 90_000 },
+      )
+      check("frozen-twice: the first limit was the load step", restart.data?.step === "load", JSON.stringify(restart))
+      await hold.suspend(replacement.pid)
+      console.log(
+        `NOTE frozen-twice suspended ${spare} and replacement ${replacement.pid}; first limit was ${restart.data?.step}`,
+      )
+      const { list, error } = await waitTurn(a, session, "FX-3", 180_000)
+      check("frozen-twice: the message failed", error !== undefined, JSON.stringify(list).slice(0, 400))
+      const said = error ?? ""
+      console.log(`NOTE frozen-twice error: ${said}`)
+      check(
+        "frozen-twice: the error names the step and says the message was not sent",
+        /loading the saved session took longer than \d+ s, twice, so your message was not sent/.test(said),
+        said,
+      )
+      check(
+        "frozen-twice: nothing reached the model",
+        requests.length === beforeRequests && contextOf("FX-3") === "",
+        `requests ${beforeRequests} -> ${requests.length}`,
+      )
+      const notes = notesSince(mark)
+      const restarts = notes.filter((note) => note.event === "step.restart" && note.data?.sessionID === session)
+      const adoptions = notes.filter((note) => note.event === "child.adopted" && note.data?.sessionID === session)
+      check("frozen-twice: only one restart happened", restarts.length === 1, JSON.stringify(restarts))
+      check("frozen-twice: no third process served the message", adoptions.length === 2, JSON.stringify(adoptions))
+      if (replacement !== undefined) {
+        await until(
+          async () => (await alivePids([spare, replacement.pid])).length === 0,
+          "both frozen processes to be gone",
+          10_000,
+        )
+      }
+      console.log(`NOTE frozen-twice processes left after the failure: ${JSON.stringify((await rootsUnder(serverPids[0])).map((entry) => entry.pid))}`)
+      const after = await settle(a, session, "FX-4", 120_000)
+      check(
+        "frozen-twice: the next message works",
+        after.error === undefined && /canned-reply-\d+/.test(JSON.stringify(after.list)),
+        `${after.error} ${JSON.stringify(after.list).slice(0, 300)}`,
+      )
+      const context = contextOf("FX-4")
+      const counts = Object.fromEntries(["FX-1", "FX-2", "FX-3", "FX-4"].map((text) => [text, context.split(text).length - 1]))
+      console.log(`NOTE frozen-twice context counts after the next message: ${JSON.stringify(counts)}`)
+      check("frozen-twice: the next message reached the model once", counts["FX-4"] === 1, JSON.stringify(counts))
+    } finally {
+      await hold.release()
+      writeSettings()
+    }
+  },
+  // A real vibe-acp frozen while it answers the _rewind/to of a staged undo.
+  async "frozen-undo"(a) {
+    writeSettings({ timeouts: { history: FROZEN_HISTORY_SECONDS } })
+    const hold = suspendedSet()
+    try {
+      const session = await create(a, "frozen-undo")
+      await turns(a, session, "FR-1", "FR-2", "FR-3")
+      await undo(a, session, "FR-3")
+      const before = (await rootsUnder(serverPids[0])).map((entry) => entry.pid)
+      const mark = lineCount()
+      await send(a, session, "FR-4")
+      await waitForNote(
+        (note) => note.event === "child.started" && note.data?.sessionID === session,
+        "the undo's branch child",
+        { from: mark, timeoutMs: 30_000 },
+      )
+      let branch
+      await until(async () => {
+        const roots = await rootsUnder(serverPids[0])
+        branch = roots.find((entry) => !before.includes(entry.pid))
+        return branch
+      }, "the undo branch child's PID", 15_000)
+      const replayAnswer = await waitForNote(
+        (note) => note.event === "session.trust" && note.data?.sessionID === session,
+        "the replayed session's answer",
+        { from: mark, timeoutMs: 90_000 },
+      )
+      const suspendedAt = Date.now()
+      await hold.suspend(branch.pid)
+      console.log(
+        `NOTE frozen-undo suspended vibe-acp ${branch.pid} ${Date.now() - Date.parse(replayAnswer.at)} ms after the replay answer, before _rewind/to was answered`,
+      )
+      const { list, error } = await waitTurn(a, session, "FR-4", 120_000)
+      check("frozen-undo: the turn did not fail", error === undefined, error)
+      const answer = JSON.stringify(list)
+      check("frozen-undo: the answer appears", /canned-reply-\d+/.test(answer), answer.slice(0, 300))
+      const notes = notesSince(mark)
+      const restarts = notes.filter((note) => note.event === "step.restart" && note.data?.sessionID === session)
+      check(
+        "frozen-undo: exactly one restart, on the history step",
+        restarts.length === 1 && restarts[0].data?.step === "history",
+        JSON.stringify(restarts),
+      )
+      const loaded = notes.find((note) => note.event === "session.trust" && note.data?.sessionID === session)
+      const rewound = notes.find((note) => note.event === "session.rewound" && note.data?.sessionID === session)
+      if (restarts[0] !== undefined && rewound !== undefined) {
+        const waited = (Date.parse(restarts[0].at) - suspendedAt) / 1000
+        const finish = (Date.parse(rewound.at) - Date.parse(restarts[0].at)) / 1000
+        console.log(
+          `NOTE frozen-undo: history limit fired about ${waited.toFixed(1)} s after suspension, ${((Date.parse(rewound.at) - Date.parse(loaded.at)) / 1000).toFixed(1)} s after the replay answer; the undo finished ${finish.toFixed(1)} s after the restart`,
+        )
+      }
+      check(
+        "frozen-undo: the undo finished from the saved session",
+        notes.some((note) => note.event === "session.rewound" && note.data?.sessionID === session) &&
+          !notes.some((note) => note.event === "session.rewind.failed"),
+        JSON.stringify(notes.map((note) => note.event)),
+      )
+      const alive = await alivePids([branch.pid])
+      check("frozen-undo: the frozen process is gone", alive.length === 0, `alive: ${JSON.stringify(alive)}`)
+      checkContext("frozen-undo: the undone turn is out and the new message is in once", "FR-4", {
+        "FR-1": 1,
+        "FR-2": 1,
+        "FR-3": 0,
+        "FR-4": 1,
+      })
+    } finally {
+      await hold.release()
+      writeSettings()
+    }
+  },
+}
+
+/**
+ * Creates a session, runs its two setup turns, then ends every Vibe child under this run's
+ * OpenCode server except the spare warmed when the session adopted its child. Answers the
+ * session and that spare's PID. The spare is the newest Vibe process the turns spawned.
+ */
+async function frozenSession(a, title, ...texts) {
+  const session = await create(a, title)
+  const before = (await rootsUnder(serverPids[0])).map((entry) => entry.pid)
+  for (const text of texts) await turn(a, session, text)
+  const after = await rootsUnder(serverPids[0])
+  const added = after
+    .filter((entry) => !before.includes(entry.pid))
+    .sort((left, right) => (left.created ?? 0) - (right.created ?? 0))
+  if (added.length === 0) throw new Error(`${title}: the turns spawned no Vibe process`)
+  const spare = added.at(-1).pid
+  for (const entry of after) if (entry.pid !== spare) await killTree(entry.pid)
+  await until(async () => {
+    const roots = (await rootsUnder(serverPids[0])).map((entry) => entry.pid)
+    return roots.length === 1 && roots[0] === spare
+  }, `only the spare ${spare} under the server`, 15_000)
+  return { session, spare }
 }
 
 // ------------------------------------------------------------------ the run

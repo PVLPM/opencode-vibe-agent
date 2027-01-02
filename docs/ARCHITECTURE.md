@@ -141,21 +141,36 @@ A row holds ids, counts and hashes, never message text.
 
 #### Proving delivery
 
-- The marker is written before a prompt is sent. It carries the `messages` count it starts from, the wake ids and, when
-  the prompt adds a journal entry, the hash of the dispatched text. If it cannot be written, the turn is refused before
+- The marker is written before a prompt is sent. It carries the `messages` count it starts from, the wake ids, `after`
+  and, when the prompt adds a journal entry, the hash of the dispatched text. `after` is Vibe's id for the last user
+  message, reply or thought the session held, and `""` for a session that held none. It is left out when the plugin does
+  not know it, as after an undo or a compaction in a session that has not been loaded again. Vibe 3.2.9 shows no user
+  message's id live, so after a turn cancelled before any output `after` still names the entry before that message, and
+  an unread message that follows ends in a new session. If the marker cannot be written, the turn is refused before
   anything is sent.
 - The new counts replace it at Vibe's first notification that can only follow an accepted prompt. Vibe journals the
   message before it runs anything, so a turn cut off later still leaves a row that says what was delivered.
-- The marker is removed, and the messages are sent again, only when the error proves nothing ran: a request rejected
-  before dispatch (`-32600`, `-32601`, `-32602`) or the stale-turn refusal below. Every other outcome leaves it,
-  including an abort, a crash and any error Vibe can raise inside a turn.
-- A row with a marker is reopened with `session/load`, and the replay settles it. Delivery is proven when the replay
-  holds one user message more than the marker started from and its last message matches the marker's hash. A marker
-  without a hash is matched by recomputing the payload. A command's marker is proven by an unchanged count, because Vibe
-  journals no message for one.
-- A proven marker advances the counts, and the turn continues with only the messages it adds. An unproven one keeps the
-  session refused with an explanation: a compacted or trimmed replay can lack the message, so absence does not prove it
-  never arrived. A recovery that cannot be stored also refuses.
+- The marker is removed, and the messages are sent again, when the error proves nothing ran: a request rejected before
+  dispatch (`-32600`, `-32601`, `-32602`) or the stale-turn refusal below. Every other outcome leaves it, including an
+  abort, a crash and any error Vibe can raise inside a turn. A later replay that shows the message unread, as below, is
+  the other case in which it is removed and the messages are sent again.
+- A row with a marker is reopened with `session/load` on the next message, and the replay settles it. Nothing is sent
+  before the user writes again. Vibe keeps a message's id from the live turn to the replay.
+
+  | The replay | The turn |
+  | --- | --- |
+  | holds one user message more than the marker started from, its last one matches the marker's hash, and the request still holds the marked messages | advances the counts and sends only the messages the request adds |
+  | holds as many user messages as the marker started from and still ends with `after`, the request still holds the delivered messages and more of them than were delivered, and the marked prompt was not a command | removes the marker from storage, then sends the unread messages and the new one in one prompt |
+  | anything else | starts a new Vibe session from a seed, with one warning that the earlier message may already have run |
+
+- A marker without a hash is matched by recomputing the payload. A command's marker counts as delivered when the count
+  is unchanged, because Vibe journals no message for one, and the command is not repeated.
+- A marker without `messages` or `after` never counts as unread, and neither does one a compaction or a trim has moved.
+- The new session is opened first. The row keeps the old session and its marker until the new session's own marker
+  replaces it, so a start that fails leaves the next message to decide again. The warning is raised before that write.
+- The background notification ids of an unread or unproven message are committed by the prompt that carries its text
+  or the seed.
+- A verdict that cannot be stored refuses the turn, and nothing is sent.
 - Replayed updates are otherwise suppressed.
 
 #### Reopening a session
@@ -167,8 +182,8 @@ A row holds ids, counts and hashes, never message text.
 | Vibe answers `cannot be reconfigured after session creation` | the same, because every retry fails the same way |
 | another process has the session open | the same |
 
-In every case an unproven marker refuses the turn instead, because a seed could repeat a message the old session is
-running.
+A row with an unproven marker takes none of these seeds: a load that fails refuses the turn, because the old session may
+still be running the message. The verdicts of *Proving delivery* apply once it loads.
 
 #### Two OpenCode processes on one database
 
@@ -191,6 +206,61 @@ running.
   abandoned one and are dropped. Session updates such as a title or a config option are still read.
 - If the refusal outlasts the retries, it is reported unchanged and the request is fully undone: marker, counts and
   notification ids.
+
+#### Step limits
+
+- Every request that sets a session up names its step, and the step is held to the `timeouts` limit of that name (§3.12):
+
+  | Step | Requests |
+  | --- | --- |
+  | `start` | `initialize`, with its retry without elicitation; `session/new` |
+  | `load` | `session/load`, also when an undo or a fork needs it |
+  | `settings` | one `session/set_config_option`, with all its save retries |
+  | `history` | `_rewind/to`, `session/fork`, `session/close` |
+  | `discovery` | everything one model discovery sends, under a single limit (§3.7) |
+  | `compact` | one `session/prompt` carrying `/compact`, from the compaction hook or the mirror (§3.3) |
+
+- A `session/prompt` other than `/compact` is not bounded. `_account/read` keeps its own 10 s (§5).
+- A step that is not answered in time may still be running, so the child is ended. A timed-out `session/load` is never
+  read as a session Vibe will not open, so no replacement session is started for it and the stored row keeps its Vibe
+  session id. An undo or a fork that reaches a `start`, `load` or `history` limit is handled as *Fork and undo*
+  describes (§3.4).
+- A `start`, `load`, `settings` or `compact` limit reached while a message is prepared restarts once: the child is
+  ended and the same message, which Vibe has not received, is prepared again in a new one. A message has one such
+  restart, whichever step timed out; an undo drained at the start of the message shares it (§3.4). A second limit
+  fails the message with an error that names the step and its setting. A timed-out mirror is not sent again by that
+  restart and its checkpoint is not mirrored again in this process (§3.3). The restart is separate from the seed of
+  *Reopening a session*, which a message also has at most once.
+- The restart waits for the teardown. A child that cannot be confirmed gone is not replaced (§3.5), and a stopped or
+  closed session or a plugin shutting down gets no second attempt, for a message, an undo or a fork.
+- A Vibe session created for that message has received no prompt, so it is forgotten with its child and another is
+  created. Why the earlier child was ended is kept, so a load Vibe refuses afterwards is read as it would have been.
+- The `start` clock begins with the handshake, after the lookup of OpenCode's question form, for a prestarted spare
+  and for a conversation's own child alike. The lookup runs in three attempts with 200 ms between them, each waiting
+  up to 2 s for the local service to answer the discovery probe and up to 2 s for its server info, so the clock can
+  start as late as about 12.4 s after the spawn. A turn that adopts a spare waits on the handshake already running and
+  does not restart the clock. A turn waiting on a spare whose handshake times out has had its first attempt.
+- The clock counts only time the computer is awake: it ticks once a second, and one tick counts for at most two.
+- A step that used more than half of its limit writes `step.slow` with the step, the time and the limit in
+  milliseconds to the log file (§3.11). `VIBE_AGENT_DEBUG` is not needed, and no surface shows it.
+
+#### The reply limit
+
+- `timeouts.reply` bounds silence from Vibe during a turn, not the turn's duration; `0` is off. The clock starts when
+  the prompt leaves and is read through `quiet(live)`, which reports when the silence began and whether it is paused.
+- Any update from Vibe for the turn and `_session/retrying` restart the clock, even on a steered turn that is closing
+  (which shows no retry notice). A permission request, a question and a bridged call restart it when they arrive and
+  pause it while unanswered; a command OpenCode moved to the background pauses it only when it is a listed call whose
+  result the list still waits for. A steered turn whose cancel Vibe never answers is still ended by the limit.
+- A stale-turn refusal (`A turn is already running`) is an answer from Vibe and restarts the clock, the first refusal
+  included. The plugin's wait between resends pauses the clock; each resend restarts it as it leaves, so silence after
+  it is still ended at the limit, and once the limit has ended the turn no further resend is issued. Stop ends a wait
+  at once.
+- Past the limit the child is ended and the turn fails with an error saying the message was not sent again. The prompt
+  is not sent again, nothing restarts or seeds, and the row keeps its Vibe session. The `inflight` marker stays only
+  when Vibe had not shown it took the message, so it is absent once output arrived. `/compact` is not covered.
+- The clock counts only time the computer is awake, as step limits do, through the same sleep-capped counter. Its timer
+  does not keep the process alive and is cleared on every end: finish, Stop, `session.deleted`, dispose and child exit.
 
 ### 3.2 Turns
 
@@ -237,8 +307,9 @@ configuration `AGENTS.md`. The seed is rendered after the session opens, so the 
 #### Sending the system block again
 
 - The block is sent again when its hash changes, as after an agent switch, or when Vibe has compacted since it was sent
-  (§3.3). It then opens with `This block replaces the earlier one sent in this session.` Tool names in the note are
-  sorted, so a reordered list is not a change.
+  (§3.3), including a `/compact` that reached its limit and may have finished on disk. It then opens with `This block
+  replaces the earlier one sent in this session.` Tool names in the note are sorted, so a reordered list is not a
+  change.
 - A re-send merges all system messages into one block. A seed renders one block per system message.
 - A command prompt carries no block, and a prompt with no user message is refused rather than sent as a block alone. The
   next prompt that can carry the block does.
@@ -292,8 +363,10 @@ The `compaction` hook answers before OpenCode builds a model request:
 - A running or queued turn, an undo still owed, a failed or interrupted `/compact`, one without text, and a runtime
   whose version did not parse get a deterministic fallback instead: the first ask, the latest asks and any earlier
   checkpoint's summary, all bounded. No history is lost, and a compaction without text raises one warning.
-- There is no deadline on `/compact`. An interrupted hook sends `session/cancel` and answers once the prompt settles or
-  the child is retired. A summary that arrived before the interrupt is still used.
+- A `/compact` past the `compact` limit ends the child and is answered like a failed compaction, with the fallback
+  summary; the next turn loads the saved session in a new child (§3.1) and carries the system block again (§3.2), since
+  the timed-out `/compact` may still have finished on disk. An interrupted hook sends `session/cancel` and answers once
+  the prompt settles or the child is retired. A summary that arrived before the interrupt or the limit is still used.
 
 OpenCode also runs the hook in the background to prepare a summary early, and the hook cannot tell the two apart. The
 plugin keeps the last summary with the messages it covered:
@@ -305,7 +378,9 @@ plugin keeps the last summary with the messages it covered:
 
 A checkpoint the hook did not serve through Vibe is mirrored on the next turn: `/compact` is sent once before the
 prompt, while Vibe still holds the history the checkpoint describes. If Vibe refuses it, the turn after that tries
-again.
+again. A mirror past the `compact` limit ends the child and uses the message's one restart (§3.1): the restarted child
+sends the message without a second `/compact`, and the same checkpoint is not mirrored again in this process. The
+retried prompt carries the system block again (§3.2). If that restart was already used, the message fails unsent.
 
 #### Vibe compacts by itself
 
@@ -355,9 +430,36 @@ Undos are applied in order:
   session. A turn with a parked call (§4.6) uses the seed instead.
 - Waiting undos run oldest to newest, committed ones before a staged one, each against the history it was staged on.
 - A prompt that arrives with an undo still staged applies it. The commit that follows for the same undo does nothing.
+- A staged undo the host clears cancels the target that waits for it. When `_rewind/to` was already sent, Vibe may
+  hold the cut while the host restored its history, so the next prompt rebuilds from the visible history instead.
 - One that cannot be placed or fails drops the others, and the turn seeds the visible history.
 - While an undo is owed, the Vibe session still holds the undone messages. It is neither compacted nor forked
   (`session.fork.skipped`).
+
+A frozen undo or fork:
+
+- An undo or a fork gets one restart when a `start`, `load` or `history` step of it times out; an undo drained at the
+  start of a message shares that message's one restart (§3.1). Stop, a closed conversation and plugin shutdown are
+  read again before the second attempt, and no child starts past any of them.
+- After an undo's restart the saved session is read again and compared with the cut the first attempt asked for. When
+  the target is absent, the entry count equals the cut and the earlier ids are unchanged, the cut applied: it is
+  accepted with the usual bookkeeping and no second `_rewind/to` is sent. When the target is still present and the
+  replay is unchanged, it did not apply: `_rewind/to` is sent once more. Anything else, and a parent replay that
+  changed while a fork was retried, is neither.
+- A timeout before `_rewind/to` was sent just sends it again. A fork that times out in any step, including
+  `session/close`, is made again from the parent, which the first fork did not change; an unused copy may stay in
+  Vibe's storage. The parent's row is unchanged.
+- A second timeout, or a saved session that matches neither, leaves the next prompt to rebuild: it starts one new Vibe
+  session from the history OpenCode shows and sends the message once, with one warning that says the session was
+  rebuilt. A failed fork seeds the child the same way, keeping the parent as it was. A Vibe refusal or an undo that
+  cannot be placed stays quiet as before.
+- A rebuild opens the new Vibe session before the stored row is replaced, so a `session/new` that fails leaves the
+  row naming the old session and the undo owed.
+- Stop during an undo's first attempt ends the message as stopped, with no prompt and no second attempt. The undo
+  keeps its place with the cut that attempt asked for and is not turned into a rebuild: the next prompt drains it with
+  its own restart, accepts the cut from the saved replay, sends `_rewind/to` once more, or rebuilds then.
+- A turn waiting on its fork can be stopped: it ends as stopped, with no prompt and no child. The fork work may finish
+  in the background.
 
 #### The seed
 
@@ -495,8 +597,8 @@ reported, because OpenCode has one `tokens` object per message.
   the session is already on, which loads the remote catalogue without changing the setting. If the runtime names no
   current model, the first advertised one is selected.
 - Models that list their levels in `_meta.thinking_levels` need no further write. For any other, discovery selects the
-  model, reads its levels, and afterwards restores the original model. A refused restore logs `discovery.restore`. A
-  host abort can prevent the restore.
+  model, reads its levels, and afterwards restores the original model. A refused restore logs `discovery.restore`
+  naming that model, which before 3.2.5 stays written as the user's default. A host abort can prevent the restore.
 
 #### Refreshing
 
@@ -628,7 +730,7 @@ A server plugin has no surface of its own, so the server part registers an RPC t
 - The file is `vibe-agent.json` in OpenCode's global config directory: `OPENCODE_CONFIG_DIR` when set, even if empty,
   otherwise `<XDG_CONFIG_HOME|~/.config>/opencode`. Windows uses the same rule, not `%APPDATA%`.
 - A missing file means defaults. An unreadable one raises a warning that says so.
-- Every setting except the six below also works as a plugin option in `opencode.json`, and the file wins.
+- Every setting except the seven below also works as a plugin option in `opencode.json`, and the file wins.
 
 These are read from the file only, because a cloned project's `opencode.json` can set plugin options. The same key there
 is ignored with a warning:
@@ -639,7 +741,7 @@ is ignored with a warning:
 | `allowPayg` | can spend money (§5) |
 | `paidUsageWarning` | would silence a billing warning (§5) |
 | `env` | can point Vibe at another home, configuration or endpoint |
-| `thinking`, `thinkingByModel` | a project would override the user's own preference |
+| `thinking`, `thinkingByModel`, `timeouts` | a project would override the user's own preference |
 
 Accepted values:
 
@@ -655,9 +757,15 @@ Accepted values:
 | `thinking` | a level name or `null` |
 | `thinkingByModel` | an object of model ids to a level name or `null` |
 | `env` | an object of variable names to strings |
+| `timeouts` | an object of step and notice names to whole seconds from 0 to 86400; `0` is no limit |
 
 - An unknown key or a value that does not fit is ignored. One warning lists every ignored entry, and the rest of the
-  file applies. `thinkingByModel` and `env` are refused whole when one entry is wrong.
+  file applies. `thinkingByModel` and `env` are refused whole when one entry is wrong; in `timeouts` only the wrong entry
+  is ignored.
+- `timeouts` is also read again before each step, so an edit applies to the next one without a reload, and a step already
+  waiting keeps its limit. A wrong entry added while OpenCode runs is warned about once. While the file cannot be read or
+  is not a JSON object, the last good values stay in force and one warning names the file. A deleted file means the
+  defaults.
 - `env` applies to every `vibe-acp` the activation starts, in the order §3.1 gives. On Windows a name replaces the
   host's whatever its case. Finding `vibe-acp` uses the host's environment only; finding `node` for the bridge uses the
   merged one.
@@ -1062,7 +1170,8 @@ own question form, so there is no second interface.
 - A fork or undo after a host compaction starts a new Vibe session from a seed (§3.4).
 - A steer cancels the running turn. What it streamed stays, and the interrupted answer is not continued (§3.5).
 - A plugin reload ends a running turn (§3.8).
-- A session whose last delivery cannot be proven stays refused, to avoid running a message twice (§3.1).
+- A last delivery that cannot be proven starts a new Vibe session, which loses Vibe's own tool, approval and cache
+  state; the warning says the message may already have run (§3.1).
 - A model Vibe's catalogue does not describe keeps OpenCode's 200,000-token default window (§3.7).
 - Project-level `session.compaction.buffer` had no effect in either of two live workspaces, so automatic compaction
   depends on the model's published limits.
