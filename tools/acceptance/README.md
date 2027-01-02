@@ -70,6 +70,18 @@ The model server records each request, and the checks read what Vibe sent to the
 to be missing from it. The scenarios cover undo, compaction, fork, cancelling, the `env` setting, and one session used
 from two OpenCode processes.
 
+`frozen-load`, `frozen-twice` and `frozen-undo` suspend a real `vibe-acp` process this run started, found by its
+executable path inside the OpenCode server's process tree and never by image name, with `NtSuspendProcess` through
+`bun:ffi` on Windows (`freeze-helper.mjs`, run under Bun) or `SIGSTOP` on POSIX. Each rewrites the throwaway
+`vibe-agent.json` with a short step limit (`timeouts.load` 30 s for the first two, `timeouts.history` 15 s for the
+third) and restores it afterwards. `frozen-load` ends the session's Vibe process and suspends the spare adopted for
+`session/load`: the load limit fires once, the same Vibe session reopens, and the new message reaches the model once
+with the earlier turns once each. `frozen-twice` suspends the replacement as well: the error says the load took too
+long twice and the message was not sent, nothing reaches the model, no third process serves the message (the adoption
+still warms one idle spare), and the next message works. `frozen-undo` suspends the undo's branch child at
+`_rewind/to`: the history limit fires once, the undone turn is out of the context and the new message is in once.
+An honest step must stay below these limits; on this machine an honest reopen of a two-turn session took up to 5.6 s.
+
 | Flag | Effect |
 |---|---|
 | `--only undo,two` | runs the named scenarios |
