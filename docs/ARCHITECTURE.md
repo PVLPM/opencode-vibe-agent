@@ -235,8 +235,11 @@ still be running the message. The verdicts of *Proving delivery* apply once it l
   closed session or a plugin shutting down gets no second attempt, for a message, an undo or a fork.
 - A Vibe session created for that message has received no prompt, so it is forgotten with its child and another is
   created. Why the earlier child was ended is kept, so a load Vibe refuses afterwards is read as it would have been.
-- A prestarted spare's `start` clock runs from when it was started. A turn waiting on a spare whose handshake times out
-  has had its first attempt.
+- The `start` clock begins with the handshake, after the lookup of OpenCode's question form, for a prestarted spare
+  and for a conversation's own child alike. The lookup runs in three attempts with 200 ms between them, each waiting
+  up to 2 s for the local service to answer the discovery probe and up to 2 s for its server info, so the clock can
+  start as late as about 12.4 s after the spawn. A turn that adopts a spare waits on the handshake already running and
+  does not restart the clock. A turn waiting on a spare whose handshake times out has had its first attempt.
 - The clock counts only time the computer is awake: it ticks once a second, and one tick counts for at most two.
 - A step that used more than half of its limit writes `step.slow` with the step, the time and the limit in
   milliseconds to the log file (§3.11). `VIBE_AGENT_DEBUG` is not needed, and no surface shows it.

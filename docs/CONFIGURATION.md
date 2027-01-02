@@ -103,7 +103,7 @@ also finds processes by id, so if Vibe has already exited and Windows has reused
 
 | Key | Default | Covers |
 | --- | --- | --- |
-| `start` | 180 | starting Vibe, its handshake and opening a new session |
+| `start` | 180 | Vibe's handshake and opening a new session, after the question-form lookup |
 | `load` | 300 | loading a saved session |
 | `settings` | 60 | one change of model, level or mode, including its save retries |
 | `history` | 120 | one undo, fork or close request |
