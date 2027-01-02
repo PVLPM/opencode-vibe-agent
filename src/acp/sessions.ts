@@ -431,8 +431,7 @@ const REJECTED = "rejected by the user. Do not call it again; carry on without i
  * The hello is not ordered against `session/new`'s answer: Vibe can answer that request
  * before its background MCP discovery spawns the bridge, so the wait covers the loaded
  * host's process spawn and pipe connect. The bridge's own `HOLD_MS` in `src/bridge.mjs`
- * bounds only `tools/list`, never when the hello is sent. A hello that arrives after the
- * grace clears the refusal and, with `VIBE_AGENT_DEBUG=1`, is noted as `bridge.hello-late`.
+ * bounds only `tools/list`, never when the hello is sent.
  */
 const BRIDGE_HELLO_GRACE_MS = 10_000
 
@@ -763,6 +762,10 @@ interface Entry {
    * child clears it, and a load that fails after one of those keeps its refusal.
    */
   idleRetired?: true
+  /** The connection Vibe makes this child's calls on (§4.6), known once it has carried one. */
+  caller?: BridgeTransport["id"]
+  /** That connection closed (§4.6): the child has no tools, so the next turn opens a new one. */
+  bridgeLost?: true
   /**
    * A retirement whose tree could not be confirmed gone (§3.5). Nothing new starts
    * beside it: the next turn retries the teardown and refuses while it still cannot
@@ -955,6 +958,11 @@ interface Entry {
    */
   backlog?: TurnEvent[]
   /**
+   * What a turn failed with after its own stream had ended (§4.6). The request that continues
+   * the turn throws it once; without this the failure would reach nobody.
+   */
+  failed?: unknown
+  /**
    * The texts of the notices this plugin itself enqueued to wake a session (§4.6). A request
    * that carries nothing but them is not sent to Vibe: it exists to hand the detached turn
    * the stream, and the call, it was waiting for.
@@ -1014,6 +1022,8 @@ interface Spare {
   readonly cwd: string
   /** The handshake, awaited by the adopter instead of a second process being started. */
   readonly ready: Promise<void>
+  /** Conversations that requested a worker newer than this spare (§3.1). */
+  readonly reconnecting: Set<string>
   /**
    * The clock this spare sits on while it waits (§3.1), cleared the moment the slot stops being
    * a spare's — adopted, displaced, exited or disposed. An idle spare is one process per
@@ -1222,6 +1232,15 @@ function objectSchema(schema: unknown): boolean {
 const decodeRunningShell = Schema.decodeUnknownOption(
   Schema.Struct({ status: Schema.Literal("running"), shellID: Schema.String }),
 )
+
+/** The mark the host's `shell` puts on a command a user stop ended: a failure, not `aborted`. */
+const decodeInterrupted = Schema.decodeUnknownOption(Schema.Struct({ interrupted: Schema.Literal(true) }))
+
+/** Whether the host ended this call because the user stopped it (§4.6). */
+function stoppedByUser(outcome: Outcome): boolean {
+  if (outcome.error === undefined) return false
+  return outcome.error.type === "aborted" || Option.isSome(decodeInterrupted(outcome.metadata))
+}
 
 /** What Vibe is told about a call the host has not finished (§4.6). */
 function unfinished(park: Park): string {
@@ -1869,17 +1888,12 @@ export class Sessions {
   private bridge?: Bridge
   /**
    * Sessions whose bridge has said hello (§4.6): the pipe is bound and the tool list handed
-   * over. Kept for the instance's life, because a reopened session reuses the same child's
-   * bridge and a hello is not worth waiting for twice.
+   * over. Kept while the child lives: Vibe closes the connection it discovered the tools on and
+   * opens another at its first call, and a hello is not waited for twice.
    */
   private readonly hellos = new Set<string>()
   /** The one turn of a session waiting on that hello, so it stops waiting when it arrives. */
   private readonly helloWaiters = new Map<string, () => void>()
-  /**
-   * Sessions whose bridge missed the grace, mapped to when that grace was due, so a dead one
-   * does not pay it on every turn and a late hello can say how late it arrived.
-   */
-  private readonly unheard = new Map<string, number>()
   /** Parked bridged calls, keyed `sessionID|rpcId`. */
   private readonly parks = new Map<string, Park>()
   /** `parallel` requests not yet answered, keyed `sessionID|rpcId`. */
@@ -2635,7 +2649,6 @@ export class Sessions {
     this.abandonParks(sessionID, `session stopped: ${reason}`)
     this.pendingWakes.delete(sessionID)
     this.hellos.delete(sessionID)
-    this.unheard.delete(sessionID)
     this.wakeHello(sessionID)
     this.serving.delete(sessionID)
     this.tools.delete(sessionID)
@@ -3404,6 +3417,8 @@ export class Sessions {
     // A turn that carries no notification ids has no `wakes` at all, rather than an empty one.
     if (wakes !== undefined && wakes.length > 0) live.wakes = wakes
     entry.live = live
+    // This request starts a turn of its own: an earlier failure nobody asked about is past.
+    entry.failed = undefined
     try {
       await this.start(entry, live, input, plan)
       // The fallback consumed the revert; a failure above keeps the flag so the
@@ -4037,6 +4052,10 @@ export class Sessions {
       // The abort may have arrived while that lineage teardown held the turn: an
       // aborted turn never spawns, so the wait is followed by a fresh check.
       if (live.fenced.value) throw cancelled()
+      // Vibe never starts a stdio server again once its connection is gone, so a child without
+      // its bridge has no tools for good: the session moves to a new one. The plugin ends this
+      // child itself, as the idle clock does, so a load Vibe refuses recovers on a seed (§4.6).
+      if (entry.bridgeLost === true) await this.retire(entry, "graceful", true)
       let client = await this.connection(entry, live)
       let opened: SessionResponse
       try {
@@ -4391,6 +4410,10 @@ export class Sessions {
       if (failure instanceof Error) failure = this.explained(failure, entry)
     }
     this.note("turn.ended", { sessionID: entry.sessionID, fenced: live.fenced.value })
+    // The stream this turn was given has ended once the sink moved off it: what is thrown
+    // below reaches nobody, so the continuation gets it (§4.6). A fence stays silent.
+    const lost = live.violation ?? (live.fenced.value ? undefined : failure)
+    if (live.emit !== input.emit) entry.failed = lost
     // A fence the user asked for stays silent, which is what makes a cancel silent. One
     // this turn had to make still says why: its violation outlives the fence (D4).
     if (live.fenced.value && live.violation === undefined) return
@@ -4527,7 +4550,8 @@ export class Sessions {
     // A spare warmed for this very directory is this entry's child, already contained
     // and already initializing: adopting it is what the pre-start is for (§3.1). A branch
     // operation runs with no turn, so it spawns its own child rather than adopting one.
-    if (live !== undefined) {
+    const bypassSpare = this.spare?.reconnecting.has(entry.sessionID) === true
+    if (live !== undefined && !bypassSpare) {
       const adopted = await this.adopt(entry, live)
       if (adopted !== undefined) return adopted
     }
@@ -4563,11 +4587,13 @@ export class Sessions {
     entry.forms = this.settledForms(entry, client, forms)
     // The child is established, so this turn's directory is where this instance is serving: the
     // idle spare follows it (§3.1). Never before that point — a spare warmed beside a spawn that
-    // then fails its handshake would be a second process next to a refusal — and never for an
-    // instance nobody asked for one. The directory is kept even when no spare is wanted yet: the
-    // plugin's own ask can arrive long after, and it must then warm this place.
-    this.spawned = entry.cwd
-    this.followSpare(entry.cwd)
+    // then fails its handshake would be a second process next to a refusal. A reconnect keeps
+    // the unassigned worker where it is for other conversations. Otherwise the directory is
+    // kept even when no spare is wanted yet: a deferred ask will warm this place.
+    if (!bypassSpare) {
+      this.spawned = entry.cwd
+      this.followSpare(entry.cwd)
+    }
     return client
   }
 
@@ -4711,7 +4737,7 @@ export class Sessions {
         })
         void this.endSpare(held)
       })
-      spare = { client, cwd: place, ready }
+      spare = { client, cwd: place, ready, reconnecting: new Set() }
       this.spare = spare
       this.armSpareIdle(spare)
       this.note("child.warmed", { cwd: place })
@@ -4907,17 +4933,13 @@ export class Sessions {
    * `mcp_opencode_host.*` tool, so a bridge that never said hello leaves the session with none.
    * The wait is bounded at the grace and paid once per session — Vibe can answer before its
    * background MCP discovery spawns the bridge, so the hello is not ordered against that answer
-   * — and a session that missed it refuses later turns until a late hello clears that or its
-   * child is replaced. A fence ends the wait as the cancellation it is, and a retirement wakes
-   * it so only the child that is still current can record a miss.
+   * — and a miss refuses that turn and retires the child, so the next turn opens a new one with
+   * a wait of its own. A fence ends the wait as the cancellation it is, and a retirement wakes
+   * it so only the child that is still current is refused.
    */
   private async requireBridge(entry: Entry, client: AcpClient, live: Live): Promise<void> {
     if (this.hellos.has(entry.sessionID)) return
-    if (this.unheard.has(entry.sessionID)) {
-      throw this.refuseBridge("the bridge did not say hello after `session/new`")
-    }
     const grace = this.options.bridgeHelloGraceMs ?? BRIDGE_HELLO_GRACE_MS
-    const deadline = Date.now() + grace
     await new Promise<void>((resolve) => {
       const waiter = () => {
         clearTimeout(timer)
@@ -4933,7 +4955,8 @@ export class Sessions {
     // dead pipe, never as a bridge refusal, and the replacement waits for a hello of its own.
     if (entry.child !== client) return
     if (this.hellos.has(entry.sessionID)) return
-    this.unheard.set(entry.sessionID, deadline)
+    // A child whose bridge stayed silent never gets its tools: kept, it would refuse every retry.
+    await this.retire(entry, "immediate")
     throw this.refuseBridge("the bridge did not say hello after `session/new`")
   }
 
@@ -5691,9 +5714,6 @@ export class Sessions {
     transport.tools(tools)
     // The bridge fence reads this (§4.6): until a hello, the session has no tools.
     this.hellos.add(sessionID)
-    const due = this.unheard.get(sessionID)
-    if (due !== undefined) this.note("bridge.hello-late", { sessionID, lateMs: Math.max(0, Date.now() - due) })
-    this.unheard.delete(sessionID)
     this.wakeHello(sessionID)
   }
 
@@ -6030,6 +6050,7 @@ export class Sessions {
   private onBridgeCall(sessionID: string, call: BridgeCall, transport: BridgeTransport): void {
     const entry = this.entries.get(sessionID)
     const live = entry?.live
+    if (entry !== undefined) entry.caller = transport.id
     const name = JSON.stringify(call.tool)
     if (this.bridge === undefined || !this.advertised(sessionID).some((tool) => tool.name === call.tool)) {
       this.refuseCall(
@@ -6487,6 +6508,14 @@ export class Sessions {
     for (const park of [...this.parks.values()]) {
       if (park.transport.id === transport.id) this.onAbandon(park, "client_disconnect")
     }
+    // Only the connection that carried a call counts: Vibe closes the one it discovered the
+    // tools on as a matter of course, and a retirement forgets the child's before it closes.
+    for (const entry of this.entries.values()) {
+      if (entry.caller !== transport.id) continue
+      entry.caller = undefined
+      entry.bridgeLost = true
+      this.note("bridge.lost", { sessionID: entry.sessionID })
+    }
   }
 
   /**
@@ -6624,11 +6653,36 @@ export class Sessions {
     if (park.state !== "waiting") return
     // The bound is said as it is measured: a second and a half is not two seconds.
     const seconds = (this.options.backgroundAfterMs ?? BACKGROUND_AFTER_MS) / 1_000
-    const text =
-      `vibe-agent: the bridged call ${park.tool} (${park.toolCallId}) was not started within ${seconds} s; ` +
-      `nothing ran. Call it again if it is still needed.`
-    this.declined(park, text, "not started")
-    this.options.notify?.("warning", text)
+    const blocker = this.blocker(park)
+    if (blocker === undefined) {
+      const text =
+        `vibe-agent: the bridged call ${park.tool} (${park.toolCallId}) was not started within ${seconds} s; ` +
+        `nothing ran. Call it again if it is still needed.`
+      this.declined(park, text, "not started")
+      this.options.notify?.("warning", text)
+      return
+    }
+    // OpenCode sends no request until that call ends, so a retry could only be refused again.
+    const running = `${blocker.tool} (${blocker.toolCallId}) is still running`
+    this.declined(
+      park,
+      `vibe-agent: the bridged call ${park.tool} (${park.toolCallId}) was not started. Nothing ran. ${running}. ` +
+        `OpenCode can start nothing until it ends. End your turn now. Do not call ${park.tool} again.`,
+      "not started",
+    )
+    this.options.notify?.(
+      "warning",
+      `vibe-agent: ${park.tool} (${park.toolCallId}) was not started, because ${running}. ` +
+        "Stop that call to free the session.",
+    )
+  }
+
+  /** The other host call a closed step is still waiting on, which holds back every further one (§4.6). */
+  private blocker(park: Park): Park | undefined {
+    if (this.entries.get(park.sessionID)?.live?.detached !== true) return undefined
+    return [...this.parks.values()].find(
+      (other) => other !== park && other.sessionID === park.sessionID && this.running(other),
+    )
   }
 
   /** The host took a call off the open stream: its events are flowing, and the stream may stay open. */
@@ -6669,9 +6723,9 @@ export class Sessions {
       return
     }
     const live = this.entries.get(park.sessionID)?.live
-    // A decline and a user stop are both `aborted` on the wire; only the answer to the ask
+    // A decline and a user stop are both a stop on the wire; only the answer to the ask
     // tells them apart, and reading either message instead would be parsing prose.
-    const aborted = data.error?.type === "aborted"
+    const aborted = stoppedByUser(data)
     const declined = park.declined === true
     // A rejection with feedback fails the one call and leaves the step running.
     if (declined && !aborted) this.sweep(park, false)
@@ -6897,7 +6951,16 @@ export class Sessions {
     if (this.owes(entry, this.rendered(input, entry))) {
       return this.serialised(input.sessionID, () => this.turn(input))
     }
+    this.rethrow(entry)
     input.emit({ type: "finish", reason: "stop", raw: "abandoned" })
+  }
+
+  /** Throws, once, the failure of a turn whose stream had already ended (§4.6). */
+  private rethrow(entry: Entry | undefined): void {
+    const failed = entry?.failed
+    if (failed === undefined) return
+    entry!.failed = undefined
+    throw failed
   }
 
   /** Whether the request carries a user message Vibe has not been given (§3.4, §4.6). */
@@ -6939,13 +7002,19 @@ export class Sessions {
           this.drop(park)
         }
         this.flush(input, entry)
+        // A turn that has answered and is still closing records its failure as it ends.
+        if (live !== undefined && !live.fenced.value) await live.done
         // The turn is over, and what it owes is this request's to report: a violation that
         // landed after its stream closed would otherwise be lost (D4).
-        if (live?.violation !== undefined) throw live.violation
+        if (live?.violation !== undefined) {
+          if (entry !== undefined) entry.failed = undefined
+          throw live.violation
+        }
         const rendered = this.rendered(input, entry)
         if (await this.settleCarriers(entry, rendered, input)) return
         // A late result alone is answered with nothing; a request that met a detached turn's
         // leftovers, or that brings a new message, is an ordinary turn of its own.
+        if (!this.owes(entry, rendered)) this.rethrow(entry)
         if (parks.length > 0 && !this.owes(entry, rendered)) {
           input.emit({ type: "finish", reason: "stop", raw: "abandoned" })
           return
@@ -7014,6 +7083,7 @@ export class Sessions {
       // host held the turn reaches only the toast (D4). The finish a failed turn emitted is
       // held like any other, so it is the error's to release.
       if (live.violation !== undefined) {
+        if (entry !== undefined) entry.failed = undefined
         if (end !== undefined) input.emit(end)
         throw live.violation
       }
@@ -7024,6 +7094,10 @@ export class Sessions {
       if (handedOff || live.emit !== emit) return
       const rendered = this.rendered(input, entry)
       if (await this.settleCarriers(entry, rendered, input)) return
+      if (entry?.failed !== undefined && !this.owes(entry, rendered)) {
+        if (end !== undefined) input.emit(end)
+        this.rethrow(entry)
+      }
       // A steer the host promoted into the running turn arrives as a user message
       // after the just-written tool result. The park resolved and the turn has
       // settled, so the undelivered message is sent now, in this same request —
@@ -7081,6 +7155,8 @@ export class Sessions {
     entry.carriers = remaining.length === 0 ? undefined : remaining
     const error = await this.persist(entry, seenOf(rendered.keys), entry.messages)
     if (error !== undefined) throw error
+    // A notice is all that continues a declined call's turn, so its failure is said here.
+    this.rethrow(entry)
     input.emit({ type: "finish", reason: "stop", raw: "stop" })
     return true
   }
@@ -7348,6 +7424,23 @@ export class Sessions {
 
   // --------------------------------------------------------------- retirement
 
+  /** Reopens just this conversation on the next turn, using a fresh credential read (§3.1, §5). */
+  async reconnect(sessionID: string): Promise<"ready" | "busy" | "closed" | "unconfirmed"> {
+    if (this.disposed || this.closed.has(sessionID)) return "closed"
+    if (this.busy(sessionID)) return "busy"
+    const entry = this.entries.get(sessionID)
+
+    // The spare can predate the credential change. This conversation skips it,
+    // even if reopening the journal takes more than one attempt. A saved
+    // conversation may have no entry until it first runs in this activation.
+    this.spare?.reconnecting.add(sessionID)
+    if (entry?.child !== undefined) {
+      this.note("child.reconnect", { sessionID })
+      await this.retire(entry, "graceful", true)
+    }
+    return entry?.unconfirmed === undefined ? "ready" : "unconfirmed"
+  }
+
   /**
    * Reconsiders this session's idle clock (ARCHITECTURE §3.1): armed when it has nothing
    * to do, cleared when it has. An armed clock is restarted rather than joined, because
@@ -7380,24 +7473,24 @@ export class Sessions {
   }
 
   /**
-   * Whether this session has nothing to do, which is what a retirement may not precede:
-   * no turn running and none waiting in its queue, no retired child still being torn
-   * down, no parked host-tool call, no open question, and no background notification
-   * waiting for the next request. Every one of those is work the session will come back
-   * to, and a parked call in particular has no deadline anywhere in this plugin (§4.6),
-   * so a retirement beside it would end the child the call was waiting on.
+   * A live or queued turn, a child still shutting down, a parked call (§4.6),
+   * an open question, or an undelivered background result counts as work even
+   * when there is no child. Both the idle clock and reconnect use this check.
    */
-  private idle(entry: Entry): boolean {
-    if (entry.child === undefined) return false
-    if (entry.live !== undefined || entry.closing !== undefined) return false
-    if (this.queues.has(entry.sessionID)) return false
+  private busy(sessionID: string): boolean {
+    const entry = this.entries.get(sessionID)
+    if (entry?.live !== undefined || entry?.closing !== undefined || this.queues.has(sessionID)) return true
     for (const park of this.parks.values()) {
-      if (park.sessionID === entry.sessionID) return false
+      if (park.sessionID === sessionID) return true
     }
     for (const pending of this.elicitations.values()) {
-      if (pending.sessionID === entry.sessionID) return false
+      if (pending.sessionID === sessionID) return true
     }
-    return [...(this.pendingWakes.get(entry.sessionID) ?? [])].every((id) => this.summarised.has(id))
+    return [...(this.pendingWakes.get(sessionID) ?? [])].some((id) => !this.summarised.has(id))
+  }
+
+  private idle(entry: Entry): boolean {
+    return entry.child !== undefined && !this.busy(entry.sessionID)
   }
 
   /**
@@ -7439,11 +7532,12 @@ export class Sessions {
     this.stopIdle(entry)
     // The pipe is that child's, so its hello and its silence say nothing about the one that
     // replaces it: the next turn waits for a hello of its own (§4.6). Waking the waiter stops
-    // a wait that outlived its child and keeps it from recording a miss for the replacement.
+    // a wait that outlived its child.
     this.hellos.delete(entry.sessionID)
-    this.unheard.delete(entry.sessionID)
     this.wakeHello(entry.sessionID)
     entry.idleRetired = idle ? true : undefined
+    entry.caller = undefined
+    entry.bridgeLost = undefined
     const client = entry.child
     if (!client) return entry.closing ?? Promise.resolve()
     entry.child = undefined

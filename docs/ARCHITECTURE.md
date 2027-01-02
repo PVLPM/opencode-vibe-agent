@@ -99,6 +99,9 @@ the ACP client's filesystem and terminal capabilities (§3.1).
   `session/load`. This is also the only end a child gets after `opencode run`, which exits without deleting its session.
 - If that `session/load` fails, the turn starts a new Vibe session from a seed and one warning says so, because the
   plugin is what ended the child.
+- `/vibe-reconnect` uses the same teardown for an idle session. It refuses while that session has work to do and
+  makes the session skip the shared spare, which may have started before the credential change. The next turn uses
+  Vibe's usual credential resolution in a fresh child and reopens the saved session. The command submits no prompt (§5).
 
 #### The spare
 
@@ -778,8 +781,9 @@ A child's environment is fixed at spawn. Every child, the spare and discovery in
 
 - The model has no tools without the bridge, so a turn is refused with the cause. The causes are `hostTools` turned
   off, no JavaScript runtime, an endpoint that could not be bound, and a bridge that does not connect.
-- After `session/new`, a turn waits up to 10 s (`BRIDGE_HELLO_GRACE_MS`) for the bridge to say hello, once per session.
-  Later turns are refused until a late hello arrives or the child is replaced.
+- After `session/new` or `session/load`, a turn waits up to 10 s (`BRIDGE_HELLO_GRACE_MS`) for the bridge to say hello,
+  once per child. A miss refuses that turn and ends the child (§3.5), so the next turn starts a new one and waits for
+  its hello.
 
 #### The connection
 
@@ -791,6 +795,13 @@ A child's environment is fixed at spawn. Every child, the spare and discovery in
   never in its arguments, which other processes can list. A hello that names another session is refused.
 - Every declaration has a new nonce in its arguments. Vibe caches discovered tools by command and arguments, and a cache
   hit would answer without starting the bridge.
+- The bridge holds `tools/list` for up to 20 s (`HOLD_MS`) until the plugin sends the session's tools, because Vibe
+  asks once and never again. An empty answer after that is one line on the bridge's stderr. When the pipe cannot be
+  connected at all, held lists are answered at once.
+- Vibe discovers the tools on one connection, closes it, and opens the connection for its calls at the first call. It does
+  not replace that second one after it ends. When it is lost, by a closed pipe or a dead process, calls in that turn fail
+  and the next turn ends the child and loads the same Vibe session in a new one. A load Vibe refuses starts a seeded
+  session, as after an idle retirement (§3.1).
 - A crashed host leaves its unix endpoint behind. Each activation removes those older than 30 minutes that belong to
   this user and answer no connection, up to 200.
 
@@ -817,9 +828,15 @@ Further rules:
   at the turn's end, leaves the message to the continuation those calls bring, even when that turn is already over.
 - A second call, or one made while an earlier one is still running, is not refused.
 - Refusals and denials cross MCP as `isError: true` results. Vibe drops the text of a JSON-RPC error.
+- A turn that fails after its stream ended, as on a rate limit or a child crash, keeps the failure. The request that
+  continues it shows what the turn wrote and then fails with it, once. A turn the user cancelled or steered stays
+  silent, and a request that also carries a new user message starts its turn instead.
 - A result for a call that is no longer parked is discarded. A tool that may have run is never run again.
 - A closed connection, an aborted step, the turn's end or dispose fails the park. So does a cancel from Vibe, except as
   set out below.
+- A user stop reaches the plugin as `session.tool.failed` with `error.type: "aborted"`, or, for a foreground `shell`
+  that OpenCode 2.7.0 stops, as an ordinary failure with `metadata.interrupted: true`. The two are handled alike, and
+  the message is never read: Vibe's turn is fenced, and no wake resumes the session.
 
 #### Several calls
 
@@ -907,7 +924,9 @@ the step.
 - A call with no result after 45 s (`BACKGROUND_AFTER_MS`, one clock per call) is answered as still running in
   OpenCode, and the model is told to end its turn. The result arrives later as a wake (§3.9). The number leaves a 15 s margin before Vibe's own
   limit, measured at 60.08 s from the start of the call. Parking the call takes up to 1.9 s of that.
-- A call that was not started within 45 s is answered as not started, with a warning.
+- A call that was not started within 45 s is answered as not started, with a warning. When the step has closed and
+  another call of the session is still running, OpenCode can start nothing until that one ends: the answer names it and
+  tells the model to end its turn, and the warning says that stopping that call frees the session.
 - A `run_typescript` program has its own 60 s budget. When it runs out, the program stops before its next call, but a
   call already running keeps its own time.
 

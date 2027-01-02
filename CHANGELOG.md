@@ -6,6 +6,27 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Reconnect Vibe after changing credentials ([#120](https://github.com/PVLPM/opencode-vibe-agent/issues/120)).**
+  Run `/vibe-reconnect` in an idle OpenCode conversation to resume it in a fresh Vibe process on the next turn.
+
+### Fixed
+
+- **A model waiting behind a running call is told to stop retrying.** It was told to call again, which could not work
+  until that call ended. The warning now says that stopping the running call frees the session.
+- **A turn that fails after a tool call is no longer an empty success.** A rate limit or a Vibe crash at that point
+  ended the reply with no error, also for the agent that started a Vibe subagent. The next request now fails with it.
+- **A tool bridge that fails to connect no longer refuses every later turn.** That turn is refused with the cause, and
+  the next one starts a new Vibe process.
+- **A dropped bridge connection no longer costs a session its tools.** Every later call was refused.
+  The next turn now continues the same Vibe session in a new process, also when the bridge process itself died.
+- **A busy plugin no longer leaves a Vibe session without tools.** The tool bridge gave up on the tool list after 2 s,
+  while the log still said the tools were bridged. It now waits up to 20 s.
+- **Stopping a running command now stops the turn.** OpenCode reports a stopped `shell` as a failed command rather than
+  as a stop. The turn stayed open, and about a minute later the session started again by itself and could run the command
+  again.
+
 ## [0.6.1] — 2026-12-31
 
 ### Fixed

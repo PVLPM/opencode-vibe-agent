@@ -1880,6 +1880,43 @@ ${SYSTEM}`)])
     await h.dispose()
   })
 
+  // Vibe discovers the tools on one connection and closes it, then calls on another that it never
+  // replaces: losing that one costs the child every later call (§4.6).
+  test.each([
+    { how: "its calling pipe closed", called: true, kill: false, children: 2 },
+    { how: "its calling bridge process died", called: true, kill: true, children: 2 },
+    { how: "the connection that carried no call closed", called: false, kill: false, children: 1 },
+  ])("the turn after $how runs on child $children", async ({ called, kill, children }) => {
+    const read = { call: { id: "c", tool: `${BRIDGE_PREFIX}.read`, input: {} } }
+    const calling = [read, { permission: { id: "c" } }, { mcpCall: { tool: "read", input: {} } }, { text: "read" }]
+    const h = harness({ turns: [called ? calling : [{ text: "one" }], [{ text: "two" }]] }, { hostTools: [] })
+    await h.ready()
+    try {
+      const tools = [tool("read")]
+      if (called) {
+        const turn = h.driveLive({ prompt: systemPrompt(SYSTEM, "one"), tools })
+        const toolCallId = await parked(turn)
+        h.sessions.toolSettled({ sessionID: "session-1", toolCallId, content: [{ type: "text", text: "contents" }] })
+        const rest = continuation("one", toolCallId, { type: "text", value: "contents" })
+        expect((await h.settle({ prompt: rest, tools })).error).toBeUndefined()
+        await turn.done
+      } else {
+        expect((await h.settle({ prompt: systemPrompt(SYSTEM, "one"), tools })).error).toBeUndefined()
+      }
+      const sockets = h.sessions["bridge"]!["sockets"]
+      if (kill) process.kill(Number(h.entries("mcp-spawn")[0]!.pid))
+      else for (const socket of sockets) socket.destroy()
+      await waitFor(() => (sockets.size === 0 ? true : undefined))
+      expect((await h.settle({ prompt: conversation("one", "two"), tools })).error).toBeUndefined()
+      // A second child loads the same Vibe session and has a bridge of its own.
+      expect(h.entries("mcp-spawn")).toHaveLength(children)
+      expect(h.events.filter((entry) => entry.event === "session.loaded")).toHaveLength(children - 1)
+      expect(h.events.filter((entry) => entry.event === "tools.advertised")).toHaveLength(children)
+    } finally {
+      await h.dispose()
+    }
+  }, 30_000)
+
   test("a hello does not outlive the child that made it", async () => {
     // The pipe is the child's, not the session's: a session whose child was retired meets a new
     // one whose bridge never connects, and that turn has no tools to run with.
@@ -1911,36 +1948,28 @@ ${SYSTEM}`)])
     const result = await h.settle({ prompt: userPrompt("one") })
     expect(result.error).toBeUndefined()
     expect(text(result.parts)).toBe("slow")
-    expect(h.events.some((entry) => entry.event === "bridge.hello-late")).toBe(false)
     await h.dispose()
   }, 20_000)
 
-  test("a hello after the grace refuses the turn, notes how late it was, and the next turn runs", async () => {
-    // An idle retirement makes the next turn `session/load`; the bridge then says hello 3 s
-    // after that answer, past the injected 0.5 s grace, and the next turn reuses the session.
-    // The 6 s idle keeps the child alive past the delayed spawn so the late hello can land.
+  test("a missed hello refuses that turn and retires the child, so the next turn hears its own bridge", async () => {
+    // Nothing connects from the first child: its script is not there yet.
+    const script = join(mkdtempSync(join(tmpdir(), "vibe-bridge-")), "bridge.mjs")
     const h = harness(
-      { mcpSpawnDelayMs: { load: 3_000 }, turns: [[{ text: "one" }], [{ text: "two" }]] },
-      { hostTools: [], bridgeHelloGraceMs: 500, idleTimeoutMs: 6_000 },
+      { turns: [[{ text: "two" }]] },
+      { hostTools: [], bridgeScript: script, bridgeHelloGraceMs: 3_000 },
     )
     await h.ready()
     const tools = [tool("read")]
-    const first = await h.settle({ prompt: systemPrompt(SYSTEM, "one"), tools })
-    expect(first.error).toBeUndefined()
-    expect(text(first.parts)).toBe("one")
-    await waitFor(() => (running() === 0 ? true : undefined), 10_000)
-    const refused = await h.settle({ prompt: conversation("one", "two"), tools })
+    const refused = await h.settle({ prompt: userPrompt("one"), tools })
     // SAFETY: the harness hands back the error the turn threw, so its own message is this one.
     expect((refused.error as Error).message).toContain("the bridge did not say hello after `session/new`")
-    const late = await waitFor(
-      () => h.events.find((entry) => entry.event === "bridge.hello-late" && entry.data?.sessionID === "session-1"),
-      10_000,
-    )
-    expect(Number(late.data?.lateMs)).toBeGreaterThan(0)
-    const next = await h.settle({ prompt: conversation("one", "two"), tools })
+    expect(running()).toBe(0)
+    copyFileSync(BRIDGE_SCRIPT, script)
+    const next = await h.settle({ prompt: userPrompt("one"), tools })
     expect(next.error).toBeUndefined()
     expect(text(next.parts)).toBe("two")
-    expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+    // Nothing was delivered to the first session, so the new child opens one of its own.
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
     await h.dispose()
   }, 30_000)
 
@@ -1977,12 +2006,11 @@ ${SYSTEM}`)])
     const next = await h.settle({ prompt: userPrompt("one") })
     expect(next.error).toBeUndefined()
     expect(text(next.parts)).toContain("recovered")
-    expect(h.events.some((entry) => entry.event === "bridge.hello-late")).toBe(false)
   }
 
   test("an abort during the hello wait settles at once and the next turn is not refused", async () => {
     // A long grace makes the timing plain: the aborted turn must not wait it out, and the
-    // child it retired must not leave a miss that refuses the replacement.
+    // child it retired must not take the replacement with it.
     const h = harness(
       { mcpSpawnDelayMs: 2_500, turns: [[{ text: "recovered" }]] },
       { hostTools: [], bridgeHelloGraceMs: LONG_GRACE_MS },
@@ -1995,15 +2023,13 @@ ${SYSTEM}`)])
     abort.abort()
     expectCancelled(await turn, started)
     // The next turn spawns a fresh child and runs once the delayed bridge says hello.
-    // A miss recorded for the aborted child would refuse it before the hello could.
     await recoveredTurn(h)
     await h.dispose()
   }, 30_000)
 
   test("a child exit during the hello wait ends the turn and the replacement's hello runs the next", async () => {
     // The first child dies after `session/new` answers, while the turn waits for its bridge.
-    // The wait must end with the exit, not record a miss for a child that is gone; the next
-    // turn's fresh child hears its bridge on time and runs.
+    // The wait must end with the exit; the next turn's fresh child hears its bridge on time and runs.
     const h = harness(
       { exitAfterOpenMs: { new: 100 }, mcpSpawnDelayMs: 2_000, turns: [[{ text: "recovered" }]] },
       { hostTools: [], bridgeHelloGraceMs: LONG_GRACE_MS },
@@ -3206,6 +3232,17 @@ describe("a slow bridged call", () => {
   /** These cases' session id, so the assertions below read as the host's own events. */
   const SESSION = "session-1"
 
+  /** How OpenCode settles a stopped call: `aborted`, or, for a `shell`, a failure it marks interrupted. */
+  const ABORTED = { error: { type: "aborted", message: "Tool execution interrupted" } }
+  const INTERRUPTED = {
+    error: { type: "tool.execution", message: "building\n\nCommand interrupted by the user (shell ID: sh_1)." },
+    metadata: { shellID: "sh_1", interrupted: true, truncated: false },
+  }
+  const STOPS = [
+    ["as `aborted`", ABORTED],
+    ["as an interrupted command", INTERRUPTED],
+  ] as const
+
   /** One hybrid case's script, its bound, the tools it bridges and the request it carries. */
   interface Rig {
     readonly script: unknown
@@ -3274,12 +3311,8 @@ describe("a slow bridged call", () => {
   }
 
   /** The user stops the session on a call OpenCode is still running: no ask was answered. */
-  function stopped(h: Harness, toolCallId: string): void {
-    h.sessions.toolSettled({
-      sessionID: SESSION,
-      toolCallId,
-      error: { type: "aborted", message: "Tool execution interrupted" },
-    })
+  function stopped(h: Harness, toolCallId: string, as: typeof ABORTED | typeof INTERRUPTED = ABORTED): void {
+    h.sessions.toolSettled({ sessionID: SESSION, toolCallId, ...as })
   }
 
   /** The sentence Vibe is given at the bound, verbatim: it is what the model acts on. */
@@ -3476,16 +3509,16 @@ describe("a slow bridged call", () => {
     }
   })
 
-  test("a user stop on a backgrounded call leaves a cancelled result, without waking", async () => {
+  test.each(STOPS)("a user stop on a backgrounded call, settled %s, leaves a cancelled result, without waking", async (_, stop) => {
     const { h, synthetic, turn1, toolCallId } = await hybrid({ script: { turns: [SLOW] }, bound: 100 })
     try {
       await backgrounded(h, turn1)
       // The user stopped the session: no ask was answered, so no decline was recorded.
-      stopped(h, toolCallId)
+      stopped(h, toolCallId, stop)
       const [posted] = await waitFor(() => (synthetic.calls.length > 0 ? synthetic.calls : undefined))
       expect(posted).toEqual({
         sessionID: SESSION,
-        text: backgroundResult("cancelled", toolCallId, "Tool execution interrupted"),
+        text: backgroundResult("cancelled", toolCallId, stop.error.message),
         description: "subagent cancelled",
         metadata: { source: "vibe-agent", callID: toolCallId, state: "cancelled" },
         resume: false,
@@ -3498,14 +3531,80 @@ describe("a slow bridged call", () => {
     }
   })
 
-  test("a user stop inside the bound fails the park closed and fences the turn", async () => {
+  test.each(STOPS)("a user stop inside the bound, settled %s, fails the park closed and fences the turn", async (_, stop) => {
     const { h, turn1, toolCallId } = await hybrid({ script: { turns: [SLOW] }, cancelSettleMs: 300 })
     try {
       // No `permission.replied` rejection: this is the stop, not a decline.
-      stopped(h, toolCallId)
+      stopped(h, toolCallId, stop)
       expect(await abandonedWith(h, "stopped in OpenCode")).toContain("was stopped")
       expect(h.events.some((event) => event.event === "turn.fenced")).toBe(true)
       await turn1.done
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  /** Vibe sends the call, waits for nothing, and then ends the turn as `last` says. */
+  const afterCall = (...last: object[]) => [
+    ...SLOW.slice(0, 2),
+    { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
+    { gate: "die" },
+    ...last,
+  ]
+  const result = (toolCallId: string) => continuation("delegate this", toolCallId, { type: "text", value: "ok" })
+  /** The message of the error a request failed with; empty when it did not. */
+  const failure = (settled: Settled) => (settled.error instanceof Error ? settled.error.message : "")
+
+  /** Lets an `afterCall` turn end once the stream that carried its call has: nobody reads it. */
+  async function endsUnread(h: Harness, turn1: LiveTurn): Promise<void> {
+    await waitFor(() => finish(turn1.parts))
+    h.open("die")
+    await waitFor(() => h.events.find((event) => event.event === "turn.ended"))
+  }
+
+  test("a turn that fails after the result is given fails the continuation that gave it", async () => {
+    const script = { turns: [[...SLOW.slice(0, 3), { text: "partial" }, { failPrompt: "Rate limit exceeded" }]] }
+    const { h, turn1, toolCallId } = await hybrid({ script })
+    try {
+      const next = await h.settle({ prompt: result(toolCallId) })
+      expect(failure(next)).toContain("Rate limit exceeded")
+      // What the turn wrote before it failed is still shown.
+      expect(text(next.parts)).toBe("partial")
+      await turn1.done
+      // Said once: a repeat of the same request is a late result like any other.
+      const again = await h.settle({ prompt: result(toolCallId) })
+      expect(again.error).toBeUndefined()
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test.each([
+    ["a refused prompt", { failPrompt: "Rate limit exceeded" }, "Rate limit exceeded"],
+    ["a crashed child", { exit: 1 }, ""],
+  ])("%s that ends a turn nobody is reading fails the continuation that follows", async (_, last, says) => {
+    const { h, turn1, toolCallId } = await hybrid({ script: { turns: [afterCall(last)] }, cancelSettleMs: 300 })
+    try {
+      await endsUnread(h, turn1)
+      const next = await h.settle({ prompt: result(toolCallId) })
+      expect(next.error).toBeInstanceOf(Error)
+      expect(failure(next)).toContain(says)
+      expect((await h.settle({ prompt: result(toolCallId) })).error).toBeUndefined()
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a continuation with a new message runs its turn, whatever the last one failed with", async () => {
+    const script = { turns: [afterCall({ failPrompt: "Rate limit exceeded" }), [{ text: "next" }]] }
+    const { h, turn1, toolCallId } = await hybrid({ script })
+    try {
+      await endsUnread(h, turn1)
+      const next = await h.settle({
+        prompt: [...result(toolCallId), ...userPrompt("carry on")],
+      })
+      expect(next.error).toBeUndefined()
+      expect(text(next.parts)).toBe("next")
     } finally {
       await h.dispose()
     }
@@ -3557,6 +3656,36 @@ describe("a slow bridged call", () => {
       expect(failed).toHaveLength(1)
       expect(failed[0]).toContain(`subagent (${toolCallId}) could not be posted to OpenCode`)
       expect(failed[0]).toContain("Vibe will not see it")
+      await turn1.done
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a call sent while another still runs behind a closed step is told to end the turn, not to retry", async () => {
+    const script = {
+      turns: [[...SLOW.slice(0, 2), { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } }, ...STEPS.slice(3, 6)]],
+    }
+    const { h, turn1, toolCallId } = await hybrid({
+      script,
+      tools: ["subagent", "todowrite"],
+      passed: [...PASSED],
+      bound: 1_500,
+    })
+    try {
+      const refused = await mcpAnswer(h, 1)
+      const blocked = h.events.find((event) => event.event === "park.rejected")!
+      const second = String(blocked.data?.toolCallId)
+      expect(refused.isError).toBe(true)
+      expect(refused.content[0]!.text).toBe(
+        `vibe-agent: the bridged call todowrite (${second}) was not started. Nothing ran. ` +
+          `subagent (${toolCallId}) is still running. OpenCode can start nothing until it ends. ` +
+          "End your turn now. Do not call todowrite again.",
+      )
+      expect(h.notified.filter((entry) => entry.level === "warning").map((entry) => entry.message)).toEqual([
+        `vibe-agent: todowrite (${second}) was not started, because subagent (${toolCallId}) is still running. ` +
+          "Stop that call to free the session.",
+      ])
       await turn1.done
     } finally {
       await h.dispose()
@@ -4039,7 +4168,7 @@ describe("a slow bridged call", () => {
     }
   })
 
-  test("a decline closes the step at once, answers the declined call, and reports its siblings as stopped by it", async () => {
+  test.each(STOPS)("a decline answers the declined call and reports its siblings, settled %s, as stopped by it", async (_, stop) => {
     const { h, synthetic, turn1, id } = await parallel(
       { script: { turns: [[...sent("A", "B", "C"), { gate: "go" }, { text: "sum" }]] } },
       "A",
@@ -4053,11 +4182,7 @@ describe("a slow bridged call", () => {
       await closed(turn1)
       expect(ended(turn1)).toEqual(["tool-calls"])
       for (const name of ["B", "A", "C"]) {
-        h.sessions.toolSettled({
-          sessionID: SESSION,
-          toolCallId: id[name]!,
-          error: { type: "aborted", message: "Tool execution interrupted" },
-        })
+        stopped(h, id[name]!, stop)
       }
       expect((await resultFor(h, "B")).content).toEqual([{ type: "text", text: REJECTED }])
       for (const name of ["A", "C"]) {
@@ -4683,6 +4808,7 @@ describe("a slow bridged call", () => {
     readonly bound?: number
     readonly after?: readonly object[]
     readonly storage?: MemoryStorage
+    readonly signal?: AbortSignal
   }
 
   /** A hybrid session with one `parallel` request on its open stream, its calls named by command. */
@@ -4768,6 +4894,7 @@ describe("a slow bridged call", () => {
             { mcpCallAsync: { tool: "shell", input } },
             ...(rig.after ?? [{ gate: "never" }]),
           ],
+          [{ text: "next" }],
         ],
       },
       {
@@ -4779,7 +4906,11 @@ describe("a slow bridged call", () => {
       },
     )
     await h.ready()
-    const turn1 = h.driveLive({ prompt: userPrompt("delegate this"), tools: [shellTool(...(rig.fields ?? FIELDS))] })
+    const turn1 = h.driveLive({
+      prompt: userPrompt("delegate this"),
+      tools: [shellTool(...(rig.fields ?? FIELDS))],
+      ...(rig.signal === undefined ? undefined : { signal: rig.signal }),
+    })
     const call = await waitFor(() => toolCalls(turn1.parts).find((part) => HOST_CALL.test(part.toolCallId)))
     h.sessions.toolCalled({ sessionID: SESSION, toolCallId: call.toolCallId })
     // SAFETY: the input the plugin handed OpenCode, as JSON.
@@ -4904,6 +5035,45 @@ describe("a slow bridged call", () => {
       h.sessions.toolSettled({ sessionID: SESSION, toolCallId, error: { type: "aborted", message: "interrupted" } })
       expect((await listResult(h)).isError).toBe(true)
       expect(await abandonedWith(h, "stopped in OpenCode")).toContain("was stopped")
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test.each([
+    ["the failure arrives before the stream is cancelled", false],
+    ["the stream is cancelled before the failure arrives", true],
+  ])("a stopped foreground command: %s, and the next message runs a turn", async (_, cancelFirst) => {
+    const abort = new AbortController()
+    const { h, synthetic, turn1, toolCallId } = await single({ command: "a" }, { signal: abort.signal })
+    try {
+      if (cancelFirst) abort.abort()
+      h.sessions.toolSettled({ sessionID: SESSION, toolCallId, ...INTERRUPTED })
+      // A stream the plugin already ended is not there to cancel: the host cancels an open one only.
+      if (!cancelFirst && finish(turn1.parts) === undefined) abort.abort()
+      expect(h.events.some((event) => event.event === "turn.fenced")).toBe(true)
+      await turn1.done
+      expect(h.events.some((event) => event.event === "park.abandoned")).toBe(true)
+      const next = await h.settle({
+        prompt: conversation("delegate this", "carry on"),
+        tools: [shellTool(...FIELDS)],
+      })
+      expect(next.error).toBeUndefined()
+      expect(text(next.parts)).toBe("next")
+      // Nothing wakes the session the user stopped.
+      expect(synthetic.calls).toEqual([])
+    } finally {
+      await h.dispose()
+    }
+  })
+
+  test("a stopped command fails the call closed as `aborted` does, without the host cancelling the stream", async () => {
+    const { h, synthetic, toolCallId } = await single({ command: "a" })
+    try {
+      h.sessions.toolSettled({ sessionID: SESSION, toolCallId, ...INTERRUPTED })
+      expect(await abandonedWith(h, "stopped in OpenCode")).toContain("was stopped")
+      expect(h.events.some((event) => event.event === "turn.fenced")).toBe(true)
+      expect(synthetic.calls).toEqual([])
     } finally {
       await h.dispose()
     }

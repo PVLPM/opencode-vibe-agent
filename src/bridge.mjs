@@ -70,11 +70,14 @@ const parked = new Map() // string rpcId -> true
 // OpenCode passed the provider for this session. Vibe asks `tools/list` once per
 // connection and never re-lists (it does not handle `notifications/tools/list_changed`),
 // so this is the whole exposure of one session. A list that never arrives is answered
-// empty, never held forever.
+// empty, never held forever. The hold is long because a plugin whose event loop is busy
+// while a child opens still sends it, and is short of Vibe's 30 s startup timeout.
 let tools = null
 const heldLists = []
 let holdTimer
-const HOLD_MS = 2000
+const HOLD_MS = 20_000
+// Set when the pipe never connected: no list can come, so nothing is held for one.
+let unreachable = false
 
 const answerList = (id) => {
   write({ jsonrpc: "2.0", id, result: { tools: tools ?? [] } })
@@ -153,7 +156,12 @@ if (SOCKET) {
     }
   })
   const lost = () => {
-    if (!connected) return
+    if (!connected) {
+      unreachable = true
+      process.stderr.write("bridge: could not connect to the plugin, so tools/list is answered empty\n")
+      releaseLists()
+      return
+    }
     connected = false
     // No list is coming from a dead plugin: a held `tools/list` is answered empty.
     releaseLists()
@@ -171,6 +179,7 @@ if (SOCKET) {
       })
     }
   }
+  // A failed connect closes too.
   socket.on("close", lost)
   socket.on("error", () => {})
 } else {
@@ -209,8 +218,8 @@ async function handle(message) {
       return write({ jsonrpc: "2.0", id, result: {} })
     case "tools/list":
       // The plugin's list is the answer. Until it arrives, the request is held for a
-      // short grace and then answered empty — Vibe never gets a list it did not ask for.
-      if (tools !== null) return answerList(id)
+      // bounded time and then answered empty — Vibe never gets a list it did not ask for.
+      if (tools !== null || unreachable) return answerList(id)
       heldLists.push(id)
       if (holdTimer === undefined) holdTimer = setTimeout(expireLists, HOLD_MS)
       return

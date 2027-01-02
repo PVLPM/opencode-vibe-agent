@@ -38,7 +38,7 @@ interface Reply {
 }
 
 /** One spawned `bridge.mjs` plus the fake plugin side of its pipe. */
-const spawnBridge = async () => {
+const spawnBridge = async (unreachable = false) => {
   // A unix socket path is capped by `sun_path` (104 bytes with its NUL on macOS), and this
   // one sits under the run root: `./lib/run-roots.ts` keeps both names short, and
   // `temp-root.test.ts` pins the bound.
@@ -64,7 +64,8 @@ const spawnBridge = async () => {
   })
   // The token arrives in the environment of the MCP server entry, never in argv, which
   // a process listing would show.
-  const child = spawn(node!, [BRIDGE_SCRIPT, `--socket=${socketPath}`, "--session=session-1"], {
+  const target = unreachable ? `${socketPath}-nobody` : socketPath
+  const child = spawn(node!, [BRIDGE_SCRIPT, `--socket=${target}`, "--session=session-1"], {
     stdio: ["pipe", "pipe", "pipe"],
     env: { ...process.env, VIBE_AGENT_BRIDGE_TOKEN: "tok" },
   })
@@ -159,12 +160,15 @@ describe("bridge.mjs under node", () => {
     }
   })
 
-  run("a tools/list that arrives before the plugin's list is answered empty, not held forever", async () => {
+  run("a tools/list is held for a late list, and answered empty only at the end of the hold", async () => {
     const bridge = await spawnBridge()
     try {
-      // No handshake answer, no tools frame: the handshake grace is the only clock.
+      // No handshake answer, no tools frame: the hold is the only clock.
       bridge.send({ jsonrpc: "2.0", id: 2, method: "tools/list" })
-      await waitFor(() => (bridge.reply(2) !== undefined ? true : undefined), 5000)
+      // A plugin whose event loop is blocked for some seconds still gets to answer.
+      await new Promise((resolve) => setTimeout(resolve, 4_000))
+      expect(bridge.reply(2)).toBeUndefined()
+      await waitFor(() => (bridge.reply(2) !== undefined ? true : undefined), 22_000)
       // SAFETY: a held `tools/list` is answered `{ tools: [] }` by the bridge itself.
       expect((bridge.reply(2)?.result as { tools?: unknown[] }).tools).toEqual([])
       // Vibe never re-lists, so an expired hold costs the whole session its tools: the
@@ -173,7 +177,23 @@ describe("bridge.mjs under node", () => {
     } finally {
       await bridge.dispose()
     }
-  })
+  }, 30_000)
+
+  run("a pipe that cannot be connected answers a held tools/list at once", async () => {
+    const bridge = await spawnBridge(true)
+    try {
+      bridge.send({ jsonrpc: "2.0", id: 2, method: "tools/list" })
+      await waitFor(() => (bridge.reply(2) !== undefined ? true : undefined), 8_000)
+      // SAFETY: a held `tools/list` is answered `{ tools: [] }` by the bridge itself.
+      expect((bridge.reply(2)!.result as { tools?: unknown[] }).tools).toEqual([])
+      // A later one is not held either.
+      bridge.send({ jsonrpc: "2.0", id: 3, method: "tools/list" })
+      await waitFor(() => (bridge.reply(3) !== undefined ? true : undefined), 8_000)
+      expect(bridge.log().stderr).toContain("could not connect")
+    } finally {
+      await bridge.dispose()
+    }
+  }, 30_000)
 
   run("reports the package's own version as its server identity", async () => {
     const bridge = await spawnBridge()
