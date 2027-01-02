@@ -1197,7 +1197,8 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
       continue
     }
     if (step.thought !== undefined) {
-      update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: step.thought } }, sessionId)
+      const { thought, messageId } = step
+      update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: thought }, messageId }, sessionId)
       continue
     }
     if (step.title !== undefined) {
@@ -1611,6 +1612,10 @@ async function handle(line: string): Promise<void> {
         if (step.text !== undefined) {
           const { text, messageId } = step
           update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text }, messageId }, sessionId)
+        }
+        if (step.thought !== undefined) {
+          const { thought, messageId } = step
+          update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: thought }, messageId }, sessionId)
         }
         if (step.call) {
           update(

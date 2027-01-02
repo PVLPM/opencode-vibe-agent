@@ -4787,6 +4787,11 @@ describe("a message Vibe may not have received", () => {
 
   const warnings = (h: Harness) => notices(h).filter((entry) => entry.level === "warning")
 
+  function expectOneWarning(h: Harness): void {
+    expect(warnings(h)).toHaveLength(1)
+    expect(warnings(h)[0]?.message).toContain("may already have run")
+  }
+
   function sent(h: Harness): ReadonlyArray<string | undefined> {
     return h.prompts().map(withoutNote)
   }
@@ -4982,8 +4987,7 @@ describe("a message Vibe may not have received", () => {
     const result = await h.settle({ prompt: ALL })
     expect(result.error).toBeUndefined()
     expect(h.prompts()).toHaveLength(1)
-    expect(warnings(h)).toHaveLength(1)
-    expect(warnings(h)[0]?.message).toContain("may already have run")
+    expectOneWarning(h)
     await h.dispose()
   }, 30_000)
 
@@ -5004,6 +5008,105 @@ describe("a message Vibe may not have received", () => {
     expect(h.events.filter((entry) => entry.event === "step.restart")).toHaveLength(1)
     expect(sent(h)).toEqual([kind === "unread" ? followUpOf("two", "three") : transcript(ALL).seed])
     expect(warnings(h)).toHaveLength(kind === "unread" ? 0 : 1)
+    await h.dispose()
+  }, 30_000)
+
+  test("a reply of thoughts only is what the session ends with", async () => {
+    const h = harness(
+      {
+        silent: true,
+        load: { replay: [FIRST_TURN[0], { thought: "hm", messageId: "r1" }] },
+        turns: [[{ thought: "hm", messageId: "r1" }], [{ afterMs: 5_000 }], [{ text: "c" }]],
+      },
+      { timeouts: { reply: 500 } },
+    )
+    await h.settle({ prompt: conversation("one") })
+    await h.settle({ prompt: conversation("one", "two") })
+
+    const result = await h.settle({ prompt: ALL })
+
+    expect(result.error).toBeUndefined()
+    expect(sent(h).at(-1)).toBe(followUpOf("two", "three"))
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
+    expect(warnings(h)).toHaveLength(0)
+    await h.dispose()
+  }, 30_000)
+
+  test("Stop while the new session's marker is written still warns once", async () => {
+    const stop = new AbortController()
+    class Stopping extends MemoryStorage {
+      override async set(key: string, value: { readonly inflight?: { readonly count: number } }): Promise<void> {
+        // The marker for all three messages is the new session's.
+        if (value.inflight?.count === 3) stop.abort()
+        await super.set(key, value)
+      }
+    }
+    const storage = new Stopping()
+    left(storage, { messages: 1, after: "a1" })
+    const h = harness({ load: { replay: [{ accept: "a summary", messageId: "z9" }] } }, { storage })
+
+    await h.settle({ prompt: ALL, signal: stop.signal })
+
+    expect(stop.signal.aborted).toBe(true)
+    expect(h.prompts()).toHaveLength(0)
+    expectOneWarning(h)
+    await h.dispose()
+  }, 30_000)
+
+  test.each<readonly [string, ReadonlyArray<object>, LanguageModelV3Prompt]>([
+    [
+      "a replay holding the marked message does not deliver a request that edited it",
+      [...FIRST_TURN, { accept: followUp(transcript(conversation("one", "two")).users), messageId: "u2" }],
+      conversation("one", "two again"),
+    ],
+    [
+      "an unread message is not resent into a session whose delivered history was edited",
+      FIRST_TURN,
+      conversation("one again", "two", "three"),
+    ],
+  ])("%s", async (_, replay, edited) => {
+    const h = await unanswered(replay)
+
+    const result = await h.settle({ prompt: edited })
+
+    expect(result.error).toBeUndefined()
+    expect(sent(h).at(-1)).toBe(transcript(edited).seed)
+    expect(warnings(h)).toHaveLength(1)
+    await h.dispose()
+  }, 30_000)
+
+  test("a command the request no longer holds is never counted as unread", async () => {
+    const storage = new MemoryStorage()
+    const marked = conversation("one", "/usage")
+    storage.values.set(STORAGE_SESSION + "session-1", {
+      vibeSessionId: FIRST,
+      seen: seenOf(marked, 1),
+      messages: 1,
+      inflight: { ...seenOf(marked, 2), messages: 1, after: "a1" },
+    })
+    const edited = conversation("one", "/mcp")
+    const h = harness({ load: { replay: FIRST_TURN }, turns: [[{ text: "b" }]] }, { storage })
+
+    const result = await h.settle({ prompt: edited })
+
+    expect(result.error).toBeUndefined()
+    expect(sent(h)).toEqual([transcript(edited).seed])
+    expect(warnings(h)).toHaveLength(1)
+    await h.dispose()
+  }, 30_000)
+
+  test("an undo met by a stranded marker is settled by the turn that recovers it", async () => {
+    const storage = new MemoryStorage()
+    left(storage, { messages: 1, after: "a1" })
+    const h = harness({ load: { replay: FIRST_TURN }, turns: [[{ text: "b" }], [{ text: "c" }]] }, { storage })
+    await h.sessions.reverted({ sessionID: "session-1", to: "m9" })
+    await h.settle({ prompt: ALL })
+
+    const later = await h.settle({ prompt: conversation("one", "two", "three", "four") })
+
+    expect(later.error).toBeUndefined()
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(0)
+    expect(sent(h).at(-1)).toBe(followUpOf("four"))
     await h.dispose()
   }, 30_000)
 })

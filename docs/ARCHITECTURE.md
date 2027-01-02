@@ -143,28 +143,31 @@ A row holds ids, counts and hashes, never message text.
 
 - The marker is written before a prompt is sent. It carries the `messages` count it starts from, the wake ids, `after`
   and, when the prompt adds a journal entry, the hash of the dispatched text. `after` is Vibe's id for the last user
-  message or reply the session held, and `""` for a session that held none. It is left out when the plugin does not know
-  it, as after an undo or a compaction in a session that has not been loaded again. If the marker cannot be written, the
-  turn is refused before anything is sent.
+  message, reply or thought the session held, and `""` for a session that held none. It is left out when the plugin does
+  not know it, as after an undo or a compaction in a session that has not been loaded again. Vibe 3.2.9 shows no user
+  message's id live, so after a turn cancelled before any output `after` still names the entry before that message, and
+  an unread message that follows ends in a new session. If the marker cannot be written, the turn is refused before
+  anything is sent.
 - The new counts replace it at Vibe's first notification that can only follow an accepted prompt. Vibe journals the
   message before it runs anything, so a turn cut off later still leaves a row that says what was delivered.
-- The marker is removed, and the messages are sent again, only when the error proves nothing ran: a request rejected
-  before dispatch (`-32600`, `-32601`, `-32602`) or the stale-turn refusal below. Every other outcome leaves it,
-  including an abort, a crash and any error Vibe can raise inside a turn.
+- The marker is removed, and the messages are sent again, when the error proves nothing ran: a request rejected before
+  dispatch (`-32600`, `-32601`, `-32602`) or the stale-turn refusal below. Every other outcome leaves it, including an
+  abort, a crash and any error Vibe can raise inside a turn. A later replay that shows the message unread, as below, is
+  the other case in which it is removed and the messages are sent again.
 - A row with a marker is reopened with `session/load` on the next message, and the replay settles it. Nothing is sent
   before the user writes again. Vibe keeps a message's id from the live turn to the replay.
 
   | The replay | The turn |
   | --- | --- |
   | holds one user message more than the marker started from, its last one matches the marker's hash, and the request still holds the marked messages | advances the counts and sends only the messages the request adds |
-  | holds as many user messages as the marker started from and still ends with `after` | removes the marker from storage, then sends the unread messages and the new one in one prompt |
+  | holds as many user messages as the marker started from and still ends with `after`, the request still holds the delivered messages and more of them than were delivered, and the marked prompt was not a command | removes the marker from storage, then sends the unread messages and the new one in one prompt |
   | anything else | starts a new Vibe session from a seed, with one warning that the earlier message may already have run |
 
 - A marker without a hash is matched by recomputing the payload. A command's marker counts as delivered when the count
   is unchanged, because Vibe journals no message for one, and the command is not repeated.
 - A marker without `messages` or `after` never counts as unread, and neither does one a compaction or a trim has moved.
 - The new session is opened first. The row keeps the old session and its marker until the new session's own marker
-  replaces it, so a start that fails leaves the next message to decide again.
+  replaces it, so a start that fails leaves the next message to decide again. The warning is raised before that write.
 - The background notification ids of an unread or unproven message are committed by the prompt that carries its text
   or the seed.
 - A verdict that cannot be stored refuses the turn, and nothing is sent.

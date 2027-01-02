@@ -39,8 +39,8 @@ subagents: `"edit": "allow"` gives the read-only `explore` agent `write` and `ed
 model the exact model ID.
 
 **A warning says your earlier message may already have run.** Vibe stopped before it confirmed that message, and its
-saved session no longer shows either way. The plugin did not send it again. Check what it may have changed before you
-repeat it.
+saved session no longer shows either way. The new session gets that message as part of the history, not as a new
+request. Check what it may have changed before you repeat it.
 
 **A `/vibe-*` command is answered as chat.** Send another message first, then the command alone.
 

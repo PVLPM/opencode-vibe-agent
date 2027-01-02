@@ -4530,6 +4530,9 @@ export class Sessions {
       // only this one carries the ids the row had already committed, which a request Vibe
       // never admitted has to give back (§3.1).
       live.prior = { seen: entry.seen, messages: entry.messages, covers: entry.covers, wakes: entry.wakes }
+      // Said before the marker: on a new session that write replaces the only record of the
+      // earlier message, so a Stop or a dead host during it must not take the warning (§3.1).
+      if (live.unproven === true) this.options.notify?.("warning", unprovenNotice())
       await this.mark(entry, delivering, live.wakes, sentHash)
       try {
         // The mark is the last wait before the prompt, and a cancel can land inside
@@ -4555,7 +4558,6 @@ export class Sessions {
         this.rebuilt.delete(entry.sessionID)
         this.options.notify?.("warning", rebuiltNotice())
       }
-      if (live.unproven === true) this.options.notify?.("warning", unprovenNotice())
       const pending = this.dispatch(client, entry, opened.sessionId, content(text, images), live)
       // Dispatched from here on: the prompt is out, but only Vibe's evidence — or its
       // answer — establishes that it was taken, which is what the record follows. A steer
@@ -6096,7 +6098,9 @@ export class Sessions {
     // The last message this session holds, by Vibe's own entry id: what a marker records
     // and a replay is compared with. A command's messages never enter that history (§3.1).
     if (
-      (update.sessionUpdate === "user_message_chunk" || update.sessionUpdate === "agent_message_chunk") &&
+      (update.sessionUpdate === "user_message_chunk" ||
+        update.sessionUpdate === "agent_message_chunk" ||
+        update.sessionUpdate === "agent_thought_chunk") &&
       isString(update.messageId) &&
       entry.live?.command !== true
     ) {
